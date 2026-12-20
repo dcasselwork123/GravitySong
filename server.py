@@ -580,6 +580,14 @@ class StudioHandler(SimpleHTTPRequestHandler):
                 )
                 dur = round(time.perf_counter() - t0, 2)
 
+                # Keep last hum locally (gitignored) so we can tune against real takes if needed
+                try:
+                    last_hum = VOCALS_DIR / "last_hum.wav"
+                    if norm_wav.exists() and norm_wav != raw_path:
+                        shutil.copy2(norm_wav, last_hum)
+                except OSError:
+                    pass
+
                 # Clean up temp hum files right away
                 for p in (raw_path, norm_wav):
                     try:

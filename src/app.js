@@ -356,6 +356,7 @@ function applyCapturedHumNotes(notes, spec, detectedBpm = null) {
   const fx = spec?.fx || (isGuitar ? { reverb: 0.1, delay: 0, drive: 0 } : { reverb: 0.22, delay: 0.08 });
   const vol = typeof spec?.volume === "number" ? Math.max(0.2, Math.min(1, spec.volume)) : 0.85;
 
+  const isLead = voiceName.startsWith("lead") || voiceName === "flute" || voiceName === "bell" || voiceName === "pluck";
   const mappedEvents = notes.map((n) => {
     let m = n.midi;
     if (isBass) {
@@ -367,6 +368,10 @@ function applyCapturedHumNotes(notes, spec, detectedBpm = null) {
     } else if (isGuitar) {
       while (m > 74) m -= 12;
       while (m < 48) m += 12;
+    } else if (isLead) {
+      // Lift low male hums (e.g. C3) cleanly up into bright synth lead register (C4–C5)
+      while (m < 60) m += 12;
+      while (m > 84) m -= 12;
     }
     return {
       step: n.step,

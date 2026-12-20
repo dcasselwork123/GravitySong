@@ -61,30 +61,40 @@ def extract_notes(wav_path: str, bpm: float = 0, max_steps: int = 64) -> dict:
         return {"notes": [], "bpm": bpm or 120, "detectedBpm": None}
 
     # Convert to float MIDI and filter unvoiced/weak frames
-    rms_thresh = max(0.008, float(np.percentile(rms, 85)) * 0.16)
+    rms_thresh = max(0.01, float(np.percentile(rms, 85)) * 0.2)
     midi_curve = np.full(n_frames, np.nan, dtype=np.float64)
     for i in range(n_frames):
-        if voiced_flag[i] and np.isfinite(f0[i]) and rms[i] >= rms_thresh and voiced_prob[i] >= 0.2:
+        if voiced_flag[i] and np.isfinite(f0[i]) and rms[i] >= rms_thresh and voiced_prob[i] >= 0.35:
             midi_curve[i] = librosa.hz_to_midi(f0[i])
 
+    # Median-smooth valid points (5 frames ~ 58ms) to eliminate transition scoops/vibrato jitter
     valid_idx = np.where(np.isfinite(midi_curve))[0]
     if valid_idx.size < 4:
         return {"notes": [], "bpm": bpm or 120, "detectedBpm": None}
+    smoothed_curve = midi_curve.copy()
+    for i in valid_idx:
+        lo = max(0, i - 2)
+        hi = min(n_frames, i + 3)
+        win = midi_curve[lo:hi]
+        win = win[np.isfinite(win)]
+        if win.size > 0:
+            smoothed_curve[i] = float(np.median(win))
+    midi_curve = smoothed_curve
 
-    # Optional: sensitive onset detection to catch repeated same-pitch syllables ("Sweet-dreams" C4-C4)
+    # Only fire onsets on STRONG real re-attacks/syllables (prevents splitting held notes into C3 C3 C3!)
     onset_frames = set(
         int(x) for x in librosa.onset.onset_detect(
             y=y,
             sr=sr,
             hop_length=hop,
             backtrack=True,
-            delta=0.08,
-            wait=max(4, int(0.09 / frame_dur)),
+            delta=0.22,
+            wait=max(10, int(0.16 / frame_dur)),
         )
     )
 
     # 2. Segment voiced regions into discrete notes
-    # Split on: unvoiced gap >= 3 frames (~35ms), pitch shift >= 0.85 st, OR sharp onset re-attack
+    # Split on: unvoiced gap >= 4 frames (~46ms), pitch shift >= 0.85 st, OR strong onset after >= 14 frames (~160ms)
     raw_groups = []
     cur = []
     last_i = None
@@ -95,13 +105,12 @@ def extract_notes(wav_path: str, bpm: float = 0, max_steps: int = 64) -> dict:
             continue
 
         gap = i - last_i
-        cur_vals = midi_curve[cur[-min(len(cur), 10):]]
+        cur_vals = midi_curve[cur[-min(len(cur), 12):]]
         cur_med = float(np.median(cur_vals))
         pitch_jump = abs(midi_curve[i] - cur_med)
-        # Check RMS valley / onset for repeated same-pitch syllables
-        is_onset = any(o in onset_frames for o in range(max(last_i, i - 1), i + 1)) and len(cur) >= 7
+        is_onset = any(o in onset_frames for o in range(max(last_i, i - 1), i + 1)) and len(cur) >= 14
 
-        if gap >= 3 or pitch_jump >= 0.68 or (is_onset and len(cur) >= 8):
+        if gap >= 4 or pitch_jump >= 0.85 or is_onset:
             raw_groups.append(cur)
             cur = [i]
         else:
@@ -110,15 +119,14 @@ def extract_notes(wav_path: str, bpm: float = 0, max_steps: int = 64) -> dict:
     if cur:
         raw_groups.append(cur)
 
-    # Keep genuine musical notes (>= 6 frames ~ 70ms)
+    # Keep ONLY real musical notes (>= 10 frames / ~115ms) — drops brief slide-in scoops like D3/B2/A2!
     good_notes = []
     for g in raw_groups:
         dur_sec = (g[-1] - g[0] + 1) * frame_dur
-        if len(g) < 6 or dur_sec < 0.075:
+        if len(g) < 10 or dur_sec < 0.115:
             continue
         vals = midi_curve[g]
-        # Steady-core 60% avoids attack scoop-in & release droop!
-        if len(vals) >= 10:
+        if len(vals) >= 12:
             trim = max(1, int(len(vals) * 0.2))
             core = vals[trim:-trim]
         else:
