@@ -690,6 +690,7 @@ export class LiveTrackEngine {
     this.timerId = null;
     this.current16th = 0;
     this.nextNoteTime = 0;
+    this.isDucked = false;
 
     this.meters = {
       kickPulse: 0,
@@ -732,7 +733,8 @@ export class LiveTrackEngine {
     this.graph.reverbSend.gain.setTargetAtTime(Math.max(0, Math.min(0.95, m.reverb ?? 0.28)), now, 0.04);
     this.graph.delaySend.gain.setTargetAtTime(Math.max(0, Math.min(0.85, m.delay ?? 0.18)), now, 0.04);
     this.graph.delayNode.delayTime.setTargetAtTime((60 / Math.max(60, song.bpm || 120)) * 0.75, now, 0.08);
-    this.graph.masterGain.gain.setTargetAtTime(Math.max(0, Math.min(1.2, m.volume ?? 0.88)), now, 0.04);
+    const baseVol = Math.max(0, Math.min(1.2, m.volume ?? 0.88));
+    this.graph.masterGain.gain.setTargetAtTime(this.isDucked ? baseVol * 0.2 : baseVol, now, 0.06);
 
     // Rebuild track buses only when a track's FX/type/pan config changes
     const tracks = song.tracks || {};
@@ -758,6 +760,13 @@ export class LiveTrackEngine {
       const audible = !tr.muted && (!anySolo || tr.solo);
       bus.trackGain.gain.setTargetAtTime(audible ? Math.max(0, Math.min(1.2, tr.volume ?? 0.75)) : 0, now, 0.03);
     }
+  }
+
+  setDuck(ducked) {
+    this.isDucked = Boolean(ducked);
+    if (!this.ctx || !this.graph) return;
+    const baseVol = Math.max(0, Math.min(1.2, this.getSong().master?.volume ?? 0.88));
+    this.graph.masterGain.gain.setTargetAtTime(this.isDucked ? baseVol * 0.2 : baseVol, this.ctx.currentTime, 0.06);
   }
 
   start() {

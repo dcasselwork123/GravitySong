@@ -294,13 +294,18 @@ const voice = new VoiceCommandController({
     if (!busy) els.liveTranscript.textContent = `${text}…`;
   },
   onStatus: (listening) => {
+    // Duck music softly while mic listens so phone mic hears your voice cleanly over drums!
+    engine.setDuck(listening);
     els.micDial.classList.toggle("listening", listening);
     if (!busy) els.dialLabel.textContent = listening ? "LISTENING" : "SPEAK";
     if (listening && Object.keys(song.tracks).length === 0) {
       els.liveTranscript.textContent = "Listening… try “start with some warm disco chords in D minor”";
+    } else if (!listening && !busy && Object.keys(song.tracks).length > 0 && voice.isIOS) {
+      els.liveTranscript.textContent = "Tap SPEAK to add or change the next layer";
     }
   },
   onError: (msg) => {
+    engine.setDuck(false);
     els.liveTranscript.textContent = msg;
     logStream("voice.error", "", msg);
   }

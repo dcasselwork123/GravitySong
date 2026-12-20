@@ -1,6 +1,12 @@
-// Voice command recognition (Web Speech API) + Hum/Sing pitch detection (autocorrelation)
+// Voice command recognition (Web Speech API, rock-solid on iPhone 16 Safari + Desktop Chrome)
+// + Hum/Sing pitch detection (normalized autocorrelation)
 
 import { freqToMidi, midiToName, quantizeMidiToKey } from "./musicTheory.js";
+
+function detectIOS() {
+  return /iP(hone|ad|od)/.test(navigator.userAgent) ||
+    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+}
 
 export class VoiceCommandController {
   constructor({ onTranscript, onInterim, onStatus, onError }) {
@@ -8,9 +14,13 @@ export class VoiceCommandController {
     this.onInterim = onInterim;
     this.onStatus = onStatus;
     this.onError = onError;
+    this.isIOS = detectIOS();
     this.recognition = null;
     this.listening = false;
     this.shouldRestart = false;
+    this._lastInterim = "";
+    this._sentFinal = false;
+    this._manuallyStopped = false;
   }
 
   isSupported() {
@@ -19,84 +29,119 @@ export class VoiceCommandController {
 
   start() {
     if (!this.isSupported()) {
-      this.onError("Speech recognition is not supported in this browser (try Chrome or Edge). Use the prompt box or chips instead!");
+      this.onError("Speech recognition is not supported in this browser. Tap ⌨ to type!");
       return false;
     }
-    if (this.listening) return true;
+
+    // Abort any stale recognizer instance first (critical on iOS Safari!)
+    if (this.recognition) {
+      try { this.recognition.abort(); } catch {}
+      this.recognition = null;
+    }
 
     const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-    const isIOS = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
-    this.recognition = new SR();
-    // iOS Safari handles single-utterance restart much more reliably than continuous=true
-    this.recognition.continuous = !isIOS;
-    this.recognition.interimResults = true;
-    this.recognition.lang = "en-US";
+    const rec = new SR();
+    this.recognition = rec;
 
-    this.shouldRestart = true;
+    // On iOS Safari: single-utterance per tap avoids Safari silently blocking setTimeout restarts
+    // and keeps audio routing clean while music plays. Desktop stays hands-free continuous.
+    rec.continuous = !this.isIOS;
+    rec.interimResults = true;
+    rec.maxAlternatives = 1;
+    rec.lang = "en-US";
 
-    this.recognition.onstart = () => {
+    this.shouldRestart = !this.isIOS;
+    this._lastInterim = "";
+    this._sentFinal = false;
+    this._manuallyStopped = false;
+
+    rec.onstart = () => {
       this.listening = true;
       this.onStatus(true);
     };
 
-    this.recognition.onresult = (event) => {
+    rec.onresult = (event) => {
       let interim = "";
       for (let i = event.resultIndex; i < event.results.length; i++) {
         const res = event.results[i];
-        const text = res[0].transcript.trim();
+        const text = (res[0]?.transcript || "").trim();
+        if (!text) continue;
         if (res.isFinal) {
-          if (text) this.onTranscript(text);
+          this._sentFinal = true;
+          this._lastInterim = "";
+          this.onTranscript(text);
         } else {
           interim += text + " ";
         }
       }
-      if (interim && this.onInterim) this.onInterim(interim.trim());
+      const trimmed = interim.trim();
+      if (trimmed) {
+        this._lastInterim = trimmed;
+        if (this.onInterim) this.onInterim(trimmed);
+      }
     };
 
-    this.recognition.onerror = (ev) => {
-      if (ev.error === "no-speech" || ev.error === "aborted") return;
+    rec.onerror = (ev) => {
+      if (ev.error === "aborted") return;
+      if (ev.error === "no-speech") {
+        // On iOS single-shot, let onend cleanly reset the dial
+        return;
+      }
       if (ev.error === "not-allowed" || ev.error === "service-not-allowed") {
         this.shouldRestart = false;
-        this.onError("Microphone permission denied. Allow mic access in your browser to use voice control.");
+        this.onError("Microphone permission blocked — check Safari/Chrome mic settings.");
       } else {
         this.onError(`Voice error: ${ev.error}`);
       }
     };
 
-    this.recognition.onend = () => {
+    rec.onend = () => {
+      const wasActive = this.recognition === rec;
+      if (!wasActive) return;
+
       this.listening = false;
-      if (this.shouldRestart) {
+      this.recognition = null;
+
+      // HUGE iOS Safari fix: if Safari ended the utterance with interim text but never marked isFinal,
+      // deliver that captured phrase instead of dropping it silently!
+      if (!this._sentFinal && this._lastInterim && !this._manuallyStopped) {
+        const fallbackText = this._lastInterim;
+        this._lastInterim = "";
+        this._sentFinal = true;
+        this.onTranscript(fallbackText);
+      }
+
+      if (this.shouldRestart && !this.isIOS && !this._manuallyStopped) {
         setTimeout(() => {
-          if (!this.shouldRestart) return;
-          try {
-            this.recognition.start();
-          } catch {
-            this.shouldRestart = false;
-            this.onStatus(false);
-          }
-        }, isIOS ? 220 : 60);
+          if (!this.shouldRestart || this._manuallyStopped) return;
+          this.start();
+        }, 80);
       } else {
+        this.shouldRestart = false;
         this.onStatus(false);
       }
     };
 
     try {
-      this.recognition.start();
+      rec.start();
       return true;
     } catch (err) {
+      this.listening = false;
+      this.recognition = null;
+      this.shouldRestart = false;
+      this.onStatus(false);
       this.onError(`Could not start mic: ${err.message}`);
       return false;
     }
   }
 
   stop() {
+    this._manuallyStopped = true;
     this.shouldRestart = false;
-    if (this.recognition) {
-      try {
-        this.recognition.stop();
-      } catch {
-        // ignore
-      }
+    const rec = this.recognition;
+    this.recognition = null;
+    if (rec) {
+      try { rec.stop(); } catch {}
     }
     this.listening = false;
     this.onStatus(false);
@@ -104,6 +149,21 @@ export class VoiceCommandController {
 
   toggle() {
     if (this.listening) {
+      // On manual stop tap, still submit any interim speech the user just spoke!
+      if (!this._sentFinal && this._lastInterim) {
+        const text = this._lastInterim;
+        this._lastInterim = "";
+        this._sentFinal = true;
+        this._manuallyStopped = true;
+        this.shouldRestart = false;
+        const rec = this.recognition;
+        this.recognition = null;
+        if (rec) { try { rec.abort(); } catch {} }
+        this.listening = false;
+        this.onStatus(false);
+        this.onTranscript(text);
+        return false;
+      }
       this.stop();
       return false;
     }
@@ -115,13 +175,10 @@ export class VoiceCommandController {
 function detectPitch(buf, sampleRate) {
   const size = buf.length;
   let rms = 0;
-  for (let i = 0; i < size; i++) {
-    rms += buf[i] * buf[i];
-  }
+  for (let i = 0; i < size; i++) rms += buf[i] * buf[i];
   rms = Math.sqrt(rms / size);
   if (rms < 0.018) return -1;
 
-  // Trim quiet edges
   let r1 = 0;
   let r2 = size - 1;
   const threshold = 0.2;
@@ -138,9 +195,7 @@ function detectPitch(buf, sampleRate) {
   const c = new Float32Array(tSize);
   for (let i = 0; i < tSize; i++) {
     let sum = 0;
-    for (let j = 0; j < tSize - i; j++) {
-      sum += trimmed[j] * trimmed[j + i];
-    }
+    for (let j = 0; j < tSize - i; j++) sum += trimmed[j] * trimmed[j + i];
     c[i] = sum;
   }
 
@@ -150,14 +205,10 @@ function detectPitch(buf, sampleRate) {
   let maxVal = -1;
   let maxPos = -1;
   for (let i = d; i < tSize; i++) {
-    if (c[i] > maxVal) {
-      maxVal = c[i];
-      maxPos = i;
-    }
+    if (c[i] > maxVal) { maxVal = c[i]; maxPos = i; }
   }
   if (maxPos <= 0) return -1;
 
-  // Parabolic interpolation for smooth frequency precision
   const x1 = maxPos > 0 ? c[maxPos - 1] : c[maxPos];
   const x2 = c[maxPos];
   const x3 = maxPos + 1 < tSize ? c[maxPos + 1] : c[maxPos];
@@ -188,12 +239,12 @@ export class HumRecorder {
     this.buf = new Float32Array(2048);
   }
 
-  async start(durationSec = 4.0) {
+  async start(durationSec = 4.5) {
     if (this.active) return;
     try {
       this.stream = await navigator.mediaDevices.getUserMedia({ audio: true });
     } catch {
-      this.onError("Microphone access denied. Enable mic access or click the Jam Keys to play a melody!");
+      this.onError("Microphone access denied. Enable mic access to hum melodies!");
       return;
     }
 
@@ -255,7 +306,6 @@ export class HumRecorder {
       this.ctx = null;
     }
 
-    // Quantize hummed samples to a 32-step (2-bar) melody grid in the current key
     const key = this.getKey();
     const bpm = this.getBpm();
     const stepDur = 60 / bpm / 4;
@@ -268,20 +318,17 @@ export class HumRecorder {
     }
 
     const rawNotes = [];
-    const sortedSteps = Array.from(bins.keys()).sort((a, b) => a - b);
-    for (const step of sortedSteps) {
+    for (const step of Array.from(bins.keys()).sort((a, b) => a - b)) {
       const arr = bins.get(step);
       if (arr.length < 2) continue;
       arr.sort((a, b) => a - b);
       const median = arr[Math.floor(arr.length / 2)];
       let qMidi = quantizeMidiToKey(median, key);
-      // Lift bassy hums into a nice synth lead octave
       while (qMidi < 60) qMidi += 12;
       while (qMidi > 84) qMidi -= 12;
       rawNotes.push({ step, midi: qMidi, name: midiToName(qMidi), lenSteps: 2 });
     }
 
-    // Merge consecutive identical notes into sustained steps
     const notes = [];
     for (const n of rawNotes) {
       const prev = notes[notes.length - 1];
