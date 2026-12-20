@@ -59,11 +59,22 @@ Return this exact JSON shape:
   },
   "removeTracks": ["<track_name>", ...],
   "muteTracks": { "<track_name>": true|false },
-  "soloTracks": { "<track_name>": true|false }
+  "soloTracks": { "<track_name>": true|false },
+  "promptAction": null | {
+    "type": "hum" | "sing",
+    "trackName": "<short_layer_name e.g. guitar_hum, bass_hum, flute_melody, vocal_hook>",
+    "voice": "<one of the 19 voices above — e.g. pluck for guitar, bass_disco/bass_slap/bass_sub for bass, brass for horn/sax, lead_synth for synth, flute for flute, rhodes for electric piano, piano, organ, strings, cello, bell, clav, choir>",
+    "label": "Enter hum mode" | "Enter sing mode",
+    "volume": 0..1,
+    "fx": { "leslie"?: bool, "leslieSpeed"?: "slow"|"fast", "phaser"?: bool, "drive"?: 0..1, "reverb"?: 0..0.9, "delay"?: 0..0.7, "cutoff"?: 180..16000 },
+    "durationSec": 4.5..8
+  }
 }
 
 Composition guidelines:
 - Write REAL, MUSICAL, FULL-LOOP parts (fill ALL `bars`—e.g. if `bars: 4`, cover steps 0..63!).
+- When the user says they want to hum/whistle an instrument or melody (e.g. "I want to hum some guitar", "let me hum a bassline", "I want to hum a melody"), set `"promptAction"` with `"type": "hum"`, `"label": "Enter hum mode"`, pick the closest matching `"voice"` (e.g. guitar = `"pluck"` with light `"drive": 0.12`, bass = `"bass_disco"` or `"bass_slap"`, horn/sax = `"brass"`, flute = `"flute"`, electric piano = `"rhodes"`), and do NOT invent fake placeholder notes for that track yet—wait for their hum!
+- When the user says they want to sing lyrics/vocals (e.g. "I want to sing a chorus", "let me sing vocals"), set `"promptAction"` with `"type": "sing"` and `"label": "Enter sing mode"`.
 - When the user asks for a chord progression (e.g. "D minor 7, 2 bars, into F major 7, into G"), put Dm7 on bars 1-2 (steps 0..31), Fmaj7 on bar 3 (steps 32..47), G on bar 4 (steps 48..63) with groovy rhythmic stabs or sustained voicings matching the requested style!
 - Match `palette` hex colors to the song's vibe (disco = magenta/cyan/gold, sad = steel blue/violet, warm soul = amber/teal, cursed/dark = crimson/emerald).
 - When the user asks to modify just one track (e.g. "make the organ Leslie fast", "change my hum to a flute"), only patch that track in `upsertTracks` (or copy its notes) and leave all other tracks alone.
@@ -251,6 +262,7 @@ def normalize_patch_response(parsed: dict, model: str, backend: str, duration: f
         "removeTracks": parsed.get("removeTracks") if isinstance(parsed.get("removeTracks"), list) else [],
         "muteTracks": parsed.get("muteTracks") if isinstance(parsed.get("muteTracks"), dict) else {},
         "soloTracks": parsed.get("soloTracks") if isinstance(parsed.get("soloTracks"), dict) else {},
+        "promptAction": parsed.get("promptAction") if isinstance(parsed.get("promptAction"), dict) else None,
     }
 
 
@@ -270,7 +282,7 @@ def call_agy_cli(prompt: str, state: dict, model: str) -> dict:
         else:
             full_prompt = (
                 f"Remember: NO tools, NO markdown. Return ONLY the raw JSON patch object "
-                f"(summary, transport, special, meta, master, upsertTracks, removeTracks, muteTracks, soloTracks).\n"
+                f"(summary, transport, special, meta, master, upsertTracks, removeTracks, muteTracks, soloTracks, promptAction).\n"
                 f"Current song JSON:\n{json.dumps(state)}\n\n"
                 f'User voice prompt: "{prompt}"'
             )

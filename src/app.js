@@ -47,6 +47,8 @@ let vocalRecorder = null;
 let vocalStream = null;
 let vocalChunks = [];
 let vocalStopTimer = null;
+let pendingHumSpec = null; // voice-requested instrument target for the next hum capture
+let pendingAction = null;  // active promptAction CTA button data
 const sessionStart = performance.now();
 let currentStep = 0;
 
@@ -93,6 +95,12 @@ const els = {
   dialLabel: $("dial-label"),
   thinkingPill: $("thinking-pill"),
   thinkingText: $("thinking-text"),
+  actionPrompt: $("action-prompt"),
+  btnActionPrompt: $("btn-action-prompt"),
+  actionPromptIcon: $("action-prompt-icon"),
+  actionPromptLabel: $("action-prompt-label"),
+  actionPromptSub: $("action-prompt-sub"),
+  btnActionDismiss: $("btn-action-dismiss"),
   liveTranscript: $("live-transcript"),
   typeDrawer: $("type-drawer"),
   promptInput: $("prompt-input"),
@@ -246,6 +254,42 @@ function applyPatch(patch) {
   visualizer.spawnBurst("prompt");
 }
 
+function showActionPrompt(action) {
+  if (!action || !action.type) return;
+  pendingAction = action;
+  const isSing = action.type === "sing";
+  els.actionPromptIcon.textContent = isSing ? "♪" : "∿";
+  els.actionPromptLabel.textContent = action.label || (isSing ? "Enter sing mode" : "Enter hum mode");
+  const sub = isSing
+    ? (rvcModelId ? rvcModelId.replace(/[_-]+/g, " ") : "vocal")
+    : (action.voice || action.trackName || "lead_synth").replace(/_/g, " ");
+  els.actionPromptSub.textContent = sub;
+  els.actionPromptSub.classList.toggle("hidden", !sub);
+  els.actionPrompt.classList.remove("hidden");
+}
+
+function hideActionPrompt() {
+  pendingAction = null;
+  els.actionPrompt.classList.add("hidden");
+}
+
+function startHumWithSpec(spec = null) {
+  engine.ensureContext();
+  if (humRecorder.active) { humRecorder.stop(); return; }
+  if (voice.listening) voice.stop();
+  hideActionPrompt();
+  pendingHumSpec = spec;
+  engine.setDuck(true);
+  els.btnHum.classList.add("active");
+  els.humLabel.textContent = "STOP";
+  els.humHud.classList.remove("hidden");
+  if (els.humLevel) els.humLevel.style.width = "0%";
+  const targetLabel = spec?.trackName ? spec.trackName.replace(/_/g, " ") : "melody";
+  if (els.humFrames) els.humFrames.textContent = `listening for ${targetLabel}…`;
+  const dur = Math.max(3.5, Math.min(8, Number(spec?.durationSec) || 4.5));
+  humRecorder.start(dur);
+}
+
 // --- Send Voice Prompt to Gemini Helium (Antigravity quota via server.py) ---
 let pendingQueue = [];
 let busy = false;
@@ -284,6 +328,9 @@ async function processCommand(text, source = "voice") {
       (removed.length ? ` [ -${removed.join(", ")} ]` : "");
     logStream("helium.compose", "", detail);
     els.liveTranscript.textContent = data.summary;
+    if (data.promptAction && (data.promptAction.type === "hum" || data.promptAction.type === "sing")) {
+      showActionPrompt(data.promptAction);
+    }
   } catch (err) {
     logStream("error", "", err.message);
     els.liveTranscript.textContent = err.message;
@@ -347,34 +394,59 @@ const humRecorder = new HumRecorder({
     els.humHud.classList.add("hidden");
 
     if (notes.length === 0) {
+      pendingHumSpec = null;
       els.liveTranscript.textContent = "Didn't catch a clear hum — try again closer to the mic!";
       return;
     }
 
+    const spec = pendingHumSpec;
+    pendingHumSpec = null;
+    const trackName = (spec?.trackName || "hum_melody").replace(/[^a-zA-Z0-9_]/g, "_").toLowerCase() || "hum_melody";
+    const voiceName = spec?.voice || "lead_synth";
+    const isBass = voiceName.startsWith("bass");
+    const isCello = voiceName === "cello";
+    const fx = spec?.fx || { reverb: 0.36, delay: 0.18 };
+    const vol = typeof spec?.volume === "number" ? Math.max(0.2, Math.min(1, spec.volume)) : 0.8;
+
+    // Shift octave automatically to match the target instrument (so hummed basslines sit low!)
+    const mappedEvents = notes.map((n) => {
+      let m = n.midi;
+      if (isBass) {
+        while (m > 55) m -= 12;
+        while (m < 36) m += 12;
+      } else if (isCello) {
+        while (m > 67) m -= 12;
+        while (m < 48) m += 12;
+      }
+      return {
+        step: n.step,
+        notes: [midiToName(m)],
+        dur: n.lenSteps || 2,
+        vel: 0.86
+      };
+    });
+
     pushUndo();
-    song.tracks.hum_melody = {
+    song.tracks[trackName] = {
       type: "mono",
-      voice: "lead_synth",
-      volume: 0.78,
+      voice: voiceName,
+      volume: vol,
       pan: 0,
       muted: false,
       solo: false,
-      fx: { reverb: 0.38, delay: 0.22 },
-      events: notes.map((n) => ({
-        step: n.step,
-        notes: [midiToName(n.midi)],
-        dur: n.lenSteps || 2,
-        vel: 0.85
-      }))
+      fx,
+      events: mappedEvents
     };
 
     engine.ensureContext();
     engine.syncGraph();
     engine.start();
     visualizer.spawnBurst("lead");
-    const msg = `Captured ${notes.length} hummed notes → layer "hum_melody"`;
+    const msg = `Layered ${notes.length} hummed notes → "${trackName}" (${voiceName})`;
     logStream("hum.capture", "", msg);
-    els.liveTranscript.textContent = `${msg} — tell Gemini to transform or harmonize it!`;
+    els.liveTranscript.textContent = spec
+      ? `Added ${trackName.replace(/_/g, " ")} (${voiceName}) right into the mix!`
+      : `${msg} — tell Gemini to transform or harmonize it!`;
     renderHud();
   },
   onError: (msg) => {
@@ -393,18 +465,20 @@ els.micDial.addEventListener("click", () => {
   voice.toggle();
 });
 
-els.btnHum.addEventListener("click", () => {
-  engine.ensureContext();
-  if (humRecorder.active) { humRecorder.stop(); return; }
-  if (voice.listening) voice.stop();
-  engine.setDuck(true);
-  els.btnHum.classList.add("active");
-  els.humLabel.textContent = "STOP";
-  els.humHud.classList.remove("hidden");
-  if (els.humLevel) els.humLevel.style.width = "0%";
-  if (els.humFrames) els.humFrames.textContent = "listening…";
-  humRecorder.start(4.5);
+els.btnHum.addEventListener("click", () => startHumWithSpec(null));
+
+els.btnActionPrompt.addEventListener("click", () => {
+  const act = pendingAction;
+  if (!act) return;
+  if (act.type === "sing") {
+    hideActionPrompt();
+    toggleVocalRecording();
+  } else {
+    startHumWithSpec(act);
+  }
 });
+
+els.btnActionDismiss.addEventListener("click", hideActionPrompt);
 
 els.btnPlay.addEventListener("click", () => {
   if (engine.isPlaying) engine.stop();

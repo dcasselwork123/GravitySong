@@ -347,6 +347,79 @@ html, body {
   box-shadow: 0 0 24px rgba(255, 79, 216, 0.35);
 }
 
+/* Voice-triggered "Enter hum mode" / "Enter sing mode" CTA button */
+.action-prompt {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  animation: popIn 0.22s cubic-bezier(0.2, 0.9, 0.3, 1.2);
+}
+
+@keyframes popIn {
+  from { opacity: 0; transform: translateY(10px) scale(0.92); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+.action-prompt-btn {
+  appearance: none;
+  border: 1.5px solid var(--cyan);
+  background: linear-gradient(135deg, rgba(44, 242, 255, 0.28), rgba(255, 79, 216, 0.26));
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  color: #fff;
+  padding: 11px 18px;
+  border-radius: 999px;
+  font-family: var(--sans);
+  font-size: 14px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  box-shadow: 0 0 32px rgba(44, 242, 255, 0.45), 0 8px 24px rgba(0, 0, 0, 0.5);
+  transition: transform 0.12s ease, box-shadow 0.15s ease;
+}
+
+.action-prompt-btn:hover {
+  transform: scale(1.04);
+  box-shadow: 0 0 42px rgba(44, 242, 255, 0.7), 0 8px 28px rgba(0, 0, 0, 0.6);
+}
+
+.action-prompt-btn:active {
+  transform: scale(0.96);
+}
+
+.action-prompt-btn #action-prompt-icon {
+  font-size: 17px;
+  color: var(--cyan);
+}
+
+.action-prompt-btn small {
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 600;
+  color: rgba(255, 240, 255, 0.85);
+  background: rgba(0, 0, 0, 0.35);
+  padding: 2px 7px;
+  border-radius: 999px;
+}
+
+.action-prompt-close {
+  appearance: none;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(12, 6, 22, 0.68);
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 12px;
+  display: grid;
+  place-items: center;
+}
+
+.action-prompt-close:hover { color: #fff; border-color: rgba(255, 255, 255, 0.45); }
+
 .live-transcript {
   max-width: min(620px, 88vw);
   text-align: center;
