@@ -64,10 +64,12 @@ Return this exact JSON shape:
   "muteTracks": { "<track_name>": true|false },
   "soloTracks": { "<track_name>": true|false },
   "promptAction": null | {
-    "type": "hum" | "sing",
-    "trackName": "<short_layer_name e.g. guitar_hum, bass_hum, flute_melody, vocal_hook>",
-    "voice": "<best matching voice from list above>",
-    "label": "Enter hum mode" | "Enter sing mode",
+    "type": "hum" | "sing" | "reconvert_vocal",
+    "trackName": "<short_layer_name e.g. guitar_hum, bass_hum, flute_melody, ai_vocal>",
+    "voice": "<best matching synth voice from list above (for hum)>",
+    "modelId": "<exact RVC voice model id from availableRvcModels (for reconvert_vocal)>",
+    "pitchShift": -12..12,
+    "label": "Enter hum mode" | "Enter sing mode" | "Switch vocal voice",
     "volume": 0..1,
     "fx": { "leslie"?: bool, "leslieSpeed"?: "slow"|"fast", "phaser"?: bool, "drive"?: 0..1, "reverb"?: 0..0.9, "delay"?: 0..0.7, "cutoff"?: 180..16000 },
     "durationSec": 4.5..8
@@ -90,6 +92,7 @@ Composition guidelines:
 - Always set an appropriate `bpm`, `key`, `swing`, and `palette` for the requested genre when starting from a blank track (e.g. rock ~108-136 BPM, hip-hop ~84-96 BPM, ballad ~70-86 BPM, blues ~90-110 BPM, country ~100-124 BPM, funk ~105-118 BPM, house ~122-128 BPM).
 - When the user says they want to hum/whistle an instrument or melody (e.g. "I want to hum some guitar", "let me hum a bassline"), set `"promptAction"` with `"type": "hum"`, `"label": "Enter hum mode"`, and pick the matching physical voice (`guitar_electric` / `guitar_clean` / `guitar_acoustic` / `bass_electric` / etc.)—do NOT invent fake placeholder notes for that track yet.
 - When the user says they want to sing lyrics/vocals, set `"promptAction"` with `"type": "sing"` and `"label": "Enter sing mode"`.
+- When the user wants to switch an existing recorded/RVC vocal (`type: "audio"`) to another voice or gender (e.g. "convert it to male voice", "switch to the female singer", "make the singing deeper"), return `"promptAction": { "type": "reconvert_vocal", "trackName": "<audio track name, usually ai_vocal>", "modelId": "<matching id from availableRvcModels>", "pitchShift": <0, -12, or 12 as appropriate> }` and NEVER say you cannot convert vocal gender!
 - Keep `transport: "play"` whenever adding or changing music unless asked to stop."""
 
 
@@ -284,16 +287,21 @@ def call_agy_cli(prompt: str, state: dict, model: str) -> dict:
 
     with AGY_LOCK:
         is_first_turn = AGY_SESSION_ID is None
+        rvc_models = [{"id": m["id"], "name": m["name"]} for m in list_rvc_models()]
+        extra_ctx = f"Available RVC vocal models (availableRvcModels): {json.dumps(rvc_models)}\n" if rvc_models else ""
         if is_first_turn:
             full_prompt = (
                 f"{SYSTEM_PROMPT}\n\n"
+                f"{extra_ctx}"
                 f"Current song JSON:\n{json.dumps(state)}\n\n"
                 f'User voice prompt: "{prompt}"'
             )
         else:
             full_prompt = (
                 f"Remember: NO tools, NO markdown. Return ONLY the raw JSON patch object "
-                f"(summary, transport, special, meta, master, upsertTracks, removeTracks, muteTracks, soloTracks, promptAction).\n"
+                f"(summary, transport, special, meta, master, upsertTracks, removeTracks, muteTracks, soloTracks, promptAction). "
+                f"You CAN switch existing audio vocals between availableRvcModels using promptAction.type='reconvert_vocal'.\n"
+                f"{extra_ctx}"
                 f"Current song JSON:\n{json.dumps(state)}\n\n"
                 f'User voice prompt: "{prompt}"'
             )
@@ -309,6 +317,7 @@ def call_agy_cli(prompt: str, state: dict, model: str) -> dict:
             cmd.extend(["--conversation", AGY_SESSION_ID])
 
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        t0 = time.perf_counter()
         proc = subprocess.run(
             cmd,
             input=full_prompt,
@@ -319,6 +328,7 @@ def call_agy_cli(prompt: str, state: dict, model: str) -> dict:
             timeout=40,
             creationflags=creationflags,
         )
+        turn_sec = time.perf_counter() - t0
 
         if proc.returncode != 0:
             err_msg = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()[:280]
@@ -334,7 +344,7 @@ def call_agy_cli(prompt: str, state: dict, model: str) -> dict:
             raise RuntimeError(f"agy status: {envelope.get('status')} — {str(envelope.get('error', ''))[:200]}")
 
         parsed = extract_json_object(envelope.get("response", "{}"))
-        return normalize_patch_response(parsed, model, "agy", envelope.get("duration_seconds") or 0)
+        return normalize_patch_response(parsed, model, "agy", turn_sec)
 
 
 def call_gemini_api(prompt: str, state: dict, api_key: str, model: str) -> dict:
@@ -559,12 +569,66 @@ class StudioHandler(SimpleHTTPRequestHandler):
 
                 converted, msg = convert_with_rvc(norm_wav, out_wav, model_id, pitch_shift)
                 final_file = out_wav if converted and out_wav.exists() else norm_wav
+                models = list_rvc_models()
+                chosen = next((m for m in models if m["id"] == model_id), models[0] if models else None)
                 self._send_json(
                     200,
                     {
                         "ok": True,
                         "converted": converted,
                         "audioUrl": f"/api/vocals/{final_file.name}",
+                        "sourceVocalUrl": f"/api/vocals/{norm_wav.name}",
+                        "modelId": chosen["id"] if chosen else "",
+                        "pitchShift": pitch_shift,
+                        "message": msg,
+                    },
+                )
+            except Exception as exc:
+                self._send_json(500, {"error": str(exc)})
+            return
+
+        if self.path == "/api/vocal-reconvert":
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                src_url = str(body.get("sourceVocalUrl") or body.get("audioUrl") or "").strip()
+                model_id = str(body.get("modelId") or "").strip()
+                pitch_shift = int(body.get("pitchShift") or 0)
+                if not src_url:
+                    self._send_json(400, {"error": "Missing sourceVocalUrl."})
+                    return
+
+                fname = Path(urllib.parse.unquote(src_url)).name
+                if "_rvc" in fname:
+                    base_prefix = fname.split("_rvc")[0]
+                    in_candidate = VOCALS_DIR / f"{base_prefix}_in.wav"
+                    if in_candidate.exists():
+                        fname = in_candidate.name
+
+                in_wav = VOCALS_DIR / fname
+                if not in_wav.exists():
+                    self._send_json(404, {"error": f"Original vocal take not found ({fname})."})
+                    return
+
+                stamp = int(time.time() * 1000)
+                out_wav = VOCALS_DIR / f"{in_wav.stem.replace('_in','')}_rvc_{stamp}.wav"
+                converted, msg = convert_with_rvc(in_wav, out_wav, model_id, pitch_shift)
+                if not converted or not out_wav.exists():
+                    self._send_json(502, {"error": msg})
+                    return
+
+                models = list_rvc_models()
+                chosen = next((m for m in models if m["id"] == model_id), models[0] if models else None)
+                print(f"[reconvert] {in_wav.name} -> {out_wav.name} model={chosen['id'] if chosen else model_id} pitch={pitch_shift}", flush=True)
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "converted": True,
+                        "audioUrl": f"/api/vocals/{out_wav.name}",
+                        "sourceVocalUrl": f"/api/vocals/{in_wav.name}",
+                        "modelId": chosen["id"] if chosen else model_id,
+                        "pitchShift": pitch_shift,
                         "message": msg,
                     },
                 )

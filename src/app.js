@@ -254,6 +254,62 @@ function applyPatch(patch) {
   visualizer.spawnBurst("prompt");
 }
 
+async function reconvertExistingVocal(action) {
+  const audioTrackNames = Object.keys(song.tracks || {}).filter((k) => song.tracks[k]?.type === "audio");
+  const trackName = (action.trackName && song.tracks[action.trackName]?.type === "audio")
+    ? action.trackName
+    : (audioTrackNames[0] || "ai_vocal");
+  const track = song.tracks[trackName];
+  if (!track || (!track.sourceVocalUrl && !track.audioUrl)) {
+    els.liveTranscript.textContent = "No recorded vocal found yet — tap SING first!";
+    return;
+  }
+
+  const targetModel = action.modelId || rvcModelId || "";
+  const pitch = typeof action.pitchShift === "number" ? action.pitchShift : rvcPitch;
+
+  els.thinkingPill.classList.remove("hidden");
+  els.thinkingText.textContent = `Switching vocal → ${targetModel || "RVC voice"}…`;
+  els.liveTranscript.textContent = `Converting “${trackName}” to ${targetModel || "new voice"}…`;
+  logStream("rvc.reconvert", "", `${trackName} → ${targetModel || "default"} (pitch ${pitch})`);
+
+  try {
+    const res = await fetch("/api/vocal-reconvert", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sourceVocalUrl: track.sourceVocalUrl || track.audioUrl,
+        audioUrl: track.audioUrl,
+        modelId: targetModel,
+        pitchShift: pitch
+      })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+
+    pushUndo();
+    track.audioUrl = data.audioUrl;
+    track.sourceVocalUrl = data.sourceVocalUrl;
+    track.rvcModelId = data.modelId;
+    track.voice = "rvc_vocal";
+    rvcModelId = data.modelId || rvcModelId;
+    localStorage.setItem("helium_rvc_model", rvcModelId);
+
+    await engine.loadAudioBuffer(data.audioUrl);
+    engine.syncGraph();
+    if (!engine.isPlaying) engine.start();
+    visualizer.spawnBurst("lead");
+    logStream("rvc.converted", "", data.message);
+    els.liveTranscript.textContent = data.message;
+    renderHud();
+  } catch (err) {
+    logStream("rvc.error", "", err.message);
+    els.liveTranscript.textContent = `Voice swap error: ${err.message}`;
+  } finally {
+    els.thinkingPill.classList.add("hidden");
+  }
+}
+
 function showActionPrompt(action) {
   if (!action || !action.type) return;
   pendingAction = action;
@@ -332,8 +388,12 @@ async function processCommand(text, source = "voice") {
       (removed.length ? ` [ -${removed.join(", ")} ]` : "");
     logStream("helium.compose", "", detail);
     els.liveTranscript.textContent = data.summary;
-    if (data.promptAction && (data.promptAction.type === "hum" || data.promptAction.type === "sing")) {
-      showActionPrompt(data.promptAction);
+    if (data.promptAction) {
+      if (data.promptAction.type === "reconvert_vocal") {
+        reconvertExistingVocal(data.promptAction);
+      } else if (data.promptAction.type === "hum" || data.promptAction.type === "sing") {
+        showActionPrompt(data.promptAction);
+      }
     }
   } catch (err) {
     const msg = err.name === "AbortError" ? "Timed out waiting for Gemini — try tapping SPEAK again!" : err.message;
@@ -640,11 +700,13 @@ async function toggleVocalRecording() {
         type: "audio",
         voice: data.converted ? "rvc_vocal" : "raw_vocal",
         audioUrl: data.audioUrl,
+        sourceVocalUrl: data.sourceVocalUrl || data.audioUrl,
+        rvcModelId: data.modelId || rvcModelId,
         volume: 0.92,
         pan: 0,
         muted: false,
         solo: false,
-        fx: { reverb: 0.28, delay: 0.14 }
+        fx: { reverb: 0.22, delay: 0.1 }
       };
       await engine.loadAudioBuffer(data.audioUrl);
       engine.syncGraph();
