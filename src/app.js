@@ -41,6 +41,12 @@ let song = createBlankSong();
 const undoStack = [];
 let model = localStorage.getItem("helium_voice_model") || "gemini-helium-low";
 let exportLoops = parseInt(localStorage.getItem("helium_export_loops") || "2", 10) || 2;
+let rvcModelId = localStorage.getItem("helium_rvc_model") || "";
+let rvcPitch = parseInt(localStorage.getItem("helium_rvc_pitch") || "0", 10) || 0;
+let vocalRecorder = null;
+let vocalStream = null;
+let vocalChunks = [];
+let vocalStopTimer = null;
 const sessionStart = performance.now();
 let currentStep = 0;
 
@@ -64,6 +70,11 @@ const els = {
   inputSaveName: $("input-save-name"),
   songsList: $("songs-list"),
   btnExportJson: $("btn-export-json"),
+  singIcon: $("sing-icon"),
+  singLabel: $("sing-label"),
+  inputRvcModel: $("input-rvc-model"),
+  inputRvcPitch: $("input-rvc-pitch"),
+  rvcStatusNote: $("rvc-status-note"),
   btnToggleType: $("btn-toggle-type"),
   btnSettings: $("btn-settings"),
   layerPills: $("layer-pills"),
@@ -445,8 +456,132 @@ els.btnExportWav.addEventListener("click", async () => {
   }
 });
 
-// Export live song JSON
-els.btnExportJson.addEventListener("click", () => {
+// --- Real Singing Recorder → Local RVC Voice Conversion (/api/vocal-convert) ---
+function blobToBase64(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      const s = String(reader.result || "");
+      const idx = s.indexOf(",");
+      resolve(idx >= 0 ? s.slice(idx + 1) : s);
+    };
+    reader.onerror = reject;
+    reader.readAsDataURL(blob);
+  });
+}
+
+async function stopVocalRecording() {
+  clearTimeout(vocalStopTimer);
+  if (vocalRecorder && vocalRecorder.state !== "inactive") {
+    vocalRecorder.stop();
+  }
+}
+
+async function toggleVocalRecording() {
+  engine.ensureContext();
+  if (vocalRecorder && vocalRecorder.state !== "inactive") {
+    stopVocalRecording();
+    return;
+  }
+  if (voice.listening) voice.stop();
+  if (humRecorder.active) humRecorder.stop();
+
+  if (!window.MediaRecorder) {
+    els.liveTranscript.textContent = "Audio recording not supported in this browser.";
+    return;
+  }
+
+  try {
+    vocalStream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: true }
+    });
+  } catch {
+    els.liveTranscript.textContent = "Microphone access denied — allow mic to record singing!";
+    return;
+  }
+
+  // Pick a codec supported on both iPhone Safari (mp4) and Chrome (webm)
+  const mimeCandidates = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4"];
+  const chosenMime = mimeCandidates.find((m) => MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(m)) || "";
+  vocalChunks = [];
+  vocalRecorder = chosenMime ? new MediaRecorder(vocalStream, { mimeType: chosenMime }) : new MediaRecorder(vocalStream);
+
+  vocalRecorder.ondataavailable = (ev) => {
+    if (ev.data && ev.data.size > 0) vocalChunks.push(ev.data);
+  };
+
+  vocalRecorder.onstop = async () => {
+    engine.setDuck(false);
+    els.btnExportJson.classList.remove("active");
+    els.singLabel.textContent = "SING";
+    if (vocalStream) {
+      vocalStream.getTracks().forEach((t) => t.stop());
+      vocalStream = null;
+    }
+
+    const mime = vocalRecorder.mimeType || chosenMime || "audio/webm";
+    const ext = mime.includes("mp4") ? "mp4" : "webm";
+    const blob = new Blob(vocalChunks, { type: mime });
+    vocalRecorder = null;
+
+    if (blob.size < 800) {
+      els.liveTranscript.textContent = "Recording too short — hold/sing a phrase and tap STOP!";
+      return;
+    }
+
+    els.thinkingPill.classList.remove("hidden");
+    els.thinkingText.textContent = rvcModelId ? "Converting singing with local RVC…" : "Uploading vocal take…";
+    els.liveTranscript.textContent = "Processing vocal layer on PC…";
+
+    try {
+      const audioBase64 = await blobToBase64(blob);
+      const res = await fetch("/api/vocal-convert", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ audioBase64, ext, modelId: rvcModelId, pitchShift: rvcPitch })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+
+      pushUndo();
+      song.tracks.ai_vocal = {
+        type: "audio",
+        voice: data.converted ? "rvc_vocal" : "raw_vocal",
+        audioUrl: data.audioUrl,
+        volume: 0.92,
+        pan: 0,
+        muted: false,
+        solo: false,
+        fx: { reverb: 0.28, delay: 0.14 }
+      };
+      await engine.loadAudioBuffer(data.audioUrl);
+      engine.syncGraph();
+      engine.start();
+      visualizer.spawnBurst("lead");
+      logStream(data.converted ? "rvc.converted" : "vocal.recorded", "", data.message);
+      els.liveTranscript.textContent = data.message;
+      renderHud();
+    } catch (err) {
+      logStream("vocal.error", "", err.message);
+      els.liveTranscript.textContent = `Vocal error: ${err.message}`;
+    } finally {
+      els.thinkingPill.classList.add("hidden");
+    }
+  };
+
+  engine.setDuck(true);
+  els.btnExportJson.classList.add("active");
+  els.singLabel.textContent = "STOP";
+  const maxMs = Math.min(20000, Math.max(4000, ((song.bars || 4) * 4 * 60000) / Math.max(60, song.bpm || 120)));
+  els.liveTranscript.textContent = `Sing your vocal phrase now! Tap STOP when done (auto-stops at ${(maxMs / 1000).toFixed(1)}s)`;
+  vocalRecorder.start();
+  vocalStopTimer = setTimeout(stopVocalRecording, maxMs);
+}
+
+els.btnExportJson.addEventListener("click", toggleVocalRecording);
+
+// JSON export moved into Settings modal
+$("btn-code-export").addEventListener("click", () => {
   const blob = new Blob([JSON.stringify(song, null, 2)], { type: "application/json" });
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob);
@@ -584,11 +719,39 @@ async function checkHealth() {
   } catch {
     els.backendStatus.textContent = "Offline / unreachable backend.";
   }
+
+  try {
+    const r = await fetch("/api/rvc-status");
+    const rvc = await r.json();
+    els.inputRvcModel.innerHTML = "";
+    if (rvc.models && rvc.models.length > 0) {
+      for (const m of rvc.models) {
+        const opt = document.createElement("option");
+        opt.value = m.id;
+        opt.textContent = m.name;
+        els.inputRvcModel.appendChild(opt);
+      }
+      if (!rvcModelId) rvcModelId = rvc.models[0].id;
+      els.inputRvcModel.value = rvcModelId;
+      els.rvcStatusNote.innerHTML = `<strong style="color:var(--green)">✓ RVC Ready (${rvc.runner})</strong> · ${rvc.models.length} local voice model(s).`;
+    } else {
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = rvc.installed ? "No .pth models in rvc-engine/models/" : "RVC not installed yet (records raw vocal)";
+      els.inputRvcModel.appendChild(opt);
+      els.rvcStatusNote.innerHTML = rvc.installed
+        ? `Drop any <code>.pth</code> (+ optional <code>.index</code>) voice into <code>${escapeHtml(rvc.modelsDir)}</code>.`
+        : `<code>SING</code> already records & loops your voice right now. Installing local RVC enables AI singing voice conversion on your GTX 1070 Ti.`;
+    }
+  } catch {
+    els.rvcStatusNote.textContent = "Could not check RVC status.";
+  }
 }
 
 els.btnSettings.addEventListener("click", () => {
   els.inputModel.value = model;
   els.inputLoops.value = String(exportLoops);
+  els.inputRvcPitch.value = String(rvcPitch);
   checkHealth();
   els.settingsModal.classList.remove("hidden");
 });
@@ -596,10 +759,14 @@ $("btn-close-modal").addEventListener("click", () => els.settingsModal.classList
 $("btn-save-settings").addEventListener("click", () => {
   model = els.inputModel.value;
   exportLoops = parseInt(els.inputLoops.value, 10) || 2;
+  rvcModelId = els.inputRvcModel.value || "";
+  rvcPitch = parseInt(els.inputRvcPitch.value, 10) || 0;
   localStorage.setItem("helium_voice_model", model);
   localStorage.setItem("helium_export_loops", String(exportLoops));
+  localStorage.setItem("helium_rvc_model", rvcModelId);
+  localStorage.setItem("helium_rvc_pitch", String(rvcPitch));
   els.settingsModal.classList.add("hidden");
-  logStream("settings", "", `model=${model} export=${exportLoops}x`);
+  logStream("settings", "", `model=${model} export=${exportLoops}x rvc=${rvcModelId || "raw"}`);
 });
 $("btn-new-session").addEventListener("click", async () => {
   await fetch("/api/new-session", { method: "POST" });

@@ -93,9 +93,9 @@
         </div>
       </button>
 
-      <button id="btn-export-json" class="side-orb" title="Download song JSON code">
-        <span>{ }</span>
-        <small>CODE</small>
+      <button id="btn-export-json" class="side-orb" title="Record real singing & convert with local RVC AI voice">
+        <span id="sing-icon">♪</span>
+        <small id="sing-label">SING</small>
       </button>
     </div>
 
@@ -148,7 +148,25 @@
           <option value="1">1× loop</option>
         </select>
       </label>
+      <label class="field">
+        <span>Local RVC Singing Voice (GTX 1070 Ti)</span>
+        <select id="input-rvc-model">
+          <option value="">(Loading models…)</option>
+        </select>
+      </label>
+      <label class="field">
+        <span>RVC Voice Pitch Shift (semitones)</span>
+        <select id="input-rvc-pitch">
+          <option value="0">0 (same register)</option>
+          <option value="12">+12 (higher / female)</option>
+          <option value="-12">-12 (lower / male)</option>
+          <option value="5">+5</option>
+          <option value="-5">-5</option>
+        </select>
+      </label>
+      <p id="rvc-status-note" class="modal-note"></p>
       <div class="modal-actions">
+        <button id="btn-code-export" class="pill-btn">{ } JSON</button>
         <button id="btn-new-session" class="pill-btn">New Session</button>
         <button id="btn-save-settings" class="pill-btn primary">Done</button>
       </div>

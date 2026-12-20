@@ -11,6 +11,7 @@ if you ever explicitly choose it.
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+import base64
 import json
 import os
 import re
@@ -18,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -109,6 +111,94 @@ AGY_LOCK = threading.Lock()
 AGY_SESSION_ID: str | None = None
 SONGS_DIR = ROOT / "saved_songs"
 SONGS_DIR.mkdir(exist_ok=True)
+VOCALS_DIR = ROOT / "saved_vocals"
+VOCALS_DIR.mkdir(exist_ok=True)
+RVC_ROOT = ROOT.parent / "rvc-engine"
+RVC_MODELS_DIR = RVC_ROOT / "models"
+FFMPEG_BIN = shutil.which("ffmpeg") or shutil.which("ffmpeg.exe")
+RVC_LOCK = threading.Lock()
+
+
+def list_rvc_models() -> list[dict]:
+    models = []
+    if not RVC_MODELS_DIR.exists():
+        return models
+    for pth in sorted(RVC_MODELS_DIR.rglob("*.pth")):
+        index_matches = list(pth.parent.glob("*.index"))
+        models.append(
+            {
+                "id": pth.stem,
+                "name": pth.stem.replace("_", " ").replace("-", " "),
+                "pthPath": str(pth),
+                "indexPath": str(index_matches[0]) if index_matches else "",
+            }
+        )
+    return models
+
+
+def find_rvc_runner() -> dict:
+    applio_dir = RVC_ROOT / "Applio"
+    applio_py = applio_dir / "venv" / "Scripts" / "python.exe"
+    applio_core = applio_dir / "core.py"
+    if applio_py.exists() and applio_core.exists():
+        return {"type": "applio", "python": str(applio_py), "core": str(applio_core), "cwd": str(applio_dir)}
+    venv_py = RVC_ROOT / "venv" / "Scripts" / "python.exe"
+    if venv_py.exists():
+        return {"type": "rvc-python", "python": str(venv_py), "cwd": str(RVC_ROOT)}
+    return {"type": "none"}
+
+
+def convert_with_rvc(input_wav: Path, output_wav: Path, model_id: str, pitch_shift: int = 0) -> tuple[bool, str]:
+    runner = find_rvc_runner()
+    models = list_rvc_models()
+    if runner["type"] == "none":
+        return False, "RVC engine not installed yet (saved clean vocal audio)."
+    if not models:
+        return False, "No .pth voice model in rvc-engine/models/ yet (saved clean vocal audio)."
+
+    chosen = next((m for m in models if m["id"] == model_id), models[0])
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+    with RVC_LOCK:
+        if runner["type"] == "applio":
+            cmd = [
+                runner["python"],
+                runner["core"],
+                "infer",
+                "--pitch", str(int(pitch_shift)),
+                "--f0-method", "rmvpe",
+                "--input-path", str(input_wav),
+                "--output-path", str(output_wav),
+                "--pth-path", chosen["pthPath"],
+            ]
+            if chosen["indexPath"]:
+                cmd.extend(["--index-path", chosen["indexPath"]])
+        else:
+            cmd = [
+                runner["python"],
+                "-m", "rvc_python", "cli",
+                "-i", str(input_wav),
+                "-o", str(output_wav),
+                "-mp", chosen["pthPath"],
+                "-pi", str(int(pitch_shift)),
+                "-me", "rmvpe",
+                "-de", "cuda:0",
+            ]
+            if chosen["indexPath"]:
+                cmd.extend(["-ip", chosen["indexPath"]])
+
+        proc = subprocess.run(
+            cmd,
+            cwd=runner["cwd"],
+            capture_output=True,
+            text=True,
+            timeout=180,
+            creationflags=creationflags,
+        )
+        if proc.returncode != 0 or not output_wav.exists():
+            err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[:240]
+            return False, f"RVC conversion failed ({err}) — kept clean vocal audio."
+        return True, f"Converted with RVC voice: {chosen['name']}"
 
 
 def sanitize_song_id(name: str) -> str:
@@ -299,6 +389,34 @@ class StudioHandler(SimpleHTTPRequestHandler):
                 },
             )
             return
+        if self.path == "/api/rvc-status":
+            runner = find_rvc_runner()
+            models = list_rvc_models()
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "installed": runner["type"] != "none",
+                    "runner": runner["type"],
+                    "ffmpeg": bool(FFMPEG_BIN),
+                    "modelsDir": str(RVC_MODELS_DIR),
+                    "models": [{"id": m["id"], "name": m["name"]} for m in models],
+                },
+            )
+            return
+        if self.path.startswith("/api/vocals/"):
+            fname = Path(urllib.parse.unquote(self.path[len("/api/vocals/"):])).name
+            target = VOCALS_DIR / fname
+            if not target.exists():
+                self._send_json(404, {"error": "Vocal file not found"})
+                return
+            raw = target.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "audio/wav" if target.suffix == ".wav" else "audio/webm")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
         if self.path == "/api/songs":
             songs = []
             for p in sorted(SONGS_DIR.glob("*.json"), key=lambda x: x.stat().st_mtime, reverse=True):
@@ -375,6 +493,53 @@ class StudioHandler(SimpleHTTPRequestHandler):
                 self._send_json(200, result)
             except Exception as exc:
                 self._send_json(502, {"error": str(exc)})
+            return
+
+        if self.path == "/api/vocal-convert":
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                audio_b64 = str(body.get("audioBase64") or "")
+                ext = re.sub(r"[^a-z0-9]", "", str(body.get("ext") or "webm").lower()) or "webm"
+                model_id = str(body.get("modelId") or "").strip()
+                pitch_shift = int(body.get("pitchShift") or 0)
+                if not audio_b64:
+                    self._send_json(400, {"error": "Missing audioBase64."})
+                    return
+
+                stamp = int(time.time() * 1000)
+                raw_path = VOCALS_DIR / f"take_{stamp}_raw.{ext}"
+                norm_wav = VOCALS_DIR / f"take_{stamp}_in.wav"
+                out_wav = VOCALS_DIR / f"take_{stamp}_rvc.wav"
+                raw_path.write_bytes(base64.b64decode(audio_b64))
+
+                if FFMPEG_BIN:
+                    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                    ff = subprocess.run(
+                        [FFMPEG_BIN, "-y", "-i", str(raw_path), "-ac", "1", "-ar", "48000", str(norm_wav)],
+                        capture_output=True,
+                        timeout=30,
+                        creationflags=creationflags,
+                    )
+                    if ff.returncode != 0 or not norm_wav.exists():
+                        self._send_json(500, {"error": "ffmpeg could not decode uploaded recording."})
+                        return
+                else:
+                    norm_wav = raw_path
+
+                converted, msg = convert_with_rvc(norm_wav, out_wav, model_id, pitch_shift)
+                final_file = out_wav if converted and out_wav.exists() else norm_wav
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "converted": converted,
+                        "audioUrl": f"/api/vocals/{final_file.name}",
+                        "message": msg,
+                    },
+                )
+            except Exception as exc:
+                self._send_json(500, {"error": str(exc)})
             return
 
         if self.path == "/api/songs":

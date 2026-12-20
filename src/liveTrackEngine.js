@@ -685,6 +685,9 @@ export class LiveTrackEngine {
     this.analyser = null;
     this.trackBuses = new Map();
     this.trackSignatures = new Map();
+    this.audioBuffers = new Map(); // url -> AudioBuffer cache
+    this.loadingBuffers = new Set();
+    this.activeSources = new Set();
 
     this.isPlaying = false;
     this.timerId = null;
@@ -738,6 +741,11 @@ export class LiveTrackEngine {
 
     // Rebuild track buses only when a track's FX/type/pan config changes
     const tracks = song.tracks || {};
+    for (const tr of Object.values(tracks)) {
+      if (tr.type === "audio" && tr.audioUrl && !this.audioBuffers.has(tr.audioUrl) && !this.loadingBuffers.has(tr.audioUrl)) {
+        this.loadAudioBuffer(tr.audioUrl);
+      }
+    }
     for (const id of this.trackBuses.keys()) {
       if (!(id in tracks)) {
         try { this.trackBuses.get(id).trackGain.disconnect(); } catch {}
@@ -777,12 +785,35 @@ export class LiveTrackEngine {
     this.timerId = setInterval(() => this.scheduler(), 25);
   }
 
+  async loadAudioBuffer(url) {
+    if (!this.ctx || !url) return null;
+    if (this.audioBuffers.has(url)) return this.audioBuffers.get(url);
+    this.loadingBuffers.add(url);
+    try {
+      const res = await fetch(url);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const ab = await res.arrayBuffer();
+      const decoded = await this.ctx.decodeAudioData(ab);
+      this.audioBuffers.set(url, decoded);
+      return decoded;
+    } catch (err) {
+      console.warn("Could not load vocal audio buffer:", url, err);
+      return null;
+    } finally {
+      this.loadingBuffers.delete(url);
+    }
+  }
+
   stop() {
     this.isPlaying = false;
     if (this.timerId) {
       clearInterval(this.timerId);
       this.timerId = null;
     }
+    for (const src of this.activeSources) {
+      try { src.stop(); } catch {}
+    }
+    this.activeSources.clear();
   }
 
   resetPosition() {
@@ -814,6 +845,28 @@ export class LiveTrackEngine {
       if (tr.muted || (anySolo && !tr.solo)) continue;
       const bus = this.trackBuses.get(id);
       if (!bus) continue;
+
+      if (tr.type === "audio") {
+        const loopSteps = Math.max(16, (song.bars || 4) * 16);
+        if (step % loopSteps === 0 && tr.audioUrl) {
+          const buf = this.audioBuffers.get(tr.audioUrl);
+          if (buf) {
+            const src = this.ctx.createBufferSource();
+            src.buffer = buf;
+            src.connect(bus.input);
+            src.start(time);
+            const maxDur = loopSteps * stepDur;
+            if (buf.duration > maxDur) {
+              src.stop(time + maxDur);
+            }
+            this.activeSources.add(src);
+            src.onended = () => this.activeSources.delete(src);
+            setTimeout(() => { this.meters.leadPulse = 1.0; }, delayMs);
+          }
+        }
+        continue;
+      }
+
       const res = scheduleTrackAtStep(this.ctx, this.graph, bus, tr, step, time, stepDur, song);
       if (res) {
         setTimeout(() => {
@@ -882,6 +935,19 @@ export class LiveTrackEngine {
       for (const [id, tr] of Object.entries(tracks)) {
         const bus = buses.get(id);
         if (!bus) continue;
+        if (tr.type === "audio") {
+          if (step % loopSteps === 0 && tr.audioUrl) {
+            const buf = this.audioBuffers.get(tr.audioUrl) || (this.ctx ? await this.loadAudioBuffer(tr.audioUrl) : null);
+            if (buf) {
+              const src = offline.createBufferSource();
+              src.buffer = buf;
+              src.connect(bus.input);
+              src.start(t);
+              if (buf.duration > loopSteps * stepDur) src.stop(t + loopSteps * stepDur);
+            }
+          }
+          continue;
+        }
         scheduleTrackAtStep(offline, graph, bus, tr, step, t, stepDur, song);
       }
     }
