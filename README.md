@@ -1,43 +1,44 @@
 # Helium Disco Studio
 
-A browser-based live voice, hum, code, and 3D music studio inspired by Google's Dec 18, 2026 **Gemini Helium coding demo, disco edition**.
+A blank-start, voice-first, live-coding music studio with a full-bleed 3D neon tunnel visualizer—inspired by Google's Dec 18, 2026 **Gemini Helium coding demo, disco edition**.
 
-## Run It
+For AI agents and contributors building on or modifying this repo, see **[AGENTS.md](./AGENTS.md)**.
+
+## Quick Start
 
 ```powershell
-python server.py
+python server.py 8765
 ```
 
-Then open **http://localhost:8765** in Chrome or Edge (serving over `http://localhost` or HTTPS enables microphone permissions for voice commands and hum/sing pitch detection).
+Open **http://localhost:8765** in Chrome or Edge.
 
-### Live Gemini Helium Backend (Uses Your Existing Antigravity Quota)
+### Mobile Access Over Tailscale (iPhone 16 Ready)
 
-By default, `server.py` connects to your local signed-in **Antigravity CLI (`agy`)** using **`gemini-helium-low`** (`POST /api/interpret`).
+Mobile browsers require HTTPS for microphone permissions. Expose the local server on your tailnet with:
 
-- **No API key required**
-- **No pay-as-you-go API credits** — uses your existing Google Antigravity quota directly
-- Switch between `gemini-helium-low` (fastest), `medium`, `high`, or `xhigh` inside **⚙ AI Mode**
-- Optionally configure a separate `GEMINI_API_KEY` via `.env` (see `.env.example`) if you ever prefer direct Gemini Developer API calls
+```powershell
+tailscale serve --bg --https=8445 http://127.0.0.1:8765
+```
 
-## Features
+Open `https://<your-machine>.<tailnet>.ts.net:8445` in Safari and optionally **Share → Add to Home Screen** for full-screen Dynamic Island layout.
 
-- **▶ Demo Build**: Choreographed voice-like `JSON_STREAM` sequence building a full disco track layer by layer (`Dm7 (2 bars) → Fmaj7 → G`, four-on-the-floor drums, octave bass, organ with Leslie + phaser, sparkle lead + sidechain).
-- **Glowing Blue Mic Dial (`SPEAK`)**: Continuous voice command control via the Web Speech API—say *literally anything* to reshape the song.
-- **Hum Melody Mode**: Autocorrelation pitch detection turns hummed/sung melodies into notes quantized to the active key and looped into the track.
-- **Full DSP & Live Patterns**: Drive/fuzz saturation, lo-fi bitcrusher, master resonant filter (underwater/muffled/radio/bright), sidechain pump, detune/warble, pitch transpose (`-12..+12` st), swing, humanize, custom 16-step drum/chord/bass patterns, individual drum part toggles (`Kick`, `Snare`, `Open Hat`, `Closed Hat`), and synth waveforms.
-- **Undo / Reset + Live Diffs**: Every prompt shows a live diff badge of what changed; one-click **↶ Undo** and **↺ Reset**.
-- **`JSON_STREAM` & Live Code Panel**: Watches every prompt become structured intents in real time, and lets you edit the live JSON track state directly.
-- **3D Neon Tunnel Visualizer**: Beat-reactive glowing circular rings, perspective light pathway, floating blocks, radial FFT crown, waveform ribbon, and Leslie rotation swirl.
+## Key Features
+
+- **Starts 100% blank:** Full-bleed 3D neon tunnel visualizer, subtle floating `JSON_STREAM` overlay, glowing blue **`SPEAK`** dial, and minimal corner icons (`↓ WAV`, `♡` Save, `♫` Library, `↶`, `↺`, `⌨`, `⚙`).
+- **Uses your existing Antigravity quota:** `server.py` calls your local signed-in `agy` CLI (`gemini-helium-low` by default) via `POST /api/interpret`—zero API keys or pay-as-you-go credits required. (Optional standalone `GEMINI_API_KEY` via `.env` is also supported.)
+- **Unlimited instrument layers:** 19 built-in synth voices (`disco_poly`, `rhodes`, `organ`, `strings`, `brass`, `pad`, `choir`, `clav`, `pluck`, `bell`, `flute`, `piano`, `bass_disco`, `bass_acid`, `bass_sub`, `bass_slap`, `lead_synth`, `lead_square`, `cello`) and 11 drum/percussion sounds (`kick`, `snare`, `clap`, `closedHat`, `openHat`, `conga`, `cowbell`, `shaker`, `rim`, `tom`, `crash`), plus per-track Leslie/phaser/reverb/delay/drive and master filter/crush/sidechain/detune.
+- **Voice-triggered Hum & Sing modes:** Say *"Hey, I want to hum some guitar"* (or bassline, flute, etc.) and a glowing **`Enter hum mode`** button appears—tap, hum with live pitch/level metering, and it drops straight into the song as the requested instrument.
+- **Local AI singing-voice conversion (optional):** Connects to local **Applio / RVC** on your GPU (`../rvc-engine/`). Drop any `.pth` (+ optional `.index`) singing voice model into `../rvc-engine/models/`, pick it in **`⚙`**, and tap **`SING`**.
+- **Saved Songs Library (`♡` / `♫`):** Server-side persistence in `saved_songs/` (gitignored), shared seamlessly across desktop and phone.
+- **True 48 kHz Stereo WAV Export (`↓ WAV`):** Offline render of your full mix (including vocal layers and reverb/delay tails) directly to `.wav`.
 
 ## Files
 
-- `index.html` — Studio shell, DSP rack, modals, and command dock
-- `styles.css` — Neon glassmorphic obsidian/magenta/cyan styling
-- `src/musicTheory.js` — Chord parser, voicings, scales, style & mood presets
-- `src/intentParser.js` — Local Smart fallback parser + full-control Gemini schema
-- `src/audioEngine.js` — Sample-accurate Web Audio synth, custom step patterns, DSP FX (drive, bitcrush, filter, sidechain, Leslie, 4-stage phaser, shimmer reverb, tempo delay)
-- `src/voiceEngine.js` — Web Speech API voice controller + ACF2+ pitch detector
-- `src/visualizer.js` — 3D neon tunnel & audio-reactive canvas renderer
-- `src/app.js` — App state, undo stack, `JSON_STREAM` log, live code editor, Antigravity backend integration
-- `server.py` — Zero-dependency local HTTP + Antigravity CLI (`agy`) proxy backend
-- `.env.example` — Optional template if using a standalone Gemini Developer API key
+- `AGENTS.md` — Architecture, invariants, API contract, and verification instructions for AI agents/contributors
+- `index.html` & `styles.css` — Minimal mobile-first glassmorphic UI with iPhone 16 safe areas and bottom sheets
+- `server.py` — Zero-dependency HTTP server + `agy` CLI proxy + saved songs API + local RVC runner
+- `src/liveTrackEngine.js` — Unlimited-layer Web Audio synth engine + loop-synced audio layers + WAV exporter
+- `src/voiceEngine.js` — Web Speech API (iOS-tuned single-shot + desktop continuous) & ACF2+ pitch detector
+- `src/visualizer.js` — Full-bleed 3D neon tunnel & audio-reactive canvas renderer
+- `src/musicTheory.js` — MIDI/chord parsing, voicings, scales, and palettes
+- `src/app.js` — App state, voice orchestration, `promptAction` flows, library, and settings
