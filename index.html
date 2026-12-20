@@ -1,0 +1,366 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Helium Disco Studio — Live Voice, Code & 3D Music</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div id="app">
+    <!-- Full-bleed 3D Neon Visualizer Canvas -->
+    <canvas id="visualizer"></canvas>
+    <div class="vignette"></div>
+
+    <!-- Top Studio Header Bar -->
+    <header class="topbar glass">
+      <div class="brand">
+        <div class="brand-ring">
+          <span class="sparkle">✦</span>
+        </div>
+        <div>
+          <h1>Helium Disco Studio</h1>
+          <div class="subtitle">Voice · Hum · Live Code · 3D Audio Visualizer</div>
+        </div>
+      </div>
+
+      <div class="session-pills">
+        <span class="pill"><span class="label">KEY</span> <strong id="hud-key">D minor</strong></span>
+        <span class="pill"><span class="label">BPM</span> <strong id="hud-bpm">122</strong></span>
+        <span class="pill"><span class="label">STYLE</span> <strong id="hud-style">disco</strong></span>
+        <span class="pill chord-pill"><span class="label">CHORD</span> <strong id="hud-chord">—</strong></span>
+        <span class="pill bar-pill"><span class="label">BAR</span> <strong id="hud-bar">1.1</strong></span>
+      </div>
+
+      <div class="topbar-actions">
+        <button id="btn-undo" class="btn ghost small" title="Undo last change">
+          <span>↶ Undo</span>
+        </button>
+        <button id="btn-reset" class="btn ghost small" title="Reset track to clean default">
+          <span>↺ Reset</span>
+        </button>
+        <button id="btn-demo-seq" class="btn ghost" title="Run the choreographed Disco Demo build-up">
+          <span>▶ Demo Build</span>
+        </button>
+        <button id="btn-export" class="btn ghost" title="Download current track JSON">
+          <span>↓ Export</span>
+        </button>
+        <button id="btn-settings" class="btn ghost" title="Configure optional Gemini API key">
+          <span>⚙ AI Mode</span>
+        </button>
+        <button id="btn-fullscreen" class="btn ghost icon-only" title="Toggle fullscreen visualizer">
+          <span>⛶</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Main Overlay Workspace -->
+    <main class="workspace">
+      <!-- Left Panel: JSON_STREAM Overlay -->
+      <aside class="panel left-panel glass">
+        <div class="panel-header">
+          <div class="panel-title">
+            <span class="dot pulse-amber"></span>
+            JSON_STREAM
+          </div>
+          <div class="panel-tabs">
+            <button class="tab active" data-tab="stream">Stream</button>
+            <button class="tab" data-tab="code">Live Code</button>
+          </div>
+        </div>
+
+        <!-- Stream Tab -->
+        <div id="tab-stream" class="tab-content active">
+          <div class="session-meta" id="session-meta"></div>
+          <div id="json-stream" class="json-stream"></div>
+        </div>
+
+        <!-- Live Editable Code Tab -->
+        <div id="tab-code" class="tab-content">
+          <div class="code-toolbar">
+            <span class="hint">Edit JSON directly to live-code the track</span>
+            <button id="btn-apply-code" class="btn primary small">Apply</button>
+          </div>
+          <textarea id="live-code-editor" spellcheck="false"></textarea>
+          <div id="code-error" class="code-error hidden"></div>
+        </div>
+      </aside>
+
+      <!-- Center Stage: Floating Dial, Pitch HUD & Transport -->
+      <section class="center-stage">
+        <div id="status-toast" class="status-toast hidden"></div>
+
+        <!-- Pitch Detection Overlay (active in Hum/Sing mode) -->
+        <div id="hum-hud" class="hum-hud glass hidden">
+          <div class="hum-row">
+            <span class="dot pulse-cyan"></span>
+            <span id="hum-status-text">Listening for melody… hum or sing!</span>
+            <span id="hum-timer" class="mono">0.0s</span>
+          </div>
+          <div class="pitch-readout">
+            <span id="hum-note" class="note-big">—</span>
+            <span id="hum-freq" class="mono muted">0 Hz</span>
+          </div>
+          <div class="cents-bar"><div id="hum-cents-indicator"></div></div>
+          <div id="hum-captured-preview" class="captured-notes mono"></div>
+        </div>
+
+        <!-- Glowing Blue Hardware Dial (inspired by the X post intro) -->
+        <div class="dial-wrapper">
+          <button id="btn-mic-dial" class="mic-dial" title="Toggle voice command listening (Spacebar to play/pause)">
+            <div class="dial-ring outer"></div>
+            <div class="dial-ring inner"></div>
+            <div class="dial-core">
+              <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" />
+                <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+                <line x1="12" y1="19" x2="12" y2="22" />
+              </svg>
+              <span id="dial-label">SPEAK</span>
+            </div>
+          </button>
+
+          <button id="btn-hum-toggle" class="hum-pill-btn glass" title="Hum or sing a melody to quantize into the track">
+            <span class="wave-icon">∿</span>
+            <span id="hum-btn-label">Hum Melody</span>
+          </button>
+        </div>
+
+        <!-- Live Transcript Preview -->
+        <div id="live-transcript" class="live-transcript">
+          Press <strong>Demo Build</strong>, tap a prompt chip, or click the dial and speak
+        </div>
+      </section>
+
+      <!-- Right Panel: Mixer, Effects & Progression -->
+      <aside class="panel right-panel glass">
+        <div class="panel-header">
+          <div class="panel-title">
+            <span class="dot pulse-pink"></span>
+            Studio Rack
+          </div>
+          <div class="bpm-control">
+            <button id="bpm-down" class="mini-btn" title="Decrease BPM">−</button>
+            <input id="bpm-input" type="number" min="70" max="180" value="122" />
+            <button id="bpm-up" class="mini-btn" title="Increase BPM">+</button>
+          </div>
+        </div>
+
+        <!-- Active Progression Pills -->
+        <div class="section">
+          <div class="section-label">PROGRESSION <span class="muted" id="prog-info">2 bars / chord</span></div>
+          <div id="chord-grid" class="chord-grid"></div>
+        </div>
+
+        <!-- Style Selector -->
+        <div class="section">
+          <div class="section-label">STYLE ENGINE</div>
+          <div class="style-grid" id="style-grid">
+            <button class="style-chip active" data-style="disco">Disco</button>
+            <button class="style-chip" data-style="funk">Funk</button>
+            <button class="style-chip" data-style="synthwave">Synthwave</button>
+            <button class="style-chip" data-style="house">House</button>
+            <button class="style-chip" data-style="chill">Chill</button>
+            <button class="style-chip" data-style="trap">Trap</button>
+          </div>
+        </div>
+
+        <!-- Channel Mixer -->
+        <div class="section">
+          <div class="section-label">MIXER</div>
+          <div id="mixer-channels" class="mixer-channels"></div>
+        </div>
+
+        <!-- FX Rack (Organ Leslie + Phaser + Reverb + Delay) -->
+        <div class="section">
+          <div class="section-label">FX RACK</div>
+          <div class="fx-grid">
+            <div class="fx-card">
+              <div class="fx-top">
+                <span>Leslie Speaker</span>
+                <button id="fx-leslie" class="fx-toggle">OFF</button>
+              </div>
+              <div class="fx-speed-row">
+                <button class="mini-chip active" data-leslie="slow">Slow</button>
+                <button class="mini-chip" data-leslie="fast">Fast</button>
+              </div>
+            </div>
+            <div class="fx-card">
+              <div class="fx-top">
+                <span>Phaser</span>
+                <button id="fx-phaser" class="fx-toggle">OFF</button>
+              </div>
+              <input id="fx-phaser-depth" type="range" min="0" max="1" step="0.01" value="0.6" />
+            </div>
+            <div class="fx-card">
+              <div class="fx-top">
+                <span>Shimmer Reverb</span>
+                <span id="fx-reverb-val" class="mono muted">30%</span>
+              </div>
+              <input id="fx-reverb" type="range" min="0" max="0.9" step="0.01" value="0.3" />
+            </div>
+            <div class="fx-card">
+              <div class="fx-top">
+                <span>Tempo Delay</span>
+                <span id="fx-delay-val" class="mono muted">20%</span>
+              </div>
+              <input id="fx-delay" type="range" min="0" max="0.7" step="0.01" value="0.2" />
+            </div>
+            <div class="fx-card">
+              <div class="fx-top">
+                <span>Drive / Fuzz</span>
+                <span id="fx-drive-val" class="mono muted">0%</span>
+              </div>
+              <input id="fx-drive" type="range" min="0" max="1" step="0.01" value="0" />
+            </div>
+            <div class="fx-card">
+              <div class="fx-top">
+                <span>Lo-Fi Crush</span>
+                <span id="fx-crush-val" class="mono muted">0%</span>
+              </div>
+              <input id="fx-crush" type="range" min="0" max="1" step="0.01" value="0" />
+            </div>
+            <div class="fx-card">
+              <div class="fx-top">
+                <span>Master Filter</span>
+                <span id="fx-cutoff-val" class="mono muted">18kHz</span>
+              </div>
+              <input id="fx-cutoff" type="range" min="180" max="18000" step="20" value="18000" />
+            </div>
+            <div class="fx-card">
+              <div class="fx-top">
+                <span>Sidechain Pump</span>
+                <span id="fx-sidechain-val" class="mono muted">0%</span>
+              </div>
+              <input id="fx-sidechain" type="range" min="0" max="1" step="0.01" value="0" />
+            </div>
+            <div class="fx-card">
+              <div class="fx-top">
+                <span>Detune / Warble</span>
+                <span id="fx-detune-val" class="mono muted">0¢</span>
+              </div>
+              <input id="fx-detune" type="range" min="0" max="140" step="1" value="0" />
+            </div>
+            <div class="fx-card">
+              <div class="fx-top">
+                <span>Pitch Shift</span>
+                <span id="fx-transpose-val" class="mono muted">0 st</span>
+              </div>
+              <input id="fx-transpose" type="range" min="-12" max="12" step="1" value="0" />
+            </div>
+          </div>
+        </div>
+
+        <!-- Drum Part Toggles -->
+        <div class="section">
+          <div class="section-label">DRUM PARTS</div>
+          <div class="style-grid" id="drum-parts-grid">
+            <button class="style-chip active" data-drum="kick">Kick</button>
+            <button class="style-chip active" data-drum="snare">Snare</button>
+            <button class="style-chip active" data-drum="openHat">Open Hat</button>
+            <button class="style-chip active" data-drum="closedHat">Closed Hat</button>
+          </div>
+        </div>
+
+        <!-- Mini Audition Keyboard (for jamming or no-mic melody entry) -->
+        <div class="section">
+          <div class="section-label">
+            JAM KEYS
+            <span class="muted">Click to play / record lead</span>
+          </div>
+          <div id="mini-keyboard" class="mini-keyboard"></div>
+        </div>
+      </aside>
+    </main>
+
+    <!-- Bottom Command Dock -->
+    <footer class="dock glass">
+      <div class="transport">
+        <button id="btn-play" class="btn primary play-btn" title="Play / Pause (Space)">
+          <span id="play-icon">▶</span>
+        </button>
+        <button id="btn-clear-lead" class="btn ghost small" title="Clear recorded lead melody">
+          Clear Lead
+        </button>
+      </div>
+
+      <div class="prompt-area">
+        <div class="prompt-chips" id="prompt-chips">
+          <button class="chip" data-prompt="Make it sound worse and cursed">“Worse &amp; cursed”</button>
+          <button class="chip" data-prompt="Make it cleaner and punchier">“Cleaner banger”</button>
+          <button class="chip" data-prompt="Make it sound underwater">“Underwater”</button>
+          <button class="chip" data-prompt="Sad slow halftime with huge reverb">“Sad halftime”</button>
+          <button class="chip" data-prompt="Acid square bass with heavy sidechain">“Acid + sidechain”</button>
+          <button class="chip" data-prompt="Add an organ with a Leslie speaker and phaser">“Organ + Leslie”</button>
+          <button class="chip" data-prompt="Remove the kick and add chaotic arp">“No kick + chaos”</button>
+          <button class="chip" data-prompt="D minor 7, 2 bars, into F major 7, into G">“Dm7 → Fmaj7 → G”</button>
+        </div>
+
+        <form id="prompt-form" class="prompt-form">
+          <span class="prompt-chevron">✦</span>
+          <input
+            id="prompt-input"
+            type="text"
+            placeholder="Say literally anything… e.g. 'make it cursed', 'underwater', 'sad trap', 'mute snare', 'acid bass', 'reset'"
+            autocomplete="off"
+          />
+          <button type="submit" class="btn primary">Send</button>
+        </form>
+      </div>
+
+      <div class="mode-badge" id="ai-mode-badge" title="Click AI Mode in top bar to connect Gemini API">
+        <span class="dot pulse-green"></span>
+        <span id="ai-mode-text">Local Instant</span>
+      </div>
+    </footer>
+
+    <!-- Settings Modal (Optional Gemini API Integration) -->
+    <div id="settings-modal" class="modal hidden">
+      <div class="modal-card glass">
+        <div class="modal-header">
+          <h2>Live Gemini Helium Backend</h2>
+          <button id="btn-close-modal" class="btn ghost icon-only">✕</button>
+        </div>
+        <p class="modal-desc" id="backend-status-banner">
+          Checking Antigravity CLI backend…
+        </p>
+        <p class="modal-desc">
+          <strong>Default: Antigravity Quota (<code>agy</code> CLI)</strong> — runs locally through your existing
+          signed-in Google Antigravity account. <strong>No API key, no pay-as-you-go credits.</strong>
+        </p>
+        <label class="field">
+          <span>Model (Antigravity CLI)</span>
+          <select id="input-model" style="padding:9px 11px;border-radius:9px;border:1px solid rgba(255,255,255,0.16);background:rgba(0,0,0,0.45);color:var(--text);font-family:var(--mono);font-size:12px;">
+            <option value="gemini-helium-low">gemini-helium-low (Fastest — recommended for voice)</option>
+            <option value="gemini-helium-medium">gemini-helium-medium (Balanced)</option>
+            <option value="gemini-helium-high">gemini-helium-high (Extra creative)</option>
+            <option value="gemini-helium-xhigh">gemini-helium-xhigh (Deepest thinking)</option>
+          </select>
+        </label>
+        <label class="field checkbox-field">
+          <input id="input-use-ai" type="checkbox" checked />
+          <span>Use live Gemini Helium on every prompt</span>
+        </label>
+        <details style="font-size:11.5px;color:var(--muted);">
+          <summary style="cursor:pointer;margin-bottom:8px;">Optional: use a separate Gemini API key instead</summary>
+          <label class="field">
+            <span>Gemini Developer API Key (leave blank to use Antigravity quota)</span>
+            <input id="input-api-key" type="password" placeholder="AIza... (optional)" autocomplete="off" />
+          </label>
+          <label class="field checkbox-field" style="margin-top:6px;">
+            <input id="input-save-env" type="checkbox" />
+            <span>Save key to local <code>helium-disco-studio/.env</code></span>
+          </label>
+        </details>
+        <div class="modal-actions">
+          <button id="btn-new-session" class="btn ghost" title="Start a fresh Antigravity conversation ID">New Session</button>
+          <button id="btn-clear-key" class="btn ghost">Clear Key</button>
+          <button id="btn-save-settings" class="btn primary">Save</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="src/app.js"></script>
+</body>
+</html>
