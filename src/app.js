@@ -28,8 +28,8 @@ function createBlankSong() {
       drive: 0,
       crush: 0,
       sidechain: 0,
-      reverb: 0.28,
-      delay: 0.18,
+      reverb: 0.14,
+      delay: 0.06,
       detune: 0,
       volume: 0.88
     },
@@ -408,7 +408,7 @@ const humRecorder = new HumRecorder({
     const isBass = voiceName.startsWith("bass");
     const isCello = voiceName === "cello";
     const isGuitar = voiceName.startsWith("guitar");
-    const fx = spec?.fx || (isGuitar ? { reverb: 0.22, delay: 0.1 } : { reverb: 0.32, delay: 0.14 });
+    const fx = spec?.fx || (isGuitar ? { reverb: 0.1, delay: 0, drive: 0 } : { reverb: 0.22, delay: 0.08 });
     const vol = typeof spec?.volume === "number" ? Math.max(0.2, Math.min(1, spec.volume)) : 0.85;
 
     // Shift octave automatically to match the target instrument
