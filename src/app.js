@@ -357,22 +357,26 @@ function applyCapturedHumNotes(notes, spec, detectedBpm = null) {
   const vol = typeof spec?.volume === "number" ? Math.max(0.2, Math.min(1, spec.volume)) : 0.85;
 
   const isLead = voiceName.startsWith("lead") || voiceName === "flute" || voiceName === "bell" || voiceName === "pluck";
+  // Compute ONE uniform octave shift for the entire melody so intervals NEVER flip upside down!
+  const sortedMidis = notes.map((n) => n.midi).sort((a, b) => a - b);
+  const medMidi = sortedMidis[Math.floor(sortedMidis.length / 2)] || 60;
+  let octaveShift = 0;
+  if (isBass) {
+    while (medMidi + octaveShift > 50) octaveShift -= 12;
+    while (medMidi + octaveShift < 34) octaveShift += 12;
+  } else if (isCello) {
+    while (medMidi + octaveShift > 62) octaveShift -= 12;
+    while (medMidi + octaveShift < 44) octaveShift += 12;
+  } else if (isGuitar) {
+    while (medMidi + octaveShift > 68) octaveShift -= 12;
+    while (medMidi + octaveShift < 50) octaveShift += 12;
+  } else if (isLead) {
+    while (medMidi + octaveShift < 60) octaveShift += 12;
+    while (medMidi + octaveShift > 78) octaveShift -= 12;
+  }
+
   const mappedEvents = notes.map((n) => {
-    let m = n.midi;
-    if (isBass) {
-      while (m > 55) m -= 12;
-      while (m < 36) m += 12;
-    } else if (isCello) {
-      while (m > 67) m -= 12;
-      while (m < 45) m += 12;
-    } else if (isGuitar) {
-      while (m > 74) m -= 12;
-      while (m < 48) m += 12;
-    } else if (isLead) {
-      // Lift low male hums (e.g. C3) cleanly up into bright synth lead register (C4–C5)
-      while (m < 60) m += 12;
-      while (m > 84) m -= 12;
-    }
+    const m = Math.max(28, Math.min(92, n.midi + octaveShift));
     return {
       step: n.step,
       notes: [midiToName(m)],

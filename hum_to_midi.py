@@ -61,10 +61,11 @@ def extract_notes(wav_path: str, bpm: float = 0, max_steps: int = 64) -> dict:
         return {"notes": [], "bpm": bpm or 120, "detectedBpm": None}
 
     # Convert to float MIDI and filter unvoiced/weak frames
-    rms_thresh = max(0.01, float(np.percentile(rms, 85)) * 0.2)
+    # Use a gentle 50th-percentile floor so one loud opening breath never deletes softer middle notes!
+    rms_thresh = max(0.008, float(np.percentile(rms, 50)) * 0.28)
     midi_curve = np.full(n_frames, np.nan, dtype=np.float64)
     for i in range(n_frames):
-        if voiced_flag[i] and np.isfinite(f0[i]) and rms[i] >= rms_thresh and voiced_prob[i] >= 0.35:
+        if voiced_flag[i] and np.isfinite(f0[i]) and rms[i] >= rms_thresh and voiced_prob[i] >= 0.25:
             midi_curve[i] = librosa.hz_to_midi(f0[i])
 
     # Median-smooth valid points (5 frames ~ 58ms) to eliminate transition scoops/vibrato jitter
@@ -119,11 +120,11 @@ def extract_notes(wav_path: str, bpm: float = 0, max_steps: int = 64) -> dict:
     if cur:
         raw_groups.append(cur)
 
-    # Keep ONLY real musical notes (>= 10 frames / ~115ms) — drops brief slide-in scoops like D3/B2/A2!
+    # Only skip extreme trailing/leading dips — keep every real musical note >= 8 frames (~93ms)
     good_notes = []
     for g in raw_groups:
         dur_sec = (g[-1] - g[0] + 1) * frame_dur
-        if len(g) < 10 or dur_sec < 0.115:
+        if len(g) < 8 or dur_sec < 0.093:
             continue
         vals = midi_curve[g]
         if len(vals) >= 12:
@@ -132,7 +133,8 @@ def extract_notes(wav_path: str, bpm: float = 0, max_steps: int = 64) -> dict:
         else:
             core = vals
         pitch = int(round(float(np.median(core))))
-        while pitch < 45:
+        # Allow natural low male voices down to C2 (36) — NEVER fold G#2/G2 up an octave!
+        while pitch < 36:
             pitch += 12
         while pitch > 84:
             pitch -= 12
