@@ -167,12 +167,12 @@ def convert_with_rvc(input_wav: Path, output_wav: Path, model_id: str, pitch_shi
                 "infer",
                 "--pitch", str(int(pitch_shift)),
                 "--f0-method", "rmvpe",
+                "--f0-autotune",
                 "--input-path", str(input_wav),
                 "--output-path", str(output_wav),
                 "--pth-path", chosen["pthPath"],
+                "--index-path", chosen["indexPath"] or "",
             ]
-            if chosen["indexPath"]:
-                cmd.extend(["--index-path", chosen["indexPath"]])
         else:
             cmd = [
                 runner["python"],
