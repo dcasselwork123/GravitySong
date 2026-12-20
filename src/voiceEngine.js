@@ -25,8 +25,10 @@ export class VoiceCommandController {
     if (this.listening) return true;
 
     const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    const isIOS = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
     this.recognition = new SR();
-    this.recognition.continuous = true;
+    // iOS Safari handles single-utterance restart much more reliably than continuous=true
+    this.recognition.continuous = !isIOS;
     this.recognition.interimResults = true;
     this.recognition.lang = "en-US";
 
@@ -64,12 +66,15 @@ export class VoiceCommandController {
     this.recognition.onend = () => {
       this.listening = false;
       if (this.shouldRestart) {
-        try {
-          this.recognition.start();
-        } catch {
-          this.shouldRestart = false;
-          this.onStatus(false);
-        }
+        setTimeout(() => {
+          if (!this.shouldRestart) return;
+          try {
+            this.recognition.start();
+          } catch {
+            this.shouldRestart = false;
+            this.onStatus(false);
+          }
+        }, isIOS ? 220 : 60);
       } else {
         this.onStatus(false);
       }

@@ -611,6 +611,13 @@ window.addEventListener("keydown", (e) => {
   }
 });
 
+// Unlock iOS Safari Web Audio on the very first tap/pointer gesture
+function unlockMobileAudio() {
+  engine.ensureContext();
+}
+window.addEventListener("pointerdown", unlockMobileAudio, { once: true, passive: true });
+window.addEventListener("touchstart", unlockMobileAudio, { once: true, passive: true });
+
 // Boot 100% blank!
 logStream("session.ready", "blank canvas initialized", "gemini-helium-low (Antigravity quota)");
 renderHud();

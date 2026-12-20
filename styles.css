@@ -14,11 +14,14 @@
 html, body {
   width: 100%;
   height: 100%;
+  height: 100dvh;
   overflow: hidden;
   background: #07020c;
   color: var(--text);
   font-family: var(--sans);
   -webkit-font-smoothing: antialiased;
+  -webkit-tap-highlight-color: transparent;
+  -webkit-touch-callout: none;
   touch-action: manipulation;
 }
 
@@ -48,11 +51,11 @@ html, body {
   left: 0;
   right: 0;
   z-index: 10;
-  padding: 16px 20px;
+  padding: calc(env(safe-area-inset-top, 0px) + 14px) calc(env(safe-area-inset-right, 0px) + 18px) 10px calc(env(safe-area-inset-left, 0px) + 18px);
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 10px;
   pointer-events: none;
 }
 
@@ -303,10 +306,11 @@ html, body {
 /* Bottom Centered Voice Stage */
 .voice-stage {
   position: fixed;
-  bottom: 24px;
+  bottom: calc(env(safe-area-inset-bottom, 0px) + 22px);
   left: 0;
   right: 0;
   z-index: 12;
+  padding: 0 calc(env(safe-area-inset-right, 0px) + 14px) 0 calc(env(safe-area-inset-left, 0px) + 14px);
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -609,13 +613,171 @@ html, body {
   gap: 6px;
 }
 
-/* Mobile polish */
+/* Mobile layout tuned for iPhone 16 (393x852), Dynamic Island, & Safari 100dvh */
 @media (max-width: 640px) {
-  .json-stream-overlay {
-    width: 88vw;
-    max-height: 30vh;
-    font-size: 9.5px;
-    top: 62px;
+  .corner-top {
+    padding: calc(env(safe-area-inset-top, 0px) + 10px) 14px 8px;
+    gap: 8px;
   }
-  .layer-pills { top: auto; bottom: 185px; max-width: 92vw; }
+
+  .corner-brand {
+    min-width: 0;
+    flex: 1;
+    gap: 6px;
+    flex-wrap: wrap;
+    row-gap: 1px;
+  }
+
+  #song-title {
+    font-size: 13px;
+    max-width: 145px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .meta-dot { display: none; }
+
+  #hud-meta {
+    width: 100%;
+    font-size: 10px;
+    line-height: 1.2;
+    padding-left: 21px;
+  }
+
+  .corner-actions {
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .icon-btn {
+    width: 38px;
+    height: 38px;
+    font-size: 15px;
+  }
+
+  .pill-btn {
+    height: 38px;
+    padding: 0 11px;
+    font-size: 10.5px;
+  }
+
+  .json-stream-overlay {
+    top: calc(env(safe-area-inset-top, 0px) + 66px);
+    left: 14px;
+    right: 14px;
+    width: auto;
+    max-height: 24dvh;
+    font-size: 10px;
+    line-height: 1.42;
+    mask-image: linear-gradient(to bottom, transparent 0%, black 22%, black 100%);
+    -webkit-mask-image: linear-gradient(to bottom, transparent 0%, black 22%, black 100%);
+  }
+
+  /* Single-row swipeable active layer rail sitting cleanly above the transcript */
+  .layer-pills {
+    top: auto;
+    left: 0;
+    right: 0;
+    bottom: calc(env(safe-area-inset-bottom, 0px) + 188px);
+    transform: none;
+    max-width: 100%;
+    flex-wrap: nowrap;
+    justify-content: flex-start;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    padding: 4px 16px;
+    gap: 7px;
+    pointer-events: auto;
+  }
+  .layer-pills::-webkit-scrollbar { display: none; }
+  .layer-pill {
+    flex-shrink: 0;
+    padding: 7px 13px;
+    font-size: 11px;
+  }
+
+  .voice-stage {
+    bottom: calc(env(safe-area-inset-bottom, 0px) + 16px);
+    gap: 11px;
+  }
+
+  .live-transcript {
+    font-size: 13.5px;
+    line-height: 1.35;
+    max-width: 92vw;
+    padding: 0 6px;
+  }
+
+  .dial-row {
+    gap: 20px;
+  }
+
+  .mic-dial {
+    width: 98px;
+    height: 98px;
+  }
+
+  .side-orb {
+    width: 54px;
+    height: 54px;
+  }
+
+  /* Prevent iOS Safari auto-zoom on focus (requires >=16px font-size) */
+  .type-drawer input,
+  .save-row input,
+  .field select {
+    font-size: 16px;
+  }
+
+  .type-drawer {
+    width: calc(100vw - 24px);
+    padding: 6px 6px 6px 14px;
+  }
+
+  /* Native iOS bottom-sheet modals */
+  .modal {
+    align-items: flex-end;
+    padding: 0;
+  }
+  .modal-card {
+    width: 100vw;
+    max-height: 82dvh;
+    border-radius: 24px 24px 0 0;
+    padding: 18px 18px calc(env(safe-area-inset-bottom, 0px) + 20px);
+    border-bottom: none;
+    border-left: none;
+    border-right: none;
+  }
+  .songs-list {
+    max-height: 44dvh;
+  }
+  .song-item {
+    padding: 12px 13px;
+  }
+}
+
+/* Compact phone width tweak (when many corner icons are visible) */
+@media (max-width: 430px) {
+  .corner-actions #btn-toggle-type {
+    width: 34px;
+    height: 34px;
+    font-size: 13px;
+  }
+  .corner-actions #btn-play,
+  .corner-actions #btn-undo,
+  .corner-actions #btn-reset,
+  .corner-actions #btn-save-song,
+  .corner-actions #btn-library,
+  .corner-actions #btn-settings {
+    width: 34px;
+    height: 34px;
+    font-size: 13px;
+  }
+  .pill-btn {
+    height: 34px;
+    padding: 0 9px;
+    font-size: 10px;
+  }
 }
