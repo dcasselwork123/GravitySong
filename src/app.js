@@ -49,6 +49,14 @@ let vocalChunks = [];
 let vocalStopTimer = null;
 let pendingHumSpec = null; // voice-requested instrument target for the next hum capture
 let pendingAction = null;  // active promptAction CTA button data
+let humRec = null;
+let humRecStream = null;
+let humRecChunks = [];
+let humRecStopTimer = null;
+let humMeterCtx = null;
+let humMeterRaf = null;
+let humStartMs = 0;
+let humDurSec = 5.0;
 const sessionStart = performance.now();
 let currentStep = 0;
 
@@ -329,21 +337,216 @@ function hideActionPrompt() {
   els.actionPrompt.classList.add("hidden");
 }
 
-function startHumWithSpec(spec = null) {
+function applyCapturedHumNotes(notes, spec, detectedBpm = null) {
+  if (!notes || notes.length === 0) {
+    els.liveTranscript.textContent = "Didn't catch a clear hum — try again closer to the mic!";
+    return;
+  }
+
+  const isBlank = Object.keys(song.tracks || {}).length === 0;
+  if (isBlank && detectedBpm && detectedBpm >= 70 && detectedBpm <= 180) {
+    song.bpm = detectedBpm;
+  }
+
+  const trackName = (spec?.trackName || "hum_melody").replace(/[^a-zA-Z0-9_]/g, "_").toLowerCase() || "hum_melody";
+  const voiceName = spec?.voice || "lead_synth";
+  const isBass = voiceName.startsWith("bass");
+  const isCello = voiceName === "cello";
+  const isGuitar = voiceName.startsWith("guitar");
+  const fx = spec?.fx || (isGuitar ? { reverb: 0.1, delay: 0, drive: 0 } : { reverb: 0.22, delay: 0.08 });
+  const vol = typeof spec?.volume === "number" ? Math.max(0.2, Math.min(1, spec.volume)) : 0.85;
+
+  const mappedEvents = notes.map((n) => {
+    let m = n.midi;
+    if (isBass) {
+      while (m > 55) m -= 12;
+      while (m < 36) m += 12;
+    } else if (isCello) {
+      while (m > 67) m -= 12;
+      while (m < 45) m += 12;
+    } else if (isGuitar) {
+      while (m > 74) m -= 12;
+      while (m < 48) m += 12;
+    }
+    return {
+      step: n.step,
+      notes: [midiToName(m)],
+      dur: Math.max(1, n.lenSteps || 2),
+      vel: 0.88
+    };
+  });
+
+  pushUndo();
+  song.tracks[trackName] = {
+    type: "mono",
+    voice: voiceName,
+    volume: vol,
+    pan: 0,
+    muted: false,
+    solo: false,
+    fx,
+    events: mappedEvents
+  };
+
   engine.ensureContext();
+  engine.syncGraph();
+  engine.start();
+  visualizer.spawnBurst("lead");
+  const noteList = mappedEvents.map((e) => e.notes[0]).join(" ");
+  const bpmNote = isBlank && detectedBpm ? ` @ ${detectedBpm}bpm` : "";
+  const msg = `"${trackName}" (${voiceName}${bpmNote}): ${noteList}`;
+  logStream("hum.pyin", "", msg);
+  els.liveTranscript.textContent = spec
+    ? `Added ${trackName.replace(/_/g, " ")} (${voiceName}): ${noteList}`
+    : `${msg}`;
+  renderHud();
+}
+
+function stopHighAccuracyHum() {
+  clearTimeout(humRecStopTimer);
+  if (humMeterRaf) { cancelAnimationFrame(humMeterRaf); humMeterRaf = null; }
+  if (humRec && humRec.state !== "inactive") {
+    humRec.stop();
+  }
+}
+
+async function startHumWithSpec(spec = null) {
+  engine.ensureContext();
+  if (humRec && humRec.state !== "inactive") { stopHighAccuracyHum(); return; }
   if (humRecorder.active) { humRecorder.stop(); return; }
   if (voice.listening) voice.stop();
   hideActionPrompt();
-  pendingHumSpec = spec;
+
+  // If MediaRecorder is available, use studio-grade server-side librosa pYIN (Viterbi-smoothed)!
+  if (!window.MediaRecorder) {
+    pendingHumSpec = spec;
+    engine.setDuck(true);
+    els.btnHum.classList.add("active");
+    els.humLabel.textContent = "STOP";
+    els.humHud.classList.remove("hidden");
+    humRecorder.start(Math.max(3.5, Math.min(8, Number(spec?.durationSec) || 5.0)));
+    return;
+  }
+
+  // Create/resume metering AudioContext synchronously inside tap gesture (iOS Safari safe!)
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!humMeterCtx) humMeterCtx = new AC();
+  try { humMeterCtx.resume(); } catch {}
+
+  try {
+    humRecStream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: true }
+    });
+  } catch {
+    els.liveTranscript.textContent = "Microphone access denied — enable mic to hum!";
+    return;
+  }
+
+  if (humMeterCtx.state === "suspended") {
+    try { await humMeterCtx.resume(); } catch {}
+  }
+
+  const targetSpec = spec;
+  humDurSec = Math.max(3.5, Math.min(8, Number(spec?.durationSec) || 5.0));
+  humStartMs = performance.now();
+  const targetLabel = spec?.trackName ? spec.trackName.replace(/_/g, " ") : "melody";
+
+  // Live level bar + countdown timer
+  const srcNode = humMeterCtx.createMediaStreamSource(humRecStream);
+  const meterAn = humMeterCtx.createAnalyser();
+  meterAn.fftSize = 512;
+  const silent = humMeterCtx.createGain();
+  silent.gain.value = 0;
+  srcNode.connect(meterAn);
+  meterAn.connect(silent);
+  silent.connect(humMeterCtx.destination);
+  const meterBuf = new Float32Array(meterAn.fftSize);
+
+  const tickMeter = () => {
+    if (!humRec || humRec.state === "inactive") return;
+    const elapsed = (performance.now() - humStartMs) / 1000;
+    els.humTimer.textContent = `${Math.max(0, humDurSec - elapsed).toFixed(1)}s`;
+    meterAn.getFloatTimeDomainData(meterBuf);
+    let sum = 0;
+    for (let i = 0; i < meterBuf.length; i++) sum += meterBuf[i] * meterBuf[i];
+    const rms = Math.sqrt(sum / meterBuf.length);
+    if (els.humLevel) els.humLevel.style.width = `${Math.min(100, Math.round(rms * 580))}%`;
+    humMeterRaf = requestAnimationFrame(tickMeter);
+  };
+
+  const mimeCandidates = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4"];
+  const chosenMime = mimeCandidates.find((m) => MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(m)) || "";
+  humRecChunks = [];
+  humRec = chosenMime ? new MediaRecorder(humRecStream, { mimeType: chosenMime }) : new MediaRecorder(humRecStream);
+
+  humRec.ondataavailable = (ev) => {
+    if (ev.data && ev.data.size > 0) humRecChunks.push(ev.data);
+  };
+
+  humRec.onstop = async () => {
+    clearTimeout(humRecStopTimer);
+    if (humMeterRaf) { cancelAnimationFrame(humMeterRaf); humMeterRaf = null; }
+    engine.setDuck(false);
+    els.btnHum.classList.remove("active");
+    els.humLabel.textContent = "HUM";
+    els.humHud.classList.add("hidden");
+
+    try { srcNode.disconnect(); meterAn.disconnect(); silent.disconnect(); } catch {}
+    if (humRecStream) {
+      humRecStream.getTracks().forEach((t) => t.stop());
+      humRecStream = null;
+    }
+
+    const mime = humRec.mimeType || chosenMime || "audio/webm";
+    const ext = mime.includes("mp4") ? "mp4" : "webm";
+    const blob = new Blob(humRecChunks, { type: mime });
+    humRec = null;
+
+    if (blob.size < 600) {
+      els.liveTranscript.textContent = "Recording too short — hum a phrase and tap STOP!";
+      return;
+    }
+
+    els.thinkingPill.classList.remove("hidden");
+    els.thinkingText.textContent = "Extracting exact melody (pYIN)…";
+    els.liveTranscript.textContent = "Analyzing exact pitches & rhythm on PC…";
+
+    try {
+      const audioBase64 = await blobToBase64(blob);
+      const isBlank = Object.keys(song.tracks || {}).length === 0;
+      const res = await fetch("/api/hum-to-midi", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          audioBase64,
+          ext,
+          bpm: isBlank ? 0 : (song.bpm || 0),
+          maxSteps: Math.max(16, (song.bars || 4) * 16)
+        })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      applyCapturedHumNotes(data.notes || [], targetSpec, data.detectedBpm || null);
+    } catch (err) {
+      logStream("hum.error", "", err.message);
+      els.liveTranscript.textContent = `Hum analysis error: ${err.message}`;
+    } finally {
+      els.thinkingPill.classList.add("hidden");
+    }
+  };
+
   engine.setDuck(true);
   els.btnHum.classList.add("active");
   els.humLabel.textContent = "STOP";
-  els.humHud.classList.remove("hidden");
+  els.humNote.textContent = "REC";
+  els.humFreq.textContent = "48 kHz studio";
   if (els.humLevel) els.humLevel.style.width = "0%";
-  const targetLabel = spec?.trackName ? spec.trackName.replace(/_/g, " ") : "melody";
-  if (els.humFrames) els.humFrames.textContent = `listening for ${targetLabel}…`;
-  const dur = Math.max(3.5, Math.min(8, Number(spec?.durationSec) || 4.5));
-  humRecorder.start(dur);
+  if (els.humFrames) els.humFrames.textContent = `hum your ${targetLabel} — tap STOP when done`;
+  els.humHud.classList.remove("hidden");
+
+  humRec.start();
+  humMeterRaf = requestAnimationFrame(tickMeter);
+  humRecStopTimer = setTimeout(stopHighAccuracyHum, humDurSec * 1000);
 }
 
 // --- Send Voice Prompt to Gemini Helium (Antigravity quota via server.py) ---

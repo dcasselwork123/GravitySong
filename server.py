@@ -535,6 +535,77 @@ class StudioHandler(SimpleHTTPRequestHandler):
                 self._send_json(502, {"error": str(exc)})
             return
 
+        if self.path == "/api/hum-to-midi":
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                audio_b64 = str(body.get("audioBase64") or "")
+                ext = re.sub(r"[^a-z0-9]", "", str(body.get("ext") or "webm").lower()) or "webm"
+                bpm = float(body.get("bpm") or 0)
+                max_steps = int(body.get("maxSteps") or 64)
+                if not audio_b64:
+                    self._send_json(400, {"error": "Missing audioBase64."})
+                    return
+
+                runner = find_rvc_runner()
+                py_bin = runner["python"] if runner["type"] != "none" else sys.executable
+                script_path = ROOT / "hum_to_midi.py"
+
+                stamp = int(time.time() * 1000)
+                raw_path = VOCALS_DIR / f"hum_{stamp}_raw.{ext}"
+                norm_wav = VOCALS_DIR / f"hum_{stamp}.wav"
+                raw_path.write_bytes(base64.b64decode(audio_b64))
+
+                creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                if FFMPEG_BIN:
+                    ff = subprocess.run(
+                        [FFMPEG_BIN, "-y", "-i", str(raw_path), "-ac", "1", "-ar", "22050", str(norm_wav)],
+                        capture_output=True,
+                        timeout=25,
+                        creationflags=creationflags,
+                    )
+                    if ff.returncode != 0 or not norm_wav.exists():
+                        self._send_json(500, {"error": "ffmpeg could not decode hum recording."})
+                        return
+                else:
+                    norm_wav = raw_path
+
+                t0 = time.perf_counter()
+                proc = subprocess.run(
+                    [py_bin, str(script_path), str(norm_wav), str(bpm), str(max_steps)],
+                    capture_output=True,
+                    text=True,
+                    timeout=45,
+                    creationflags=creationflags,
+                )
+                dur = round(time.perf_counter() - t0, 2)
+
+                # Clean up temp hum files right away
+                for p in (raw_path, norm_wav):
+                    try:
+                        if p.exists():
+                            p.unlink()
+                    except OSError:
+                        pass
+
+                if proc.returncode != 0:
+                    err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[:240]
+                    self._send_json(502, {"error": f"hum-to-midi failed: {err}"})
+                    return
+
+                result = json.loads(proc.stdout.strip().splitlines()[-1])
+                result["durationSeconds"] = dur
+                print(
+                    f"[hum-to-midi] {len(result.get('notes') or [])} notes bpm={result.get('bpm')} "
+                    f"(detected={result.get('detectedBpm')}) in {dur}s: "
+                    f"{' '.join(n['name'] for n in (result.get('notes') or [])[:16])}",
+                    flush=True,
+                )
+                self._send_json(200, result)
+            except Exception as exc:
+                self._send_json(500, {"error": str(exc)})
+            return
+
         if self.path == "/api/vocal-convert":
             try:
                 length = int(self.headers.get("Content-Length", "0"))
