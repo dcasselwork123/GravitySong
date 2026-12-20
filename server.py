@@ -25,48 +25,48 @@ import urllib.request
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8765
 ROOT = Path(__file__).resolve().parent
 
-SYSTEM_PROMPT = """You are the live-coding music producer brain of Helium Disco Studio.
+SYSTEM_PROMPT = """You are the real-time live-coding composer inside Helium Disco Studio.
 CRITICAL: Do NOT call any tools, do NOT read or write files, do NOT run commands.
-Translate ANY user creative request—making the song better, worse, cursed, sad, epic, lo-fi, funky,
-underwater, weird, changing individual drum hits, basslines, synth waveforms, filters, distortion,
-bitcrush, detune, sidechain, tempo, chords, turning anything on/off—into a SINGLE JSON object ONLY.
+Respond ONLY with raw valid JSON (no markdown fences, no commentary).
 
-Respond ONLY with raw valid JSON (no markdown fences, no commentary):
-{ "intents": [ ... ], "summary": "brief 3-8 word summary of what changed" }
+The studio starts 100% BLANK (`tracks: {}`). As the user speaks, you compose, layer, modify, mix, mute,
+transform, or remove ANY number of named instrument tracks in real time. Always keep existing tracks
+intact unless asked to replace/remove them.
 
-Available actions:
-- { "action": "compose.set_style", "style": "disco"|"funk"|"synthwave"|"house"|"chill"|"trap" }
-- { "action": "compose.set_tempo", "bpm": 70..180 }
-- { "action": "compose.set_swing", "swing": 0..0.4 }
-- { "action": "compose.set_humanize", "amount": 0..1 }
-- { "action": "compose.set_transpose", "semitones": -12..12 }
-- { "action": "compose.set_progression", "key": "D minor", "chords": [{ "symbol": "Dm7", "bars": 2 }, ...] }
-- { "action": "compose.set_drums", "drums": { "kick": [16 bits], "snare": [16 bits], "openHat": [16 bits], "closedHat": [16 bits] } }
-- { "action": "compose.set_chord_pattern", "pattern": [16 bits] }
-- { "action": "compose.set_bass_pattern", "pattern": [16 entries of null OR { "off": semitoneOffset, "vel": 0.4..1, "len": 0.5..3 }] }
-- { "action": "compose.generate_lead", "enabled": boolean, "arpMode": "disco"|"up"|"down"|"random"|"chaos"|"sparse" }
-- { "action": "drum.part", "part": "kick"|"snare"|"openHat"|"closedHat", "enabled": boolean }
-- { "action": "synth.set_wave", "target": "polyWave"|"bassWave"|"leadWave", "wave": "sawtooth"|"square"|"triangle"|"sine" }
-- { "action": "instrument.enable", "inst": "poly_synth"|"organ"|"bass"|"drums"|"lead", "enabled": boolean }
-- { "action": "mixer.set_volume", "inst": "poly_synth"|"organ"|"bass"|"drums"|"lead", "volume": 0..1 }
-- { "action": "mixer.mute", "inst": "poly_synth"|"organ"|"bass"|"drums"|"lead", "muted": boolean }
-- { "action": "mixer.solo", "inst": "poly_synth"|"organ"|"bass"|"drums"|"lead" }
-- { "action": "fx.leslie", "enabled": boolean, "speed": "slow"|"fast" }
-- { "action": "fx.phaser", "enabled": boolean, "depth": 0..1 }
-- { "action": "fx.reverb", "amount": 0..0.9 }
-- { "action": "fx.delay", "amount": 0..0.7 }
-- { "action": "fx.filter", "cutoff": 140..18000, "resonance": 0.5..14, "filterType": "lowpass"|"highpass" }
-- { "action": "fx.drive", "amount": 0..1 }
-- { "action": "fx.crush", "amount": 0..1 }
-- { "action": "fx.detune", "cents": 0..160 }
-- { "action": "fx.sidechain", "amount": 0..1 }
-- { "action": "state.reset" }
-- { "action": "state.undo" }
-- { "action": "lead.clear" }
-- { "action": "transport.play" }
-- { "action": "transport.stop" }
+Return this exact JSON shape:
+{
+  "summary": "short 3-8 word summary of what you composed/changed",
+  "transport": "play" | "stop" | "keep",
+  "special": "none" | "undo" | "reset",
+  "meta": { "title"?: string, "key"?: string, "bpm"?: 60..190, "swing"?: 0..0.4, "humanize"?: 0..1, "bars"?: 2|4|8, "palette"?: { "primary": "#hex", "secondary": "#hex", "accent": "#hex", "bg": "#hex" } },
+  "master": { "cutoff"?: 140..18000, "resonance"?: 0.5..14, "filterType"?: "lowpass"|"highpass", "drive"?: 0..1, "crush"?: 0..1, "sidechain"?: 0..1, "reverb"?: 0..0.9, "delay"?: 0..0.7, "detune"?: 0..160, "volume"?: 0..1.1 },
+  "upsertTracks": {
+    "<track_name>": {
+      "type": "poly" | "mono" | "drum",
+      "voice": "disco_poly"|"rhodes"|"organ"|"strings"|"brass"|"pad"|"choir"|"clav"|"pluck"|"bell"|"flute"|"piano"|"bass_disco"|"bass_acid"|"bass_sub"|"bass_slap"|"lead_synth"|"lead_square"|"cello",
+      "volume": 0..1,
+      "pan": -1..1,
+      "muted": false,
+      "solo": false,
+      "fx": { "leslie"?: bool, "leslieSpeed"?: "slow"|"fast", "phaser"?: bool, "phaserDepth"?: 0..1, "drive"?: 0..1, "reverb"?: 0..0.9, "delay"?: 0..0.7, "cutoff"?: 180..16000, "detune"?: 0..150 },
+      // If type === "drum":
+      "kits": { "kick"?: [16 or 32 vel 0..1], "snare"?: [...], "clap"?: [...], "closedHat"?: [...], "openHat"?: [...], "conga"?: [...], "cowbell"?: [...], "shaker"?: [...], "rim"?: [...], "tom"?: [...], "crash"?: [...] },
+      // If type === "poly" or "mono" (16th-note step index across bars*16, e.g. 0..63 for 4 bars):
+      "events": [ { "step": 0, "chord": "Dm7", "dur": 4, "vel": 0.8 }, { "step": 0, "notes": ["D2"], "dur": 2, "vel": 0.9 } ]
+    }
+  },
+  "removeTracks": ["<track_name>", ...],
+  "muteTracks": { "<track_name>": true|false },
+  "soloTracks": { "<track_name>": true|false }
+}
 
-Be bold and creative—combine multiple DSP, pattern, chord, waveform, and tempo intents so every prompt causes an unmistakable audible change! Always include "transport.play" when building/adding music unless asked to stop."""
+Composition guidelines:
+- Write REAL, MUSICAL, FULL-LOOP parts (fill ALL `bars`—e.g. if `bars: 4`, cover steps 0..63!).
+- When the user asks for a chord progression (e.g. "D minor 7, 2 bars, into F major 7, into G"), put Dm7 on bars 1-2 (steps 0..31), Fmaj7 on bar 3 (steps 32..47), G on bar 4 (steps 48..63) with groovy rhythmic stabs or sustained voicings matching the requested style!
+- Match `palette` hex colors to the song's vibe (disco = magenta/cyan/gold, sad = steel blue/violet, warm soul = amber/teal, cursed/dark = crimson/emerald).
+- When the user asks to modify just one track (e.g. "make the organ Leslie fast", "change my hum to a flute"), only patch that track in `upsertTracks` (or copy its notes) and leave all other tracks alone.
+- When the user asks to make the song "better", "worse", "cursed", "underwater", "bigger", etc., creatively combine `master`, `meta`, and track patches so the change is unmistakable.
+- Keep `transport: "play"` whenever adding or changing music unless asked to stop."""
 
 
 def load_dotenv_file(path: Path) -> None:
@@ -107,6 +107,13 @@ def find_agy_binary() -> str | None:
 AGY_BIN = find_agy_binary()
 AGY_LOCK = threading.Lock()
 AGY_SESSION_ID: str | None = None
+SONGS_DIR = ROOT / "saved_songs"
+SONGS_DIR.mkdir(exist_ok=True)
+
+
+def sanitize_song_id(name: str) -> str:
+    slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", (name or "untitled").strip().lower()).strip("-")
+    return slug[:64] or "untitled"
 
 
 def get_api_key() -> str:
@@ -136,40 +143,46 @@ def extract_json_object(raw_text: str) -> dict:
         raise
 
 
+def normalize_patch_response(parsed: dict, model: str, backend: str, duration: float = 0) -> dict:
+    if not isinstance(parsed, dict):
+        raise RuntimeError("Model returned non-object JSON.")
+    # Ensure expected keys exist
+    return {
+        "source": "ai",
+        "backend": backend,
+        "model": model,
+        "durationSeconds": round(float(duration or 0), 2),
+        "summary": str(parsed.get("summary") or "Updated track"),
+        "transport": parsed.get("transport") or "play",
+        "special": parsed.get("special") or "none",
+        "meta": parsed.get("meta") if isinstance(parsed.get("meta"), dict) else {},
+        "master": parsed.get("master") if isinstance(parsed.get("master"), dict) else {},
+        "upsertTracks": parsed.get("upsertTracks") if isinstance(parsed.get("upsertTracks"), dict) else {},
+        "removeTracks": parsed.get("removeTracks") if isinstance(parsed.get("removeTracks"), list) else [],
+        "muteTracks": parsed.get("muteTracks") if isinstance(parsed.get("muteTracks"), dict) else {},
+        "soloTracks": parsed.get("soloTracks") if isinstance(parsed.get("soloTracks"), dict) else {},
+    }
+
+
 def call_agy_cli(prompt: str, state: dict, model: str) -> dict:
     global AGY_SESSION_ID
     if not AGY_BIN:
         raise RuntimeError("Antigravity CLI (agy.exe) not found on this machine.")
-
-    # Compact state so prompts stay tiny & ultra-fast
-    compact_state = {
-        "key": state.get("key"),
-        "bpm": state.get("bpm"),
-        "style": state.get("style"),
-        "swing": state.get("swing"),
-        "humanize": state.get("humanize"),
-        "transpose": state.get("transpose"),
-        "progression": state.get("progression"),
-        "drumParts": state.get("drumParts"),
-        "synth": state.get("synth"),
-        "mixer": state.get("mixer"),
-        "fx": state.get("fx"),
-        "autoLead": state.get("autoLead"),
-    }
 
     with AGY_LOCK:
         is_first_turn = AGY_SESSION_ID is None
         if is_first_turn:
             full_prompt = (
                 f"{SYSTEM_PROMPT}\n\n"
-                f"Current session state:\n{json.dumps(compact_state)}\n\n"
-                f'User request: "{prompt}"'
+                f"Current song JSON:\n{json.dumps(state)}\n\n"
+                f'User voice prompt: "{prompt}"'
             )
         else:
             full_prompt = (
-                f"Remember: return ONLY raw valid JSON {{ \"intents\": [...], \"summary\": \"...\" }}. No tools, no markdown.\n"
-                f"Current state:\n{json.dumps(compact_state)}\n\n"
-                f'User request: "{prompt}"'
+                f"Remember: NO tools, NO markdown. Return ONLY the raw JSON patch object "
+                f"(summary, transport, special, meta, master, upsertTracks, removeTracks, muteTracks, soloTracks).\n"
+                f"Current song JSON:\n{json.dumps(state)}\n\n"
+                f'User voice prompt: "{prompt}"'
             )
 
         cmd = [
@@ -177,7 +190,7 @@ def call_agy_cli(prompt: str, state: dict, model: str) -> dict:
             "--model", model,
             "--output-format", "json",
             "--disable-slash-commands",
-            "--print-timeout", "25s",
+            "--print-timeout", "35s",
         ]
         if AGY_SESSION_ID:
             cmd.extend(["--conversation", AGY_SESSION_ID])
@@ -190,13 +203,12 @@ def call_agy_cli(prompt: str, state: dict, model: str) -> dict:
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=30,
+            timeout=40,
             creationflags=creationflags,
         )
 
         if proc.returncode != 0:
             err_msg = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()[:280]
-            # If resuming conversation failed, clear session so next prompt starts fresh
             if AGY_SESSION_ID:
                 AGY_SESSION_ID = None
             raise RuntimeError(f"agy CLI error: {err_msg}")
@@ -209,17 +221,7 @@ def call_agy_cli(prompt: str, state: dict, model: str) -> dict:
             raise RuntimeError(f"agy status: {envelope.get('status')} — {str(envelope.get('error', ''))[:200]}")
 
         parsed = extract_json_object(envelope.get("response", "{}"))
-        if not isinstance(parsed.get("intents"), list):
-            raise RuntimeError("Model response did not include an 'intents' array.")
-
-        return {
-            "source": "ai",
-            "backend": "agy",
-            "model": model,
-            "durationSeconds": round(float(envelope.get("duration_seconds") or 0), 2),
-            "intents": parsed["intents"],
-            "summary": parsed.get("summary") or f"Applied {len(parsed['intents'])} intent(s)",
-        }
+        return normalize_patch_response(parsed, model, "agy", envelope.get("duration_seconds") or 0)
 
 
 def call_gemini_api(prompt: str, state: dict, api_key: str, model: str) -> dict:
@@ -232,14 +234,14 @@ def call_gemini_api(prompt: str, state: dict, api_key: str, model: str) -> dict:
                 "role": "user",
                 "parts": [
                     {
-                        "text": f"Current session state:\n{json.dumps(state)}\n\nUser request:\n\"{prompt}\""
+                        "text": f"Current song JSON:\n{json.dumps(state)}\n\nUser voice prompt:\n\"{prompt}\""
                     }
                 ],
             }
         ],
         "generationConfig": {
             "responseMimeType": "application/json",
-            "temperature": 0.35,
+            "temperature": 0.45,
         },
     }
     req = urllib.request.Request(
@@ -249,7 +251,7 @@ def call_gemini_api(prompt: str, state: dict, api_key: str, model: str) -> dict:
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
+        with urllib.request.urlopen(req, timeout=25) as resp:
             body = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         err_body = exc.read().decode("utf-8", errors="replace")[:300]
@@ -264,15 +266,7 @@ def call_gemini_api(prompt: str, state: dict, api_key: str, model: str) -> dict:
         .get("text", "{}")
     )
     parsed = extract_json_object(raw_text)
-    if not isinstance(parsed.get("intents"), list):
-        raise RuntimeError("Gemini returned unexpected JSON without an 'intents' array.")
-    return {
-        "source": "ai",
-        "backend": "api",
-        "model": model,
-        "intents": parsed["intents"],
-        "summary": parsed.get("summary") or f"Applied {len(parsed['intents'])} AI intent(s)",
-    }
+    return normalize_patch_response(parsed, model, "api", 0)
 
 
 class StudioHandler(SimpleHTTPRequestHandler):
@@ -305,7 +299,50 @@ class StudioHandler(SimpleHTTPRequestHandler):
                 },
             )
             return
+        if self.path == "/api/songs":
+            songs = []
+            for p in sorted(SONGS_DIR.glob("*.json"), key=lambda x: x.stat().st_mtime, reverse=True):
+                try:
+                    data = json.loads(p.read_text(encoding="utf-8"))
+                    songs.append(
+                        {
+                            "id": p.stem,
+                            "title": data.get("title") or p.stem,
+                            "key": data.get("key") or "D minor",
+                            "bpm": data.get("bpm") or 120,
+                            "tracks": list((data.get("tracks") or {}).keys()),
+                            "updatedAt": int(p.stat().st_mtime),
+                        }
+                    )
+                except (OSError, json.JSONDecodeError):
+                    continue
+            self._send_json(200, {"songs": songs})
+            return
+        if self.path.startswith("/api/songs/"):
+            song_id = sanitize_song_id(urllib.parse.unquote(self.path[len("/api/songs/"):]))
+            target = SONGS_DIR / f"{song_id}.json"
+            if not target.exists():
+                self._send_json(404, {"error": "Song not found"})
+                return
+            try:
+                data = json.loads(target.read_text(encoding="utf-8"))
+                self._send_json(200, {"id": song_id, "song": data})
+            except (OSError, json.JSONDecodeError) as exc:
+                self._send_json(500, {"error": str(exc)})
+            return
         super().do_GET()
+
+    def do_DELETE(self):
+        if self.path.startswith("/api/songs/"):
+            song_id = sanitize_song_id(urllib.parse.unquote(self.path[len("/api/songs/"):]))
+            target = SONGS_DIR / f"{song_id}.json"
+            if target.exists():
+                target.unlink()
+                self._send_json(200, {"ok": True, "deleted": song_id})
+            else:
+                self._send_json(404, {"error": "Song not found"})
+            return
+        self._send_json(404, {"error": "Not found"})
 
     def do_POST(self):
         global AGY_SESSION_ID
@@ -338,6 +375,24 @@ class StudioHandler(SimpleHTTPRequestHandler):
                 self._send_json(200, result)
             except Exception as exc:
                 self._send_json(502, {"error": str(exc)})
+            return
+
+        if self.path == "/api/songs":
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                song = body.get("song")
+                if not isinstance(song, dict):
+                    self._send_json(400, {"error": "Missing 'song' object."})
+                    return
+                title = str(body.get("title") or song.get("title") or "Untitled").strip() or "Untitled"
+                song["title"] = title
+                song_id = sanitize_song_id(body.get("id") or title)
+                target = SONGS_DIR / f"{song_id}.json"
+                target.write_text(json.dumps(song, indent=2), encoding="utf-8")
+                self._send_json(200, {"ok": True, "id": song_id, "title": title})
+            except Exception as exc:
+                self._send_json(500, {"error": str(exc)})
             return
 
         if self.path == "/api/new-session":

@@ -96,10 +96,11 @@ export class NeonTunnelVisualizer {
     const w = this.width;
     const h = this.height;
     const state = this.getState();
-    const palette = STYLE_PRESETS[state.style]?.palette || STYLE_PRESETS.disco.palette;
+    const fallback = STYLE_PRESETS.disco.palette;
+    const palette = state.palette || STYLE_PRESETS[state.style]?.palette || fallback;
     const { freq, time: wave, energy, meters, isPlaying } = this.getAudioFrame();
 
-    const speedBase = isPlaying ? (state.bpm / 120) * 3.1 : 0.7;
+    const speedBase = isPlaying ? ((state.bpm || 120) / 120) * 3.1 : 0.45;
     const speedBoost = meters.kickPulse * 2.8 + energy * 1.4;
     this.time += dt;
     this.scrollZ += dt * (speedBase + speedBoost);
@@ -107,9 +108,12 @@ export class NeonTunnelVisualizer {
     this.mouseX += (this.targetMouseX - this.mouseX) * 0.06;
     this.mouseY += (this.targetMouseY - this.mouseY) * 0.06;
 
-    // Swirl subtly when Leslie speaker is enabled
-    const leslieSwirl = state.fx.leslie
-      ? Math.sin(this.time * (state.fx.leslieSpeed === "fast" ? 7.5 : 1.6)) * (state.fx.leslieSpeed === "fast" ? 0.055 : 0.025)
+    // Swirl gently when any track has Leslie enabled
+    const tracks = state.tracks || {};
+    const anyLeslie = Object.values(tracks).some((t) => !t.muted && t.fx?.leslie);
+    const fastLeslie = Object.values(tracks).some((t) => !t.muted && t.fx?.leslie && t.fx?.leslieSpeed === "fast");
+    const leslieSwirl = anyLeslie
+      ? Math.sin(this.time * (fastLeslie ? 7.5 : 1.6)) * (fastLeslie ? 0.055 : 0.025)
       : 0;
 
     // Background radial gradient with deep maroon/obsidian disco mood
@@ -231,7 +235,7 @@ export class NeonTunnelVisualizer {
 
       ctx.save();
       ctx.translate(p.sx, p.sy);
-      ctx.rotate(b.rot + this.time * 0.6 + (state.fx.phaser ? Math.sin(this.time * 3) * 0.5 : 0));
+      ctx.rotate(b.rot + this.time * 0.6 + (state.master?.detune > 20 ? Math.sin(this.time * 3) * 0.5 : 0));
       ctx.fillStyle = this.hexAlpha(col, t * 0.22);
       ctx.strokeStyle = this.hexAlpha(col, t * 0.85);
       ctx.lineWidth = 1.5;

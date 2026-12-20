@@ -1,4 +1,5 @@
 .env
+saved_songs/
 __pycache__/
 *.pyc
 .DS_Store
