@@ -341,9 +341,10 @@ export class HumRecorder {
       this.analyser = null;
     }
     // Close context cleanly so iOS hands audio back to main playback context smoothly
-    if (this.ctx) {
-      this.ctx.close().catch(() => {});
-      this.ctx = null;
+    const oldCtx = this.ctx;
+    this.ctx = null;
+    if (oldCtx) {
+      try { oldCtx.close().catch(() => {}); } catch {}
     }
 
     const key = this.getKey();

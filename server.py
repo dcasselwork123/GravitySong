@@ -513,6 +513,13 @@ class StudioHandler(SimpleHTTPRequestHandler):
                 else:
                     self._send_json(400, {"error": "Neither agy CLI nor GEMINI_API_KEY is available."})
                     return
+                print(
+                    f"[interpret] prompt={prompt!r} -> summary={result.get('summary')!r} "
+                    f"upsert={list((result.get('upsertTracks') or {}).keys())} "
+                    f"promptAction={(result.get('promptAction') or {}).get('type')} "
+                    f"dur={result.get('durationSeconds')}s",
+                    flush=True,
+                )
                 self._send_json(200, result)
             except Exception as exc:
                 self._send_json(502, {"error": str(exc)})

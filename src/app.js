@@ -312,11 +312,15 @@ async function processCommand(text, source = "voice") {
   logStream(source === "voice" ? "voice.prompt" : "prompt", clean);
 
   try {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 32000);
     const res = await fetch("/api/interpret", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ prompt: clean, state: song, backend: "agy", model })
+      body: JSON.stringify({ prompt: clean, state: song, backend: "agy", model }),
+      signal: controller.signal
     });
+    clearTimeout(timeoutId);
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
 
@@ -332,8 +336,9 @@ async function processCommand(text, source = "voice") {
       showActionPrompt(data.promptAction);
     }
   } catch (err) {
-    logStream("error", "", err.message);
-    els.liveTranscript.textContent = err.message;
+    const msg = err.name === "AbortError" ? "Timed out waiting for Gemini — try tapping SPEAK again!" : err.message;
+    logStream("error", "", msg);
+    els.liveTranscript.textContent = msg;
   } finally {
     busy = false;
     els.micDial.classList.remove("thinking");
@@ -390,70 +395,77 @@ const humRecorder = new HumRecorder({
     }
   },
   onComplete: (notes) => {
-    engine.setDuck(false);
-    els.btnHum.classList.remove("active");
-    els.humLabel.textContent = "HUM";
-    els.humHud.classList.add("hidden");
+    try {
+      engine.setDuck(false);
+      els.btnHum.classList.remove("active");
+      els.humLabel.textContent = "HUM";
+      els.humHud.classList.add("hidden");
 
-    if (notes.length === 0) {
-      pendingHumSpec = null;
-      els.liveTranscript.textContent = "Didn't catch a clear hum — try again closer to the mic!";
-      return;
-    }
-
-    const spec = pendingHumSpec;
-    pendingHumSpec = null;
-    const trackName = (spec?.trackName || "hum_melody").replace(/[^a-zA-Z0-9_]/g, "_").toLowerCase() || "hum_melody";
-    const voiceName = spec?.voice || "lead_synth";
-    const isBass = voiceName.startsWith("bass");
-    const isCello = voiceName === "cello";
-    const isGuitar = voiceName.startsWith("guitar");
-    const fx = spec?.fx || (isGuitar ? { reverb: 0.1, delay: 0, drive: 0 } : { reverb: 0.22, delay: 0.08 });
-    const vol = typeof spec?.volume === "number" ? Math.max(0.2, Math.min(1, spec.volume)) : 0.85;
-
-    // Shift octave automatically to match the target instrument
-    const mappedEvents = notes.map((n) => {
-      let m = n.midi;
-      if (isBass) {
-        while (m > 55) m -= 12;
-        while (m < 36) m += 12;
-      } else if (isCello) {
-        while (m > 67) m -= 12;
-        while (m < 45) m += 12;
-      } else if (isGuitar) {
-        while (m > 74) m -= 12;
-        while (m < 48) m += 12;
+      if (notes.length === 0) {
+        pendingHumSpec = null;
+        els.liveTranscript.textContent = "Didn't catch a clear hum — try again closer to the mic!";
+        return;
       }
-      return {
-        step: n.step,
-        notes: [midiToName(m)],
-        dur: Math.max(1, n.lenSteps || 2),
-        vel: 0.88
+
+      const spec = pendingHumSpec;
+      pendingHumSpec = null;
+      const trackName = (spec?.trackName || "hum_melody").replace(/[^a-zA-Z0-9_]/g, "_").toLowerCase() || "hum_melody";
+      const voiceName = spec?.voice || "lead_synth";
+      const isBass = voiceName.startsWith("bass");
+      const isCello = voiceName === "cello";
+      const isGuitar = voiceName.startsWith("guitar");
+      const fx = spec?.fx || (isGuitar ? { reverb: 0.1, delay: 0, drive: 0 } : { reverb: 0.22, delay: 0.08 });
+      const vol = typeof spec?.volume === "number" ? Math.max(0.2, Math.min(1, spec.volume)) : 0.85;
+
+      const mappedEvents = notes.map((n) => {
+        let m = n.midi;
+        if (isBass) {
+          while (m > 55) m -= 12;
+          while (m < 36) m += 12;
+        } else if (isCello) {
+          while (m > 67) m -= 12;
+          while (m < 45) m += 12;
+        } else if (isGuitar) {
+          while (m > 74) m -= 12;
+          while (m < 48) m += 12;
+        }
+        return {
+          step: n.step,
+          notes: [midiToName(m)],
+          dur: Math.max(1, n.lenSteps || 2),
+          vel: 0.88
+        };
+      });
+
+      pushUndo();
+      song.tracks[trackName] = {
+        type: "mono",
+        voice: voiceName,
+        volume: vol,
+        pan: 0,
+        muted: false,
+        solo: false,
+        fx,
+        events: mappedEvents
       };
-    });
 
-    pushUndo();
-    song.tracks[trackName] = {
-      type: "mono",
-      voice: voiceName,
-      volume: vol,
-      pan: 0,
-      muted: false,
-      solo: false,
-      fx,
-      events: mappedEvents
-    };
-
-    engine.ensureContext();
-    engine.syncGraph();
-    engine.start();
-    visualizer.spawnBurst("lead");
-    const msg = `Layered ${notes.length} hummed notes → "${trackName}" (${voiceName})`;
-    logStream("hum.capture", "", msg);
-    els.liveTranscript.textContent = spec
-      ? `Added ${trackName.replace(/_/g, " ")} (${voiceName}) right into the mix!`
-      : `${msg} — tell Gemini to transform or harmonize it!`;
-    renderHud();
+      engine.ensureContext();
+      engine.syncGraph();
+      engine.start();
+      visualizer.spawnBurst("lead");
+      const msg = `Layered ${notes.length} hummed notes → "${trackName}" (${voiceName})`;
+      logStream("hum.capture", "", msg);
+      els.liveTranscript.textContent = spec
+        ? `Added ${trackName.replace(/_/g, " ")} (${voiceName}) right into the mix!`
+        : `${msg} — tell Gemini to transform or harmonize it!`;
+      renderHud();
+    } catch (err) {
+      logStream("hum.error", "", err.message);
+      els.liveTranscript.textContent = `Hum error: ${err.message}`;
+    } finally {
+      pendingHumSpec = null;
+      engine.setDuck(false);
+    }
   },
   onError: (msg) => {
     engine.setDuck(false);
