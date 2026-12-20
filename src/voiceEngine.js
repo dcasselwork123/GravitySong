@@ -172,25 +172,27 @@ export class VoiceCommandController {
 }
 
 // Fast normalized autocorrelation pitch detector (ACF2+)
+// Returns { freq, rms } so the HUD can display a live input meter!
 function detectPitch(buf, sampleRate) {
   const size = buf.length;
   let rms = 0;
   for (let i = 0; i < size; i++) rms += buf[i] * buf[i];
   rms = Math.sqrt(rms / size);
-  if (rms < 0.018) return -1;
+  // Low threshold so soft hums on iPhone mics always register
+  if (rms < 0.0045) return { freq: -1, rms };
 
   let r1 = 0;
   let r2 = size - 1;
-  const threshold = 0.2;
+  const threshold = Math.min(0.18, rms * 1.2);
   for (let i = 0; i < size / 2; i++) {
     if (Math.abs(buf[i]) < threshold) { r1 = i; break; }
   }
   for (let i = 1; i < size / 2; i++) {
     if (Math.abs(buf[size - i]) < threshold) { r2 = size - i; break; }
   }
-  const trimmed = buf.slice(r1, r2);
+  const trimmed = r2 - r1 > 128 ? buf.slice(r1, r2) : buf;
   const tSize = trimmed.length;
-  if (tSize < 64) return -1;
+  if (tSize < 64) return { freq: -1, rms };
 
   const c = new Float32Array(tSize);
   for (let i = 0; i < tSize; i++) {
@@ -207,7 +209,7 @@ function detectPitch(buf, sampleRate) {
   for (let i = d; i < tSize; i++) {
     if (c[i] > maxVal) { maxVal = c[i]; maxPos = i; }
   }
-  if (maxPos <= 0) return -1;
+  if (maxPos <= 0) return { freq: -1, rms };
 
   const x1 = maxPos > 0 ? c[maxPos - 1] : c[maxPos];
   const x2 = c[maxPos];
@@ -217,8 +219,8 @@ function detectPitch(buf, sampleRate) {
   const T0 = a ? maxPos - b / (2 * a) : maxPos;
 
   const freq = sampleRate / T0;
-  if (freq < 75 || freq > 1050) return -1;
-  return freq;
+  if (freq < 65 || freq > 1100) return { freq: -1, rms };
+  return { freq, rms };
 }
 
 export class HumRecorder {
@@ -233,6 +235,7 @@ export class HumRecorder {
     this.stream = null;
     this.ctx = null;
     this.analyser = null;
+    this.silentGain = null;
     this.rafId = null;
     this.startTime = 0;
     this.samples = [];
@@ -241,19 +244,45 @@ export class HumRecorder {
 
   async start(durationSec = 4.5) {
     if (this.active) return;
+
+    // CRITICAL iOS Safari fix: create & resume AudioContext synchronously INSIDE the tap gesture
+    // BEFORE awaiting getUserMedia(), otherwise Safari suspends it and returns all-zero samples!
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!this.ctx) this.ctx = new AC();
+    try { this.ctx.resume(); } catch {}
+
     try {
-      this.stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      // Disable noiseSuppression so iPhone doesn't filter out a steady hum as "background noise"!
+      this.stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: true
+        }
+      });
     } catch {
-      this.onError("Microphone access denied. Enable mic access to hum melodies!");
-      return;
+      try {
+        this.stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      } catch {
+        this.onError("Microphone access denied. Enable mic access to hum melodies!");
+        return;
+      }
     }
 
-    const AC = window.AudioContext || window.webkitAudioContext;
-    this.ctx = new AC();
+    if (this.ctx.state === "suspended") {
+      try { await this.ctx.resume(); } catch {}
+    }
+
     const source = this.ctx.createMediaStreamSource(this.stream);
     this.analyser = this.ctx.createAnalyser();
     this.analyser.fftSize = 2048;
+
+    // Pull audio graph through a muted sink so iOS Safari continuously updates analyser data
+    this.silentGain = this.ctx.createGain();
+    this.silentGain.gain.value = 0;
     source.connect(this.analyser);
+    this.analyser.connect(this.silentGain);
+    this.silentGain.connect(this.ctx.destination);
 
     this.active = true;
     this.samples = [];
@@ -264,7 +293,7 @@ export class HumRecorder {
       if (!this.active) return;
       const elapsed = (performance.now() - this.startTime) / 1000;
       this.analyser.getFloatTimeDomainData(this.buf);
-      const freq = detectPitch(this.buf, this.ctx.sampleRate);
+      const { freq, rms } = detectPitch(this.buf, this.ctx.sampleRate);
 
       let noteName = "—";
       let cents = 0;
@@ -277,7 +306,7 @@ export class HumRecorder {
       }
 
       if (this.onFrame) {
-        this.onFrame({ elapsed, duration: this.durationSec, freq, noteName, cents, sampleCount: this.samples.length });
+        this.onFrame({ elapsed, duration: this.durationSec, freq, rms, noteName, cents, sampleCount: this.samples.length });
       }
 
       if (elapsed >= this.durationSec) {
@@ -301,6 +330,15 @@ export class HumRecorder {
       this.stream.getTracks().forEach((t) => t.stop());
       this.stream = null;
     }
+    if (this.silentGain) {
+      try { this.silentGain.disconnect(); } catch {}
+      this.silentGain = null;
+    }
+    if (this.analyser) {
+      try { this.analyser.disconnect(); } catch {}
+      this.analyser = null;
+    }
+    // Close context cleanly so iOS hands audio back to main playback context smoothly
     if (this.ctx) {
       this.ctx.close().catch(() => {});
       this.ctx = null;
@@ -317,10 +355,11 @@ export class HumRecorder {
       bins.get(step).push(s.midi);
     }
 
+    const minFrames = this.samples.length < 10 ? 1 : 2;
     const rawNotes = [];
     for (const step of Array.from(bins.keys()).sort((a, b) => a - b)) {
       const arr = bins.get(step);
-      if (arr.length < 2) continue;
+      if (arr.length < minFrames) continue;
       arr.sort((a, b) => a - b);
       const median = arr[Math.floor(arr.length / 2)];
       let qMidi = quantizeMidiToKey(median, key);

@@ -74,6 +74,8 @@ const els = {
   humNote: $("hum-note"),
   humFreq: $("hum-freq"),
   humCents: $("hum-cents-indicator"),
+  humLevel: $("hum-level-fill"),
+  humFrames: $("hum-frames"),
   btnHum: $("btn-hum"),
   humLabel: $("hum-label"),
   micDial: $("btn-mic-dial"),
@@ -315,13 +317,20 @@ const voice = new VoiceCommandController({
 const humRecorder = new HumRecorder({
   getKey: () => song.key || "D minor",
   getBpm: () => song.bpm || 122,
-  onFrame: ({ elapsed, duration, freq, noteName, cents }) => {
+  onFrame: ({ elapsed, duration, freq, rms, noteName, cents, sampleCount }) => {
     els.humTimer.textContent = `${Math.max(0, duration - elapsed).toFixed(1)}s`;
     els.humNote.textContent = noteName;
     els.humFreq.textContent = freq > 0 ? `${Math.round(freq)} Hz` : "0 Hz";
     els.humCents.style.left = `${Math.max(5, Math.min(95, 50 + cents * 0.9))}%`;
+    if (els.humLevel) {
+      els.humLevel.style.width = `${Math.min(100, Math.round((rms || 0) * 650))}%`;
+    }
+    if (els.humFrames) {
+      els.humFrames.textContent = sampleCount > 0 ? `${sampleCount} pitch frames captured` : "hum louder or closer to mic…";
+    }
   },
   onComplete: (notes) => {
+    engine.setDuck(false);
     els.btnHum.classList.remove("active");
     els.humLabel.textContent = "HUM";
     els.humHud.classList.add("hidden");
@@ -358,6 +367,7 @@ const humRecorder = new HumRecorder({
     renderHud();
   },
   onError: (msg) => {
+    engine.setDuck(false);
     els.btnHum.classList.remove("active");
     els.humLabel.textContent = "HUM";
     els.humHud.classList.add("hidden");
@@ -376,9 +386,12 @@ els.btnHum.addEventListener("click", () => {
   engine.ensureContext();
   if (humRecorder.active) { humRecorder.stop(); return; }
   if (voice.listening) voice.stop();
+  engine.setDuck(true);
   els.btnHum.classList.add("active");
   els.humLabel.textContent = "STOP";
   els.humHud.classList.remove("hidden");
+  if (els.humLevel) els.humLevel.style.width = "0%";
+  if (els.humFrames) els.humFrames.textContent = "listening…";
   humRecorder.start(4.5);
 });
 
