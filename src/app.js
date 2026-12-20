@@ -513,11 +513,12 @@ const humRecorder = new HumRecorder({
       engine.syncGraph();
       engine.start();
       visualizer.spawnBurst("lead");
-      const msg = `Layered ${notes.length} hummed notes → "${trackName}" (${voiceName})`;
+      const noteList = mappedEvents.map((e) => e.notes[0]).join(" ");
+      const msg = `"${trackName}" (${voiceName}): ${noteList}`;
       logStream("hum.capture", "", msg);
       els.liveTranscript.textContent = spec
-        ? `Added ${trackName.replace(/_/g, " ")} (${voiceName}) right into the mix!`
-        : `${msg} — tell Gemini to transform or harmonize it!`;
+        ? `Added ${trackName.replace(/_/g, " ")} (${voiceName}): ${noteList}`
+        : `${msg}`;
       renderHud();
     } catch (err) {
       logStream("hum.error", "", err.message);

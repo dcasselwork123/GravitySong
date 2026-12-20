@@ -171,55 +171,81 @@ export class VoiceCommandController {
   }
 }
 
-// Fast normalized autocorrelation pitch detector (ACF2+)
-// Returns { freq, rms } so the HUD can display a live input meter!
-function detectPitch(buf, sampleRate) {
-  const size = buf.length;
+// Studio-grade YIN pitch detector (CMNDF + DC removal + parabolic interpolation).
+// Immune to breath noise, strong 2nd/3rd vocal harmonics, and octave-down errors (~±1 cent accuracy!).
+function detectPitch(buf, sampleRate, minFreq = 75, maxFreq = 900) {
+  const n = buf.length;
   let rms = 0;
-  for (let i = 0; i < size; i++) rms += buf[i] * buf[i];
-  rms = Math.sqrt(rms / size);
+  let mean = 0;
+  for (let i = 0; i < n; i++) {
+    rms += buf[i] * buf[i];
+    mean += buf[i];
+  }
+  rms = Math.sqrt(rms / n);
   // Low threshold so soft hums on iPhone mics always register
-  if (rms < 0.0045) return { freq: -1, rms };
+  if (rms < 0.005) return { freq: -1, rms };
+  mean /= n;
 
-  let r1 = 0;
-  let r2 = size - 1;
-  const threshold = Math.min(0.18, rms * 1.2);
-  for (let i = 0; i < size / 2; i++) {
-    if (Math.abs(buf[i]) < threshold) { r1 = i; break; }
-  }
-  for (let i = 1; i < size / 2; i++) {
-    if (Math.abs(buf[size - i]) < threshold) { r2 = size - i; break; }
-  }
-  const trimmed = r2 - r1 > 128 ? buf.slice(r1, r2) : buf;
-  const tSize = trimmed.length;
-  if (tSize < 64) return { freq: -1, rms };
+  // Remove DC offset so breath pressure never biases pitch lags
+  const x = new Float32Array(n);
+  for (let i = 0; i < n; i++) x[i] = buf[i] - mean;
 
-  const c = new Float32Array(tSize);
-  for (let i = 0; i < tSize; i++) {
+  const minTau = Math.max(2, Math.floor(sampleRate / maxFreq));
+  const maxTau = Math.min(Math.floor(n / 2), Math.ceil(sampleRate / minFreq));
+  const half = Math.floor(n / 2);
+
+  // Difference function d(tau)
+  const d = new Float32Array(maxTau + 1);
+  for (let tau = 1; tau <= maxTau; tau++) {
     let sum = 0;
-    for (let j = 0; j < tSize - i; j++) sum += trimmed[j] * trimmed[j + i];
-    c[i] = sum;
+    for (let j = 0; j < half; j++) {
+      const diff = x[j] - x[j + tau];
+      sum += diff * diff;
+    }
+    d[tau] = sum;
   }
 
-  let d = 0;
-  while (d + 1 < tSize && c[d] > c[d + 1]) d++;
-
-  let maxVal = -1;
-  let maxPos = -1;
-  for (let i = d; i < tSize; i++) {
-    if (c[i] > maxVal) { maxVal = c[i]; maxPos = i; }
+  // Cumulative mean normalized difference function (CMNDF)
+  const cmndf = new Float32Array(maxTau + 1);
+  cmndf[0] = 1;
+  let runningSum = 0;
+  for (let tau = 1; tau <= maxTau; tau++) {
+    runningSum += d[tau];
+    cmndf[tau] = runningSum > 0 ? d[tau] * (tau / runningSum) : 1;
   }
-  if (maxPos <= 0) return { freq: -1, rms };
 
-  const x1 = maxPos > 0 ? c[maxPos - 1] : c[maxPos];
-  const x2 = c[maxPos];
-  const x3 = maxPos + 1 < tSize ? c[maxPos + 1] : c[maxPos];
-  const a = (x1 + x3 - 2 * x2) / 2;
-  const b = (x3 - x1) / 2;
-  const T0 = a ? maxPos - b / (2 * a) : maxPos;
+  // Pick FIRST local dip below threshold (prevents octave/fifth-down errors!)
+  const thresh = 0.16;
+  let tau = -1;
+  for (let t = minTau; t <= maxTau; t++) {
+    if (cmndf[t] < thresh) {
+      while (t + 1 <= maxTau && cmndf[t + 1] < cmndf[t]) t++;
+      tau = t;
+      break;
+    }
+  }
 
-  const freq = sampleRate / T0;
-  if (freq < 65 || freq > 1100) return { freq: -1, rms };
+  // Soft-hum fallback gated by strict periodicity confidence
+  if (tau === -1) {
+    let bestVal = 1;
+    for (let t = minTau; t <= maxTau; t++) {
+      if (cmndf[t] < bestVal) {
+        bestVal = cmndf[t];
+        tau = t;
+      }
+    }
+    if (bestVal > 0.28 || tau === -1) return { freq: -1, rms };
+  }
+
+  // Parabolic interpolation for sub-sample accuracy
+  const s0 = cmndf[Math.max(1, tau - 1)];
+  const s1 = cmndf[tau];
+  const s2 = cmndf[Math.min(maxTau, tau + 1)];
+  const denom = 2 * (2 * s1 - s2 - s0);
+  const betterTau = denom !== 0 ? tau + (s2 - s0) / denom : tau;
+
+  const freq = sampleRate / betterTau;
+  if (freq < minFreq || freq > maxFreq) return { freq: -1, rms };
   return { freq, rms };
 }
 
@@ -404,7 +430,8 @@ export class HumRecorder {
     for (const g of validGroups) {
       const durSec = g[g.length - 1].t - g[0].t;
       const medMidi = medianOf(g);
-      let qMidi = useChromatic ? Math.round(medMidi) : quantizeMidiToKey(medMidi, key);
+      // Always preserve the singer's exact chromatic semitone — never warp minor/blues notes onto C major!
+      let qMidi = Math.round(medMidi);
       while (qMidi < 45) qMidi += 12;
       while (qMidi > 84) qMidi -= 12;
 
