@@ -224,9 +224,11 @@ function detectPitch(buf, sampleRate) {
 }
 
 export class HumRecorder {
-  constructor({ getKey, getBpm, onFrame, onComplete, onError }) {
+  constructor({ getKey, getBpm, getBars, isBlank, onFrame, onComplete, onError }) {
     this.getKey = getKey;
     this.getBpm = getBpm;
+    this.getBars = getBars || (() => 4);
+    this.isBlank = isBlank || (() => false);
     this.onFrame = onFrame;
     this.onComplete = onComplete;
     this.onError = onError;
@@ -346,33 +348,58 @@ export class HumRecorder {
 
     const key = this.getKey();
     const bpm = this.getBpm();
+    const maxSteps = Math.max(16, (this.getBars() || 4) * 16);
+    const useChromatic = this.isBlank();
     const stepDur = 60 / bpm / 4;
-    const bins = new Map();
 
-    for (const s of this.samples) {
-      const step = Math.floor(s.t / stepDur) % 32;
+    if (this.samples.length === 0) {
+      if (this.onComplete) this.onComplete([]);
+      return;
+    }
+
+    // 1. Median smoothing pass to kill isolated 1-frame ACF octave-jump glitches!
+    const smoothed = this.samples.map((s, i) => {
+      const win = [];
+      for (let k = Math.max(0, i - 2); k <= Math.min(this.samples.length - 1, i + 2); k++) {
+        win.push(this.samples[k].midi);
+      }
+      win.sort((a, b) => a - b);
+      const med = win[Math.floor(win.length / 2)];
+      return { t: s.t, midi: med };
+    });
+
+    // 2. Trim leading silence so the hummed riff starts cleanly on step 0 (beat 1)!
+    const t0 = smoothed[0].t;
+    const bins = new Map();
+    for (const s of smoothed) {
+      const step = Math.round((s.t - t0) / stepDur);
+      if (step < 0 || step >= maxSteps) continue;
       if (!bins.has(step)) bins.set(step, []);
       bins.get(step).push(s.midi);
     }
 
-    const minFrames = this.samples.length < 10 ? 1 : 2;
+    // 3. Snap to nearest real semitone when blank (preserving your exact melody/riff),
+    //    or gently quantize to the active key when layering over existing chords.
+    const minFrames = smoothed.length < 10 ? 1 : 2;
     const rawNotes = [];
     for (const step of Array.from(bins.keys()).sort((a, b) => a - b)) {
       const arr = bins.get(step);
       if (arr.length < minFrames) continue;
       arr.sort((a, b) => a - b);
       const median = arr[Math.floor(arr.length / 2)];
-      let qMidi = quantizeMidiToKey(median, key);
-      while (qMidi < 60) qMidi += 12;
+      let qMidi = useChromatic ? Math.round(median) : quantizeMidiToKey(median, key);
+      // Keep notes in natural vocal/melody range without crushing octave phrasing
+      while (qMidi < 45) qMidi += 12;
       while (qMidi > 84) qMidi -= 12;
-      rawNotes.push({ step, midi: qMidi, name: midiToName(qMidi), lenSteps: 2 });
+      rawNotes.push({ step, midi: qMidi, name: midiToName(qMidi), lenSteps: 1 });
     }
 
+    // 4. Merge held same-pitch steps cleanly into sustained notes
     const notes = [];
     for (const n of rawNotes) {
       const prev = notes[notes.length - 1];
       if (prev && prev.midi === n.midi && n.step <= prev.step + prev.lenSteps + 1) {
-        prev.lenSteps = Math.min(8, n.step - prev.step + 2);
+        prev.lenSteps = Math.min(16, (n.step - prev.step) + 1);
       } else {
         notes.push({ ...n });
       }

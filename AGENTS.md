@@ -122,7 +122,10 @@ When Gemini detects the user wants to hum an instrument or sing lyrics, it retur
 The UI shows a tap-safe CTA button (`Enter hum mode` / `Enter sing mode`). `bass*` voices automatically shift hummed MIDI notes down to `36–55`; `cello` shifts to `48–67`.
 
 ### Supported Voices & Drum Parts
-- **Voices (19):** `disco_poly`, `rhodes`, `organ`, `strings`, `brass`, `pad`, `choir`, `clav`, `pluck`, `bell`, `flute`, `piano`, `bass_disco`, `bass_acid`, `bass_sub`, `bass_slap`, `lead_synth`, `lead_square`, `cello`
+- **Voices (23):**
+  - Physical-modeling strings (Karplus-Strong): `guitar_acoustic`, `guitar_clean`, `guitar_electric`, `bass_electric`
+  - Keys/orchestral/acoustic-style: `piano`, `rhodes`, `organ`, `strings`, `cello`, `brass`, `flute`, `bell`, `choir`, `clav`
+  - Synth/electronic: `disco_poly`, `pad`, `pluck`, `bass_disco`, `bass_acid`, `bass_sub`, `bass_slap`, `lead_synth`, `lead_square`
 - **Drum parts (11):** `kick`, `snare`, `clap`, `closedHat`, `openHat`, `conga`, `cowbell`, `shaker`, `rim`, `tom`, `crash`
 - **Per-track FX:** `leslie`, `leslieSpeed` (`slow`|`fast`), `phaser`, `phaserDepth`, `drive`, `reverb`, `delay`, `cutoff`, `resonance`, `detune`
 

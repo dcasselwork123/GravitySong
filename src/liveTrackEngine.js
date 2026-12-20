@@ -378,12 +378,168 @@ function synthDrumHit(ctx, dest, noiseBuffer, part, time, vel = 0.8) {
   }
 }
 
+// Karplus-Strong physical-modeling plucked string buffer generator (zero external assets!)
+// Produces genuinely realistic acoustic, clean electric, driven rock guitar, and electric bass strings.
+const ksCache = new Map();
+function createPluckedStringBuffer(ctx, freq, duration = 2.4, brightness = 0.55, damping = 0.996, pickPos = 0.22) {
+  const sr = ctx.sampleRate;
+  const f = Math.max(40, Math.min(2000, freq));
+  const key = `${sr}|${Math.round(f * 2)}|${brightness.toFixed(2)}|${damping.toFixed(4)}|${pickPos.toFixed(2)}|${duration.toFixed(1)}`;
+  if (ksCache.has(key)) return ksCache.get(key);
+
+  const length = Math.max(1024, Math.floor(sr * duration));
+  const buf = ctx.createBuffer(1, length, sr);
+  const out = buf.getChannelData(0);
+
+  const delayLen = Math.max(2, Math.round(sr / f));
+  const ring = new Float32Array(delayLen);
+
+  // Pick-position comb-filtered noise excitation (sounds like a real plectrum / finger pluck!)
+  const pickSamples = Math.max(1, Math.min(delayLen - 1, Math.round(delayLen * pickPos)));
+  const seed = new Float32Array(delayLen);
+  let lp = 0;
+  for (let i = 0; i < delayLen; i++) {
+    const white = Math.random() * 2 - 1;
+    lp = lp * (1 - brightness) + white * brightness;
+    seed[i] = lp;
+  }
+  for (let i = 0; i < delayLen; i++) {
+    ring[i] = seed[i] - (i >= pickSamples ? seed[i - pickSamples] * 0.55 : 0);
+  }
+
+  // Run Karplus-Strong damped averaging loop
+  let idx = 0;
+  let prev = 0;
+  for (let i = 0; i < length; i++) {
+    const cur = ring[idx];
+    const next = ring[(idx + 1) % delayLen];
+    const avg = (cur + next) * 0.5 * damping;
+    // Slight warmth smoothing on feedback
+    const filtered = avg * 0.82 + prev * 0.18;
+    prev = filtered;
+    ring[idx] = filtered;
+    out[i] = cur;
+    idx = (idx + 1) % delayLen;
+  }
+
+  // Normalize peak so every pitch has consistent volume
+  let peak = 0;
+  for (let i = 0; i < length; i++) {
+    const a = Math.abs(out[i]);
+    if (a > peak) peak = a;
+  }
+  if (peak > 0.001) {
+    const inv = 0.88 / peak;
+    for (let i = 0; i < length; i++) out[i] *= inv;
+  }
+
+  if (ksCache.size > 160) {
+    const firstKey = ksCache.keys().next().value;
+    ksCache.delete(firstKey);
+  }
+  ksCache.set(key, buf);
+  return buf;
+}
+
 function synthVoiceNotes(ctx, dest, noiseBuffer, voice, midis, time, dur, vel = 0.7, extraDetune = 0) {
   if (!midis || midis.length === 0) return;
   const safeDur = Math.max(0.06, dur);
   const scaleGain = (vel * 0.55) / Math.max(1.2, Math.sqrt(midis.length));
 
   switch (voice) {
+    case "guitar_acoustic":
+    case "guitar_clean":
+    case "guitar_electric":
+    case "bass_electric": {
+      const isAcoustic = voice === "guitar_acoustic";
+      const isElectric = voice === "guitar_electric";
+      const isEBass = voice === "bass_electric";
+
+      // Guitar bus: amp/cabinet EQ for realistic body & speaker feel
+      const bus = ctx.createGain();
+      bus.gain.setValueAtTime(1.0, time);
+      let chain = bus;
+
+      if (isElectric) {
+        // Classic rock tube overdrive + 4x12 cab speaker rolloff
+        const amp = ctx.createWaveShaper();
+        amp.curve = makeDriveCurve(0.62);
+        amp.oversample = "2x";
+        const bark = ctx.createBiquadFilter();
+        bark.type = "peaking";
+        bark.frequency.value = 1150;
+        bark.Q.value = 1.4;
+        bark.gain.value = 4.5;
+        const cab = ctx.createBiquadFilter();
+        cab.type = "lowpass";
+        cab.frequency.value = 3400;
+        cab.Q.value = 1.2;
+        chain.connect(amp); amp.connect(bark); bark.connect(cab);
+        chain = cab;
+      } else if (isAcoustic) {
+        // Woody acoustic guitar body resonance
+        const body = ctx.createBiquadFilter();
+        body.type = "peaking";
+        body.frequency.value = 210;
+        body.Q.value = 1.8;
+        body.gain.value = 4.0;
+        const air = ctx.createBiquadFilter();
+        air.type = "lowpass";
+        air.frequency.value = 5200;
+        chain.connect(body); body.connect(air);
+        chain = air;
+      } else if (isEBass) {
+        const low = ctx.createBiquadFilter();
+        low.type = "lowpass";
+        low.frequency.value = 1150;
+        low.Q.value = 1.1;
+        chain.connect(low);
+        chain = low;
+      } else {
+        // Clean electric Strat shimmer
+        const sparkle = ctx.createBiquadFilter();
+        sparkle.type = "lowpass";
+        sparkle.frequency.value = 4600;
+        chain.connect(sparkle);
+        chain = sparkle;
+      }
+
+      const env = ctx.createGain();
+      env.gain.setValueAtTime(1.0, time);
+      const releaseEnd = time + Math.max(safeDur, isAcoustic ? 1.2 : isElectric ? 1.0 : 0.7) + 0.12;
+      env.gain.setValueAtTime(1.0, Math.max(time + 0.02, releaseEnd - 0.14));
+      env.gain.exponentialRampToValueAtTime(0.001, releaseEnd);
+      chain.connect(env);
+      env.connect(dest);
+
+      // Slight strum offset for chords so multi-note guitar hits sound humanly strummed!
+      const strumStep = midis.length > 1 ? 0.016 : 0;
+      const sorted = [...midis].sort((a, b) => a - b);
+      sorted.forEach((m, i) => {
+        const adjusted = isEBass && m > 52 ? m - 12 : m;
+        const f = midiToFreq(adjusted);
+        const buf = createPluckedStringBuffer(
+          ctx,
+          f,
+          isElectric ? 2.4 : isAcoustic ? 2.2 : 1.8,
+          isElectric ? 0.78 : isAcoustic ? 0.56 : isEBass ? 0.36 : 0.65,
+          isElectric ? 0.9985 : isEBass ? 0.9975 : 0.9962,
+          isEBass ? 0.32 : isAcoustic ? 0.24 : 0.16
+        );
+        const src = ctx.createBufferSource();
+        src.buffer = buf;
+        if (extraDetune) src.detune.setValueAtTime(extraDetune, time);
+        const sg = ctx.createGain();
+        sg.gain.value = (isElectric ? 0.68 : isEBass ? 1.25 : 1.05) * (vel / Math.max(1.2, Math.sqrt(midis.length)));
+        src.connect(sg);
+        sg.connect(bus);
+        const startT = time + i * strumStep;
+        src.start(startT);
+        src.stop(releaseEnd + 0.04);
+      });
+      return;
+    }
+
     case "rhodes":
     case "bell":
     case "piano": {

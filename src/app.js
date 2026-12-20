@@ -10,16 +10,16 @@ import { midiToName } from "./musicTheory.js";
 function createBlankSong() {
   return {
     title: "Blank Session",
-    key: "D minor",
-    bpm: 122,
-    swing: 0.06,
+    key: "auto",
+    bpm: 110,
+    swing: 0.0,
     humanize: 0.04,
     bars: 4,
     palette: {
       primary: "#ff4fd8",
       secondary: "#2cf2ff",
       accent: "#ffbe4f",
-      bg: "#140416"
+      bg: "#12061c"
     },
     master: {
       cutoff: 18000,
@@ -359,7 +359,7 @@ const voice = new VoiceCommandController({
     els.micDial.classList.toggle("listening", listening);
     if (!busy) els.dialLabel.textContent = listening ? "LISTENING" : "SPEAK";
     if (listening && Object.keys(song.tracks).length === 0) {
-      els.liveTranscript.textContent = "Listening… try “start with some warm disco chords in D minor”";
+      els.liveTranscript.textContent = "Listening… try any genre: rock guitar riff, lo-fi piano, hip-hop beat, acoustic folk…";
     } else if (!listening && !busy && Object.keys(song.tracks).length > 0 && voice.isIOS) {
       els.liveTranscript.textContent = "Tap SPEAK to add or change the next layer";
     }
@@ -373,8 +373,10 @@ const voice = new VoiceCommandController({
 
 // --- Hum / Sing Pitch Capture → Adds `tracks.hum_melody`! ---
 const humRecorder = new HumRecorder({
-  getKey: () => song.key || "D minor",
-  getBpm: () => song.bpm || 122,
+  getKey: () => (song.key && song.key !== "auto" ? song.key : "C major"),
+  getBpm: () => song.bpm || 110,
+  getBars: () => song.bars || 4,
+  isBlank: () => Object.keys(song.tracks || {}).length === 0 || song.key === "auto",
   onFrame: ({ elapsed, duration, freq, rms, noteName, cents, sampleCount }) => {
     els.humTimer.textContent = `${Math.max(0, duration - elapsed).toFixed(1)}s`;
     els.humNote.textContent = noteName;
@@ -405,10 +407,11 @@ const humRecorder = new HumRecorder({
     const voiceName = spec?.voice || "lead_synth";
     const isBass = voiceName.startsWith("bass");
     const isCello = voiceName === "cello";
-    const fx = spec?.fx || { reverb: 0.36, delay: 0.18 };
-    const vol = typeof spec?.volume === "number" ? Math.max(0.2, Math.min(1, spec.volume)) : 0.8;
+    const isGuitar = voiceName.startsWith("guitar");
+    const fx = spec?.fx || (isGuitar ? { reverb: 0.22, delay: 0.1 } : { reverb: 0.32, delay: 0.14 });
+    const vol = typeof spec?.volume === "number" ? Math.max(0.2, Math.min(1, spec.volume)) : 0.85;
 
-    // Shift octave automatically to match the target instrument (so hummed basslines sit low!)
+    // Shift octave automatically to match the target instrument
     const mappedEvents = notes.map((n) => {
       let m = n.midi;
       if (isBass) {
@@ -416,13 +419,16 @@ const humRecorder = new HumRecorder({
         while (m < 36) m += 12;
       } else if (isCello) {
         while (m > 67) m -= 12;
+        while (m < 45) m += 12;
+      } else if (isGuitar) {
+        while (m > 74) m -= 12;
         while (m < 48) m += 12;
       }
       return {
         step: n.step,
         notes: [midiToName(m)],
-        dur: n.lenSteps || 2,
-        vel: 0.86
+        dur: Math.max(1, n.lenSteps || 2),
+        vel: 0.88
       };
     });
 
