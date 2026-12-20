@@ -358,51 +358,70 @@ export class HumRecorder {
       return;
     }
 
-    // 1. Median smoothing pass to kill isolated 1-frame ACF octave-jump glitches!
+    // 1. 7-frame median smoothing removes isolated ACF octave-jump spikes & fast vocal vibrato
     const smoothed = this.samples.map((s, i) => {
       const win = [];
-      for (let k = Math.max(0, i - 2); k <= Math.min(this.samples.length - 1, i + 2); k++) {
+      for (let k = Math.max(0, i - 3); k <= Math.min(this.samples.length - 1, i + 3); k++) {
         win.push(this.samples[k].midi);
       }
       win.sort((a, b) => a - b);
-      const med = win[Math.floor(win.length / 2)];
-      return { t: s.t, midi: med };
+      return { t: s.t, midi: win[Math.floor(win.length / 2)] };
     });
 
-    // 2. Trim leading silence so the hummed riff starts cleanly on step 0 (beat 1)!
-    const t0 = smoothed[0].t;
-    const bins = new Map();
-    for (const s of smoothed) {
-      const step = Math.round((s.t - t0) / stepDur);
-      if (step < 0 || step >= maxSteps) continue;
-      if (!bins.has(step)) bins.set(step, []);
-      bins.get(step).push(s.midi);
+    const medianOf = (arr) => {
+      const v = arr.map((x) => x.midi).sort((a, b) => a - b);
+      return v[Math.floor(v.length / 2)];
+    };
+
+    // 2. Contiguous note segmentation with pitch hysteresis (>= 0.85 semitones or >= 48ms gap).
+    //    Stops vibrato/pitch-scoop from splitting one hummed note into 2-4 jittery notes!
+    const groups = [];
+    let cur = [smoothed[0]];
+    for (let i = 1; i < smoothed.length; i++) {
+      const prev = smoothed[i - 1];
+      const s = smoothed[i];
+      const gap = s.t - prev.t;
+      const curMed = medianOf(cur.slice(-8));
+      if (gap >= 0.048 || Math.abs(s.midi - curMed) >= 0.85) {
+        groups.push(cur);
+        cur = [s];
+      } else {
+        cur.push(s);
+      }
+    }
+    groups.push(cur);
+
+    // 3. Drop tiny transient slide-in blips (< 75ms / < 3 frames), trim leading silence to step 0,
+    //    compute one clean median pitch per entire note, and snap cleanly to the BPM grid.
+    const validGroups = groups.filter((g) => g.length >= 3 && (g[g.length - 1].t - g[0].t) >= 0.075);
+    if (validGroups.length === 0) {
+      if (this.onComplete) this.onComplete([]);
+      return;
     }
 
-    // 3. Snap to nearest real semitone when blank (preserving your exact melody/riff),
-    //    or gently quantize to the active key when layering over existing chords.
-    const minFrames = smoothed.length < 10 ? 1 : 2;
+    const t0 = validGroups[0][0].t;
     const rawNotes = [];
-    for (const step of Array.from(bins.keys()).sort((a, b) => a - b)) {
-      const arr = bins.get(step);
-      if (arr.length < minFrames) continue;
-      arr.sort((a, b) => a - b);
-      const median = arr[Math.floor(arr.length / 2)];
-      let qMidi = useChromatic ? Math.round(median) : quantizeMidiToKey(median, key);
-      // Keep notes in natural vocal/melody range without crushing octave phrasing
+    for (const g of validGroups) {
+      const durSec = g[g.length - 1].t - g[0].t;
+      const medMidi = medianOf(g);
+      let qMidi = useChromatic ? Math.round(medMidi) : quantizeMidiToKey(medMidi, key);
       while (qMidi < 45) qMidi += 12;
       while (qMidi > 84) qMidi -= 12;
-      rawNotes.push({ step, midi: qMidi, name: midiToName(qMidi), lenSteps: 1 });
+
+      const step = Math.round((g[0].t - t0) / stepDur);
+      if (step < 0 || step >= maxSteps) continue;
+      const lenSteps = Math.max(1, Math.min(16, Math.round((durSec + 0.03) / stepDur)));
+      rawNotes.push({ step, midi: qMidi, name: midiToName(qMidi), lenSteps });
     }
 
-    // 4. Merge held same-pitch steps cleanly into sustained notes
+    // 4. Only merge overlapping/duplicate adjacent identical pitches (preserves intentional repeated notes!)
     const notes = [];
     for (const n of rawNotes) {
       const prev = notes[notes.length - 1];
-      if (prev && prev.midi === n.midi && n.step <= prev.step + prev.lenSteps + 1) {
-        prev.lenSteps = Math.min(16, (n.step - prev.step) + 1);
+      if (prev && prev.midi === n.midi && n.step < prev.step + Math.max(1, prev.lenSteps - 1)) {
+        prev.lenSteps = Math.min(16, Math.max(prev.lenSteps, (n.step - prev.step) + n.lenSteps));
       } else {
-        notes.push({ ...n });
+        notes.push(n);
       }
     }
 
