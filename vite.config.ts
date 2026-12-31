@@ -847,6 +847,9 @@ function resolveClaudeBinary(): string | null {
     process.env.APPDATA
       ? resolve(process.env.APPDATA, "npm", "node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe")
       : undefined,
+    // Native installer location (claude.exe); avoids spawning via cmd.exe shell, which truncates
+    // a multi-line --system-prompt at the first newline.
+    process.env.USERPROFILE ? resolve(process.env.USERPROFILE, ".local", "bin", "claude.exe") : undefined,
     "claude",
   ].filter((v): v is string => Boolean(v));
 
