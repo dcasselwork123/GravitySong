@@ -38,7 +38,8 @@
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "tv:pack": "node scripts/pack-tv.mjs"
+    "tv:pack": "node scripts/pack-tv.mjs",
+    "dev:lan": "vite --host 0.0.0.0"
   },
   "dependencies": {
     "@google/genai": "^1.0.0",

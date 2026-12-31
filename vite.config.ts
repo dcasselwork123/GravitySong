@@ -1,5 +1,6 @@
-import { execFileSync, spawn } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { basename, extname, normalize, resolve } from "node:path";
 import { defineConfig, type Plugin } from "vite";
@@ -886,16 +887,310 @@ function extractJsonObject(raw: string): Record<string, unknown> | null {
   return null;
 }
 
+function isLanModeEnabled(): boolean {
+  return (
+    process.env.STUDIO_LAN === "1" ||
+    process.env.VITE_LAN === "1" ||
+    process.argv.some((a) => a === "--host" || a.startsWith("--host="))
+  );
+}
+
+function isTailnetIp(host: string): boolean {
+  const m = /^100\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (!m) return false;
+  const b = Number(m[1]);
+  const c = Number(m[2]);
+  const d = Number(m[3]);
+  return b >= 64 && b <= 127 && c <= 255 && d <= 255;
+}
+
+function isPrivateLanIp(host: string): boolean {
+  if (/^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
+  if (/^192\.168\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
+  const m = /^172\.(\d{1,3})\.\d{1,3}\.\d{1,3}$/.exec(host);
+  if (m) {
+    const b = Number(m[1]);
+    return b >= 16 && b <= 31;
+  }
+  return false;
+}
+
+function stripPort(hostHeader: string): string {
+  const trimmed = hostHeader.trim().toLowerCase();
+  if (trimmed.startsWith("[")) {
+    const end = trimmed.indexOf("]");
+    return end > 0 ? trimmed.slice(1, end) : trimmed;
+  }
+  return trimmed.split(":")[0] ?? trimmed;
+}
+
+function isTrustedHost(hostname: string, lanMode: boolean): boolean {
+  const h = hostname.trim().toLowerCase();
+  if (h === "localhost" || h === "127.0.0.1" || h === "::1") return true;
+  if (h === "<your-machine>.<tailnet>.ts.net" || h.endsWith(".ts.net")) return true;
+  if (lanMode && (isTailnetIp(h) || isPrivateLanIp(h))) return true;
+  return false;
+}
+
+function getAllowedOriginsEnv(): Set<string> {
+  const raw = process.env.CLAUDE_ALLOWED_ORIGINS ?? "";
+  return new Set(raw.split(",").map((s) => s.trim()).filter(Boolean));
+}
+
+function checkClaudeOrigin(req: IncomingMessage, res: ServerResponse): boolean {
+  const lanMode = isLanModeEnabled();
+  const origin = typeof req.headers.origin === "string" ? req.headers.origin.trim() : "";
+  const extraAllowed = getAllowedOriginsEnv();
+
+  if (origin) {
+    let allowed = extraAllowed.has(origin);
+    if (!allowed) {
+      try {
+        const parsed = new URL(origin);
+        if ((parsed.protocol === "http:" || parsed.protocol === "https:") && isTrustedHost(parsed.hostname, lanMode)) {
+          allowed = true;
+        }
+      } catch {
+        allowed = false;
+      }
+    }
+    if (!allowed) {
+      res.writeHead(403, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: false, error: "Forbidden origin for Claude bridge" }));
+      return false;
+    }
+    res.setHeader("Access-Control-Allow-Origin", origin);
+    res.setHeader("Vary", "Origin");
+    return true;
+  }
+
+  const hostHeader = typeof req.headers.host === "string" ? req.headers.host : "";
+  const hostname = stripPort(hostHeader);
+  if (hostname && !isTrustedHost(hostname, lanMode)) {
+    res.writeHead(403, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ ok: false, error: "Forbidden host for Claude bridge" }));
+    return false;
+  }
+  return true;
+}
+
+interface PendingTurn {
+  resolve: (value: { text: string; latencyMs: number }) => void;
+  reject: (err: Error) => void;
+  startedAt: number;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+class PersistentClaudeWorker {
+  private child: ReturnType<typeof spawn> | null = null;
+  private buffer = "";
+  private turns = 0;
+  private systemPrompt = "";
+  private model = "haiku";
+  private pending: PendingTurn | null = null;
+  private chain: Promise<unknown> = Promise.resolve();
+  private readonly maxTurns = 20;
+
+  private reset(reason?: string): void {
+    if (this.pending) {
+      clearTimeout(this.pending.timer);
+      this.pending.reject(new Error(reason ?? "Claude worker reset"));
+      this.pending = null;
+    }
+    if (this.child) {
+      try { this.child.kill("SIGKILL"); } catch { /* ignore */ }
+      this.child = null;
+    }
+    this.buffer = "";
+    this.turns = 0;
+  }
+
+  public dispose(): void {
+    this.reset("Server shutting down");
+  }
+
+  private ensureStarted(binary: string, model: string, systemPrompt: string): void {
+    if (
+      this.child &&
+      !this.child.killed &&
+      this.child.exitCode === null &&
+      this.turns < this.maxTurns &&
+      this.model === model &&
+      this.systemPrompt === systemPrompt
+    ) {
+      return;
+    }
+    this.reset("Recycling worker");
+    this.model = model;
+    this.systemPrompt = systemPrompt;
+    const args = [
+      "-p",
+      "--verbose",
+      "--input-format", "stream-json",
+      "--output-format", "stream-json",
+      "--tools", "",
+      "--no-session-persistence",
+      "--disable-slash-commands",
+      "--strict-mcp-config",
+      "--model", model,
+      "--effort", "low",
+      "--system-prompt", systemPrompt,
+    ];
+    const child = spawn(binary, args, {
+      shell: process.platform === "win32" && binary === "claude",
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    this.child = child;
+    child.stdout?.on("data", (chunk: Buffer) => {
+      this.buffer += chunk.toString("utf8");
+      let nl: number;
+      while ((nl = this.buffer.indexOf("\n")) >= 0) {
+        const line = this.buffer.slice(0, nl).trim();
+        this.buffer = this.buffer.slice(nl + 1);
+        if (!line || !this.pending) continue;
+        try {
+          const msg = JSON.parse(line) as { type?: string; is_error?: boolean; result?: unknown };
+          if (msg.type === "result") {
+            const turn = this.pending;
+            this.pending = null;
+            clearTimeout(turn.timer);
+            this.turns += 1;
+            if (msg.is_error) {
+              turn.reject(new Error(String(msg.result ?? "Claude CLI stream error")));
+            } else {
+              turn.resolve({
+                text: typeof msg.result === "string" ? msg.result : JSON.stringify(msg.result ?? ""),
+                latencyMs: Date.now() - turn.startedAt,
+              });
+            }
+          }
+        } catch {
+          // Ignore non-JSON diagnostic lines
+        }
+      }
+    });
+    child.on("error", (err) => {
+      if (this.child === child) this.reset("Claude worker spawn error: " + err.message);
+    });
+    child.on("close", (code) => {
+      if (this.child === child) this.reset("Claude worker exited (" + String(code) + ")");
+    });
+  }
+
+  public send(binary: string, model: string, systemPrompt: string, userMessage: string, timeoutMs = 25_000): Promise<{ text: string; latencyMs: number }> {
+    const run = (): Promise<{ text: string; latencyMs: number }> =>
+      new Promise((resolve, reject) => {
+        try {
+          this.ensureStarted(binary, model, systemPrompt);
+        } catch (err) {
+          reject(err instanceof Error ? err : new Error(String(err)));
+          return;
+        }
+        if (!this.child?.stdin) {
+          reject(new Error("Claude worker stdin unavailable"));
+          return;
+        }
+        const startedAt = Date.now();
+        const timer = setTimeout(() => {
+          this.reset("Claude action worker timed out");
+        }, timeoutMs);
+        this.pending = { resolve, reject, startedAt, timer };
+        const payload = JSON.stringify({
+          type: "user",
+          message: { role: "user", content: userMessage },
+        }) + "\n";
+        this.child.stdin.write(payload, "utf8");
+      });
+    const next = this.chain.then(run, run);
+    this.chain = next.then(() => undefined, () => undefined);
+    return next;
+  }
+}
+
+function runOneShotClaude(
+  binary: string,
+  model: string,
+  fullPrompt: string,
+  timeoutMs: number
+): Promise<{ text: string; latencyMs: number }> {
+  return new Promise((resolve, reject) => {
+    const startedAt = Date.now();
+    const args = [
+      "-p",
+      "--output-format", "json",
+      "--tools", "",
+      "--no-session-persistence",
+      "--disable-slash-commands",
+      "--strict-mcp-config",
+      "--model", model,
+      "--effort", "low",
+    ];
+    const child = spawn(binary, args, {
+      shell: process.platform === "win32" && binary === "claude",
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    const done = (err: Error | null, value?: { text: string; latencyMs: number }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) reject(err);
+      else resolve(value!);
+    };
+    const timer = setTimeout(() => {
+      try { child.kill("SIGKILL"); } catch { /* ignore */ }
+      done(new Error("Claude CLI timed out after " + Math.round(timeoutMs / 1000) + "s"));
+    }, timeoutMs);
+    child.stdout?.on("data", (d: Buffer) => { stdout += d.toString("utf8"); });
+    child.stderr?.on("data", (d: Buffer) => { stderr += d.toString("utf8"); });
+    child.on("error", (err) => done(new Error("Failed to spawn Claude CLI: " + err.message)));
+    child.on("close", (code) => {
+      const latencyMs = Date.now() - startedAt;
+      let resultText = stdout;
+      try {
+        const envelope = JSON.parse(stdout) as { result?: unknown; is_error?: boolean };
+        if (envelope.is_error) {
+          done(new Error(String(envelope.result ?? "Claude CLI error")));
+          return;
+        }
+        if (typeof envelope.result === "string") resultText = envelope.result;
+      } catch {
+        // Fallback to raw stdout
+      }
+      if (code !== 0) {
+        done(new Error(stderr.trim() || resultText.trim() || "Claude CLI exited with code " + String(code)));
+        return;
+      }
+      done(null, { text: resultText, latencyMs });
+    });
+    child.stdin?.write(fullPrompt, "utf8");
+    child.stdin?.end();
+  });
+}
+
 /**
  * Local Claude Code CLI bridge (/api/claude/*) so users with a Claude Pro/Max
  * subscription can generate live Strudel music + Three.js worlds with zero API key billing.
+ * Uses a persistent Haiku stream-json worker for fast action calls, and Sonnet for full-code fallback.
  */
 function claudeCliBridgePlugin(): Plugin {
+  const actionWorker = new PersistentClaudeWorker();
   return {
     name: "disco-claude-cli-bridge",
     configureServer(server) {
-      server.middlewares.use("/api/claude/health", (_req: IncomingMessage, res: ServerResponse) => {
-        res.setHeader("Access-Control-Allow-Origin", "*");
+      server.httpServer?.on("close", () => actionWorker.dispose());
+      process.once("exit", () => actionWorker.dispose());
+
+      server.middlewares.use("/api/claude/health", (req: IncomingMessage, res: ServerResponse) => {
+        if (!checkClaudeOrigin(req, res)) return;
+        res.setHeader("Access-Control-Allow-Methods", "GET,OPTIONS");
+        if (req.method === "OPTIONS") {
+          res.writeHead(204);
+          res.end();
+          return;
+        }
         res.setHeader("Content-Type", "application/json");
         const binary = resolveClaudeBinary();
         res.writeHead(200);
@@ -904,12 +1199,13 @@ function claudeCliBridgePlugin(): Plugin {
             ok: Boolean(binary),
             available: Boolean(binary),
             binary: binary ? basename(binary) : null,
+            persistentActionWorker: true,
           })
         );
       });
 
       server.middlewares.use("/api/claude/prompt", (req: IncomingMessage, res: ServerResponse) => {
-        res.setHeader("Access-Control-Allow-Origin", "*");
+        if (!checkClaudeOrigin(req, res)) return;
         res.setHeader("Access-Control-Allow-Headers", "Content-Type");
         res.setHeader("Access-Control-Allow-Methods", "POST,OPTIONS");
         if (req.method === "OPTIONS") {
@@ -930,14 +1226,14 @@ function claudeCliBridgePlugin(): Plugin {
           total += buf.length;
           if (total <= 256 * 1024) chunks.push(buf);
         });
-        req.on("end", () => {
+        req.on("end", async () => {
           if (total > 256 * 1024) {
             res.writeHead(413, { "Content-Type": "application/json" });
             res.end(JSON.stringify({ ok: false, error: "Payload too large" }));
             return;
           }
 
-          let body: { prompt?: string; state?: unknown; systemPrompt?: string; model?: string };
+          let body: { prompt?: string; state?: unknown; systemPrompt?: string; model?: string; mode?: "action" | "full" };
           try {
             body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
           } catch {
@@ -960,123 +1256,71 @@ function claudeCliBridgePlugin(): Plugin {
             return;
           }
 
+          const mode = body.mode === "action" ? "action" : "full";
+          const defaultModel = mode === "action" ? "haiku" : "sonnet";
           const model =
             body.model === "opus" || body.model === "haiku" || body.model === "sonnet"
               ? body.model
-              : "sonnet";
-          const startedAt = Date.now();
-          const fullPrompt = [
-            body.systemPrompt ?? "",
-            "",
-            "IMPORTANT: Return ONLY a single valid JSON object (no markdown fences, no commentary before or after).",
-            "",
-            `CURRENT_SESSION_STATE_JSON:\n${JSON.stringify(body.state ?? {})}`,
-            "",
-            `USER_REQUEST: ${userPrompt}`,
-          ].join("\n");
+              : defaultModel;
 
-          const args = [
-            "-p",
-            "--output-format",
-            "json",
-            "--tools",
-            "",
-            "--no-session-persistence",
-            "--disable-slash-commands",
-            "--strict-mcp-config",
-            "--model",
-            model,
-            "--effort",
-            "low",
-          ];
-
-          const child = spawn(binary, args, {
-            shell: process.platform === "win32" && binary === "claude",
-            stdio: ["pipe", "pipe", "pipe"],
-          });
-
-          let stdout = "";
-          let stderr = "";
-          let settled = false;
-
-          const finish = (status: number, payload: Record<string, unknown>) => {
-            if (settled) return;
-            settled = true;
-            clearTimeout(timer);
-            res.writeHead(status, { "Content-Type": "application/json" });
-            res.end(JSON.stringify(payload));
-          };
-
-          const timer = setTimeout(() => {
-            try {
-              child.kill("SIGKILL");
-            } catch {
-              // ignore
-            }
-            finish(504, { ok: false, error: "Claude CLI timed out after 90s" });
-          }, 90_000);
-
-          child.stdout.on("data", (d: Buffer) => {
-            stdout += d.toString("utf8");
-          });
-          child.stderr.on("data", (d: Buffer) => {
-            stderr += d.toString("utf8");
-          });
-          child.on("error", (err) => {
-            finish(500, { ok: false, error: `Failed to spawn Claude CLI: ${err.message}` });
-          });
-          child.on("close", (code) => {
-            const latencyMs = Date.now() - startedAt;
-            let resultText = stdout;
-            try {
-              const envelope = JSON.parse(stdout) as { result?: unknown; is_error?: boolean };
-              if (envelope.is_error) {
-                finish(502, { ok: false, error: String(envelope.result ?? "Claude CLI error") });
+          try {
+            if (mode === "action") {
+              const sysPrompt = String(body.systemPrompt ?? 'Return ONLY valid JSON: {"actions":[],"summary":""}');
+              const userMsg = "STATE: " + JSON.stringify(body.state ?? {}) + "\nUSER: " + userPrompt;
+              let out: { text: string; latencyMs: number };
+              try {
+                out = await actionWorker.send(binary, model, sysPrompt, userMsg, 25_000);
+              } catch {
+                out = await runOneShotClaude(binary, model, sysPrompt + "\n\n" + userMsg, 30_000);
+              }
+              const parsed = extractJsonObject(out.text);
+              if (!parsed || !Array.isArray(parsed.actions)) {
+                res.writeHead(502, { "Content-Type": "application/json" });
+                res.end(JSON.stringify({ ok: false, error: "Claude action response missing actions array", raw: out.text.slice(0, 400) }));
                 return;
               }
-              if (typeof envelope.result === "string") {
-                resultText = envelope.result;
-              }
-            } catch {
-              // Fallback to raw stdout parsing
-            }
-            if (code !== 0) {
-              finish(502, {
-                ok: false,
-                error: stderr.trim() || resultText.trim() || `Claude CLI exited with code ${code}`,
-              });
+              res.writeHead(200, { "Content-Type": "application/json" });
+              res.end(JSON.stringify({ ok: true, response: parsed, latencyMs: out.latencyMs, model, mode }));
               return;
             }
 
-            const parsed = extractJsonObject(resultText);
+            const fullPrompt = [
+              body.systemPrompt ?? "",
+              "",
+              "IMPORTANT: Return ONLY a single valid JSON object (no markdown fences, no commentary before or after).",
+              "",
+              "CURRENT_SESSION_STATE_JSON:\n" + JSON.stringify(body.state ?? {}),
+              "",
+              "USER_REQUEST: " + userPrompt,
+            ].join("\n");
+            const out = await runOneShotClaude(binary, model, fullPrompt, 90_000);
+            const parsed = extractJsonObject(out.text);
             if (!parsed || typeof parsed.strudelCode !== "string") {
-              finish(502, {
-                ok: false,
-                error: "Claude CLI did not return valid live-code JSON",
-                raw: resultText.slice(0, 600),
-              });
+              res.writeHead(502, { "Content-Type": "application/json" });
+              res.end(JSON.stringify({ ok: false, error: "Claude CLI did not return valid live-code JSON", raw: out.text.slice(0, 600) }));
               return;
             }
-            finish(200, { ok: true, response: parsed, latencyMs, model });
-          });
-
-          child.stdin.write(fullPrompt, "utf8");
-          child.stdin.end();
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ ok: true, response: parsed, latencyMs: out.latencyMs, model, mode }));
+          } catch (err) {
+            res.writeHead(502, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }));
+          }
         });
       });
     },
   };
 }
 
+const lanMode = isLanModeEnabled();
+
 export default defineConfig({
   plugins: [tvSignalingPlugin(), yue2BridgePlugin(), claudeCliBridgePlugin()],
   server: {
-    host: "0.0.0.0",
+    host: lanMode ? "0.0.0.0" : "127.0.0.1",
     port: 5173,
     strictPort: true,
-    hmr: {
-      clientPort: 5173,
-    },
+    allowedHosts: ["localhost", "127.0.0.1", "<your-machine>.<tailnet>.ts.net", ".ts.net"],
   },
   build: {
     target: "es2022",

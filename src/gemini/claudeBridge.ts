@@ -1,4 +1,5 @@
 import type { GeminiLiveCodeResponse, SessionState } from "../types/session";
+import { COMPACT_ACTION_SYSTEM_PROMPT, type StudioRig } from "../composer/actions";
 import { HELIUM_PRODUCER_SYSTEM_PROMPT } from "./schema";
 
 export interface ClaudeHealthStatus {
@@ -45,6 +46,7 @@ export async function promptClaudeCli(
       prompt,
       state: compactState,
       systemPrompt: HELIUM_PRODUCER_SYSTEM_PROMPT,
+      mode: "full",
     }),
     signal: AbortSignal.timeout(95_000),
   });
@@ -65,6 +67,67 @@ export async function promptClaudeCli(
     latencyMs: data.latencyMs ?? 0,
   };
 }
+
+// ─── Action path: fast Haiku with compact JSON schema ─────────────────────────
+
+export interface ActionsApiResponse {
+  actions: Array<Record<string, unknown>>;
+  summary: string;
+  latencyMs: number;
+  hasFallback: boolean;
+}
+
+export async function promptClaudeActions(
+  prompt: string,
+  _state: SessionState,
+  rig: StudioRig
+): Promise<ActionsApiResponse> {
+  const compactRig = {
+    style: rig.style,
+    key: rig.key,
+    bpm: rig.bpm,
+    chords: rig.chords,
+    tracks: Object.keys(rig.tracks),
+    archetype: rig.archetype,
+  };
+
+  const res = await fetch("/api/claude/prompt", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      prompt,
+      state: compactRig,
+      systemPrompt: COMPACT_ACTION_SYSTEM_PROMPT,
+      mode: "action",
+    }),
+    signal: AbortSignal.timeout(30_000),
+  });
+
+  const data = (await res.json().catch(() => ({}))) as {
+    ok?: boolean;
+    error?: string;
+    response?: { actions?: unknown; summary?: string };
+    latencyMs?: number;
+  };
+
+  if (!res.ok || !data.ok || !data.response) {
+    throw new Error(data.error || `Claude action request failed (${res.status})`);
+  }
+
+  const actions = Array.isArray(data.response.actions)
+    ? (data.response.actions as Array<Record<string, unknown>>)
+    : [];
+  const hasFallback = actions.some((a) => a["action"] === "fallback_full_code");
+
+  return {
+    actions,
+    summary: typeof data.response.summary === "string" ? data.response.summary : "",
+    latencyMs: data.latencyMs ?? 0,
+    hasFallback,
+  };
+}
+
+// ─── SpeechTranscriber ────────────────────────────────────────────────────────
 
 interface SpeechRecognitionAlternativeLike {
   transcript: string;
@@ -139,6 +202,7 @@ export function createSpeechTranscriber(
   let onceMode = false;
   let listening = false;
   let onceBuffer = "";
+  let lastInterim = ""; // Goal (g): track latest interim for onend recovery
   let restartTimer: number | null = null;
 
   function clearRestartTimer(): void {
@@ -173,11 +237,15 @@ export function createSpeechTranscriber(
           } else {
             callbacks.onFinal(text);
           }
+          // Clear lastInterim since this result is now final
+          lastInterim = "";
         } else {
           interim = `${interim} ${text}`.trim();
         }
       }
       if (interim) {
+        // Goal (g): track the latest interim for use if recognition ends early
+        lastInterim = interim;
         callbacks.onInterim(onceMode && onceBuffer ? `${onceBuffer} ${interim}` : interim);
       }
     };
@@ -197,11 +265,13 @@ export function createSpeechTranscriber(
       listening = false;
       recognition = null;
       if (onceMode) {
-        const spoken = onceBuffer.trim();
+        // Goal (g): combine onceBuffer + lastInterim so clipped words aren't lost
+        const combined = [onceBuffer, lastInterim].filter(Boolean).join(" ").trim();
         onceBuffer = "";
+        lastInterim = "";
         onceMode = false;
         callbacks.onActiveChange(false);
-        if (spoken) callbacks.onFinal(spoken);
+        if (combined) callbacks.onFinal(combined);
         return;
       }
       if (continuousMode) {
@@ -246,6 +316,7 @@ export function createSpeechTranscriber(
       clearRestartTimer();
       onceMode = false;
       onceBuffer = "";
+      lastInterim = "";
       continuousMode = true;
       launch();
     },
@@ -263,6 +334,7 @@ export function createSpeechTranscriber(
       if (continuousMode) return;
       clearRestartTimer();
       onceBuffer = "";
+      lastInterim = "";
       onceMode = true;
       launch();
     },
