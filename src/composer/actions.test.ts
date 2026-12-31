@@ -309,6 +309,274 @@ describe("COMPACT_ACTION_SYSTEM_PROMPT", () => {
   });
 });
 
+describe("normalizeTrackPattern, aliases, and set_progression preservation", () => {
+  it("appends patch sound and effects when add_track provides a note() pattern", () => {
+    const actions: ComposerAction[] = [
+      {
+        action: "add_track",
+        track: "melody",
+        patch: "supersaw",
+        pattern: `note("b4 d5 f#5")`,
+        effects: ["reverb", "delay"],
+      },
+    ];
+    const { newRig } = applyComposerActions(actions, state, defaultRig());
+    expect(newRig.tracks.melody).toBe(`note("b4 d5 f#5").s("supersaw").room(0.45).delay(0.25)`);
+  });
+
+  it("wraps bare pitch tokens in note() and maps rhodes/piano/organ/guitar/pad/bass", () => {
+    const { newRig } = applyComposerActions(
+      [
+        { action: "add_track", track: "chords", patch: "rhodes", pattern: "b3 d4 f#4", effects: ["reverb"] },
+        { action: "add_track", track: "lead", patch: "guitar", pattern: "b4 d5", effects: ["leslie"] },
+        { action: "add_track", track: "pad", patch: "pad", pattern: "b2 f#3", effects: ["lpf", "delay"] },
+      ],
+      state,
+      defaultRig()
+    );
+    expect(newRig.tracks.chords).toBe(`note("b3 d4 f#4").s("triangle").room(0.45)`);
+    expect(newRig.tracks.lead).toBe(`note("b4 d5").s("gtr").lpq(3).delay(0.12)`);
+    expect(newRig.tracks.pad).toBe(`note("b2 f#3").s("supersaw").lpf(1200).delay(0.25)`);
+  });
+
+  it("appends effects to drum patterns without duplicating existing fx", () => {
+    const { newRig } = applyComposerActions(
+      [
+        {
+          action: "add_track",
+          track: "drums",
+          patch: "bd",
+          pattern: `s("bd*4").room(0.2)`,
+          effects: ["reverb", "swing", "distortion"],
+        },
+      ],
+      state,
+      defaultRig()
+    );
+    expect(newRig.tracks.drums).toBe(`s("bd*4").room(0.2).swing(4).distort(0.4)`);
+  });
+
+  it("canonicalizes hi-hat and bass aliases and removes alias groups", () => {
+    const step1 = applyComposerActions(
+      [
+        { action: "add_track", track: "hihats", patch: "hh" },
+        { action: "add_track", track: "deep_bass", patch: "bass" },
+      ],
+      state,
+      defaultRig()
+    );
+    expect(step1.newRig.tracks.hats).toBeDefined();
+    expect(step1.newRig.tracks.bass).toBeDefined();
+    expect(step1.newRig.tracks.hihats).toBeUndefined();
+    expect(step1.newRig.tracks.deep_bass).toBeUndefined();
+
+    const step2 = applyComposerActions(
+      [{ action: "remove_track", track: "bassline" }],
+      state,
+      step1.newRig
+    );
+    expect(step2.newRig.tracks.bass).toBeUndefined();
+    expect(step2.newRig.tracks.hats).toBeDefined();
+  });
+
+  it("preserves existing chord .s() sound on set_progression", () => {
+    const rig = defaultRig();
+    rig.tracks.chords = `note("<[d3,f3,a3]>").s("supersaw").lpf(1800)`;
+    const { newRig } = applyComposerActions(
+      [{ action: "set_progression", chords: ["Bm7", "Gmaj7", "Dmaj7", "A7"] }],
+      state,
+      rig
+    );
+    expect(newRig.tracks.chords).toContain(`.s("supersaw")`);
+    expect(newRig.tracks.chords).not.toContain(`.s("triangle")`);
+  });
+
+  it("buildInstrumentPattern uses gtr for guitar and triangle for rhodes/piano", () => {
+    const { newRig } = applyComposerActions(
+      [
+        { action: "add_track", track: "gtr_track", patch: "guitar" },
+        { action: "add_track", track: "rhodes_track", patch: "rhodes" },
+        { action: "add_track", track: "piano_track", patch: "piano" },
+      ],
+      state,
+      defaultRig()
+    );
+    expect(newRig.tracks.gtr_track).toContain(`.s("gtr")`);
+    expect(newRig.tracks.rhodes_track).toContain(`.s("triangle")`);
+    expect(newRig.tracks.piano_track).toContain(`.s("triangle")`);
+  });
+
+  it("rewrites melodic s() pitch patterns to note().s(<patch>) and preserves trailing chain + effects", () => {
+    const { newRig } = applyComposerActions(
+      [
+        { action: "add_track", track: "bass", patch: "bass", pattern: "s('b1 e1 a0 d1')" },
+        {
+          action: "add_track",
+          track: "melody",
+          patch: "sax",
+          pattern: "s('b4 d5 e5 a4')",
+          effects: ["reverb"],
+        },
+        { action: "add_track", track: "drums", patch: "bd", pattern: "s('bd*4')" },
+      ],
+      state,
+      defaultRig()
+    );
+    expect(newRig.tracks.bass).toBe(`note('b1 e1 a0 d1').s("sawtooth")`);
+    expect(newRig.tracks.melody).toBe(`note('b4 d5 e5 a4').s("sax").room(0.45)`);
+    expect(newRig.tracks.drums).toBe(`s('bd*4')`);
+  });
+});
+
+describe("tryLocalFastCommand — tightened guards & customCode", () => {
+  it("returns null for compound prompts containing 'and'", () => {
+    const rig = defaultRig();
+    rig.tracks.bass = `note("d2").s("sawtooth")`;
+    expect(tryLocalFastCommand("drop the bass and add a synth lead", state, rig)).toBeNull();
+    expect(tryLocalFastCommand("drop the bass and bring in rhodes chords", state, rig)).toBeNull();
+  });
+
+  it("does not wipe the song when genre appears inside a layer-edit prompt", () => {
+    const rig = defaultRig();
+    rig.tracks.bass = `note("b1").s("sawtooth")`;
+    expect(tryLocalFastCommand("add a funky drum beat", state, rig)).toBeNull();
+    expect(tryLocalFastCommand("make the bass more disco", state, rig)).toBeNull();
+    expect(tryLocalFastCommand("add a house hi-hat", state, rig)).toBeNull();
+  });
+
+  it("respects explicit BPM on genre switches", () => {
+    const res1 = tryLocalFastCommand("change it to house at 124 bpm", state, defaultRig());
+    expect(res1).not.toBeNull();
+    expect(res1!.newRig.style).toBe("deep house");
+    expect(res1!.newRig.bpm).toBe(124);
+    expect(res1!.response.strudelCode).toContain("setcpm(124/4)");
+
+    const res2 = tryLocalFastCommand("switch to disco 118 bpm", state, defaultRig());
+    expect(res2).not.toBeNull();
+    expect(res2!.newRig.style).toBe("nu-disco");
+    expect(res2!.newRig.bpm).toBe(118);
+  });
+
+  it("does not fire matchAddLayer on organ/tambourine when removing/muting/replacing/quieting", () => {
+    const rig = defaultRig();
+    rig.tracks.organ = `note("c3").s("triangle")`;
+    rig.tracks.tambourine = `s("perc*8")`;
+    expect(tryLocalFastCommand("make the organ quieter", state, rig)).toBeNull();
+    expect(tryLocalFastCommand("replace the organ", state, rig)).toBeNull();
+    expect(tryLocalFastCommand("mute tambourine", state, rig)).toBeNull();
+    expect(tryLocalFastCommand("make tambourine softer", state, rig)).toBeNull();
+  });
+
+  it("protects customCode from rig-only layer/FX edits while allowing genre switch to clear it", () => {
+    const custom = `setcpm(126/4)\nnote("b1 d2 f#2").s("sawtooth")`;
+    const rig: StudioRig = { ...defaultRig(), key: "B minor", bpm: 126, tracks: {}, customCode: custom };
+
+    expect(tryLocalFastCommand("add tambourine", state, rig)).toBeNull();
+    expect(tryLocalFastCommand("remove bass", state, rig)).toBeNull();
+    expect(tryLocalFastCommand("more reverb", state, rig)).toBeNull();
+    expect(tryLocalFastCommand("darker", state, rig)).toBeNull();
+
+    const vis = tryLocalFastCommand("neon tunnel", state, rig);
+    expect(vis).not.toBeNull();
+    expect(vis!.newRig.customCode).toBe(custom);
+    expect(vis!.newRig.archetype).toBe("neon_tunnel");
+
+    const genre = tryLocalFastCommand("change to house at 128 bpm", state, rig);
+    expect(genre).not.toBeNull();
+    expect(genre!.newRig.customCode).toBeUndefined();
+    expect(genre!.newRig.bpm).toBe(128);
+  });
+
+  it("clears customCode on applyComposerActions set_style", () => {
+    const rig: StudioRig = { ...defaultRig(), customCode: `setcpm(120/4)\ns("bd*4")` };
+    const { newRig } = applyComposerActions([{ action: "set_style", style: "house", bpm: 126 }], state, rig);
+    expect(newRig.customCode).toBeUndefined();
+    expect(newRig.bpm).toBe(126);
+  });
+});
+
+describe("multi-step session replay", () => {
+  it("preserves tracks, patch/effects, aliases, explicit BPM, and valid Strudel across 8 steps", () => {
+    let rig = defaultRig();
+
+    // 1. make beat
+    const s1 = applyComposerActions([{ action: "add_track", track: "drums", patch: "bd", pattern: "bd*4" }], state, rig);
+    rig = s1.newRig;
+    expect(rig.tracks.drums).toBe(`s("bd*4")`);
+
+    // 2. add bassline in B minor
+    const s2 = applyComposerActions(
+      [
+        { action: "set_key", key: "B minor" },
+        { action: "add_track", track: "bassline", patch: "bass", pattern: "b1 ~ b1 d2" },
+      ],
+      state,
+      rig
+    );
+    rig = s2.newRig;
+    expect(rig.key).toBe("B minor");
+    expect(rig.tracks.drums).toBe(`s("bd*4")`);
+    expect(rig.tracks.bass).toBe(`note("b1 ~ b1 d2").s("sawtooth")`);
+
+    // 3. add melody with patch & effects
+    const s3 = applyComposerActions(
+      [
+        {
+          action: "add_track",
+          track: "melody",
+          patch: "supersaw",
+          pattern: `note("b4 d5 f#5")`,
+          effects: ["reverb", "delay"],
+        },
+      ],
+      state,
+      rig
+    );
+    rig = s3.newRig;
+    expect(rig.tracks.drums).toBeDefined();
+    expect(rig.tracks.bass).toBeDefined();
+    expect(rig.tracks.melody).toBe(`note("b4 d5 f#5").s("supersaw").room(0.45).delay(0.25)`);
+
+    // 4. make drums faster
+    const s4 = applyComposerActions([{ action: "add_track", track: "drums", patch: "bd", pattern: `s("bd*8").gain(0.9)` }], state, rig);
+    rig = s4.newRig;
+    expect(rig.tracks.drums).toBe(`s("bd*8").gain(0.9)`);
+    expect(rig.tracks.melody).toContain(".room(0.45)");
+
+    // 5. add hi-hats (alias -> hats)
+    const s5 = applyComposerActions([{ action: "add_track", track: "hh_fast", patch: "hh", effects: ["swing"] }], state, rig);
+    rig = s5.newRig;
+    expect(rig.tracks.hats).toContain(".swing(4)");
+    expect(rig.tracks.hh_fast).toBeUndefined();
+
+    // 6. remove bass via local fast command
+    const s6 = tryLocalFastCommand("remove bass", state, rig);
+    expect(s6).not.toBeNull();
+    rig = s6!.newRig;
+    expect(rig.tracks.bass).toBeUndefined();
+    expect(rig.tracks.melody).toBeDefined();
+    expect(rig.tracks.hats).toBeDefined();
+
+    // 7. change to house at 128 bpm
+    const s7 = tryLocalFastCommand("change to house at 128 bpm", state, rig);
+    expect(s7).not.toBeNull();
+    rig = s7!.newRig;
+    expect(rig.style).toBe("deep house");
+    expect(rig.bpm).toBe(128);
+    expect(s7!.response.strudelCode).toContain("setcpm(128/4)");
+
+    // 8. make it darker
+    const beforeLpf = rig.tracks.chords?.match(/\.lpf\((\d+)\)/)?.[1];
+    const s8 = tryLocalFastCommand("make it darker", state, rig);
+    expect(s8).not.toBeNull();
+    rig = s8!.newRig;
+    const afterLpf = rig.tracks.chords?.match(/\.lpf\((\d+)\)/)?.[1];
+    expect(Number(afterLpf)).toBeLessThan(Number(beforeLpf));
+    expect(s8!.response.strudelCode).toContain("setcpm(128/4)");
+    expect(s8!.response.strudelCode).toContain("stack(");
+  });
+});
+
 function tambourinePatternForTest(): string {
   return `s("perc*8").swing(4).gain(0.42).delay(0.12)`;
 }

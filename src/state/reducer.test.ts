@@ -124,4 +124,16 @@ describe("sanitizeLiveCode — sample alias rewriting", () => {
     expect(result).not.toMatch(/\boh\b/);
     expect(result).not.toMatch(/\brim\b/);
   });
+
+  it("maps guitar to gtr and piano/rhodes/rhodey to triangle inside s()/sound()", () => {
+    expect(sanitizeStrudelCode(`note("c3 e3").s("guitar")`)).toBe(`note("c3 e3").s("gtr")`);
+    expect(sanitizeStrudelCode(`note("c3 e3").s("piano")`)).toBe(`note("c3 e3").s("triangle")`);
+    expect(sanitizeStrudelCode(`note("c3 e3").sound("rhodes")`)).toBe(`note("c3 e3").sound("triangle")`);
+    expect(sanitizeStrudelCode(`note("c3 e3").s("rhodey")`)).toBe(`note("c3 e3").s("triangle")`);
+  });
+
+  it("does NOT rewrite guitar/piano/rhodes/rhodey outside s()/sound() string args", () => {
+    const code = `const guitar = "rhodes"; const piano = "rhodey";`;
+    expect(sanitizeStrudelCode(code)).toBe(code);
+  });
 });

@@ -50,7 +50,7 @@ NATURAL-SPEAK -> PRODUCER-SPEAK TRANSLATION:
 STRUDEL AUDIO RULES:
 1. Start with: setcpm(<bpm>/4)
 2. Layer inside stack(...) or arrange([bars, stack(...)], ...) with studio mix balance: drums (~0.75-0.9), bass (~0.55-0.75), chords (~0.35-0.5), melody/arp (~0.4-0.6).
-3. Use reliable built-in oscillators (sawtooth, triangle, square, sine, supersaw) + dirt-samples (bd, sd, hh, cp, 808oh, rs, perc, casio, arpy, jazz, bass, pad, guitar, sitar, tabla, sax, trump, rhodes, piano) with .lpf(), .hpf(), .room(), .delay(), .swing(), .pan(), .every(4, ...). NOTE: use 808oh (not oh) and rs (not rim) — oh and rim are not loaded.
+3. Use reliable built-in oscillators (sawtooth, triangle, square, sine, supersaw — use triangle/sine/sawtooth/supersaw for keys, rhodes, and piano) + dirt-samples (bd, sd, hh, cp, 808oh, rs, perc, casio, arpy, jazz, bass, pad, gtr, sitar, tabla, sax, trump) with .lpf(), .hpf(), .room(), .delay(), .swing(), .pan(), .every(4, ...). NOTE: use 808oh (not oh), rs (not rim), and gtr (not guitar) — oh, rim, guitar, rhodes, and piano are not loaded.
 4. When the user hums/sings, transcribe the pitch contour & rhythm into a catchy note(...) layer in key — AND if they recorded a vocal stem (vocal:0, vocal:1, etc. via /samples/vocals/strudel.json), include "/samples/vocals/strudel.json" in sampleUrls and layer/chop s("vocal:N") with .slice(), .loopAt(), .hpf(180), .room(), .delay(), .speed()!
 5. On pure silence/noise, return existing strudelCode unchanged with intent.action = "system.noop".
 

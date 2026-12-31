@@ -50,7 +50,13 @@ function isSceneArchetype(value: unknown): value is SceneArchetype {
 /** Rewrites unavailable sample names to loaded equivalents, only inside s("...")/sound("...") string args. */
 function fixSampleAliases(code: string): string {
   return code.replace(/(\b(?:s|sound)\s*\(\s*)(["'`])([\s\S]*?)\2/g, (_m, prefix: string, q: string, inner: string) => {
-    const fixed = inner.replace(/\boh\b/g, "808oh").replace(/\brim\b/g, "rs");
+    const fixed = inner
+      .replace(/\boh\b/g, "808oh")
+      .replace(/\brim\b/g, "rs")
+      .replace(/\bguitar\b/g, "gtr")
+      .replace(/\bpiano\b/g, "triangle")
+      .replace(/\brhodes\b/g, "triangle")
+      .replace(/\brhodey\b/g, "triangle");
     return `${prefix}${q}${fixed}${q}`;
   });
 }
