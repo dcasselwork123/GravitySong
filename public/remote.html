@@ -208,6 +208,48 @@
         opacity: 0.85;
         word-break: break-word;
       }
+      .rec-take-btn {
+        width: 100%;
+        min-height: 68px;
+        font-size: 15px;
+        font-weight: 800;
+        border-radius: 14px;
+        border-color: #f472b6;
+        background: linear-gradient(135deg, rgba(244, 114, 182, 0.30), rgba(106, 61, 255, 0.32));
+        margin-bottom: 10px;
+      }
+      .rec-take-btn.recording {
+        background: linear-gradient(135deg, rgba(255, 30, 80, 0.65), rgba(180, 20, 60, 0.55));
+        border-color: #ff3b9a;
+        animation: pulse-mic 1s ease-in-out infinite;
+      }
+      .take-picker {
+        display: none;
+        flex-direction: column;
+        gap: 10px;
+        margin-top: 6px;
+        padding-top: 10px;
+        border-top: 1px solid rgba(255, 255, 255, 0.14);
+      }
+      .take-picker.open {
+        display: flex;
+      }
+      .take-inst-bar {
+        display: flex;
+        gap: 6px;
+        flex-wrap: wrap;
+        align-items: center;
+      }
+      .inst-chip {
+        padding: 6px 10px;
+        font-size: 12px;
+        border-radius: 999px;
+      }
+      .inst-chip.active {
+        background: rgba(56, 189, 248, 0.24);
+        border-color: #38bdf8;
+        color: #e0f2fe;
+      }
     </style>
   </head>
   <body>
@@ -251,16 +293,42 @@
     </div>
 
     <div class="card">
-      <div class="section-label">Transport, History & DAW Export</div>
+      <div class="section-label">Record Into Track (Works on HTTP &amp; HTTPS)</div>
+      <button class="rec-take-btn" id="btn-record-take">🎙 Record Vocal / Instrument / Drums</button>
+      <div id="perform-status" style="font-size: 11px; color: #cbd5e1; min-height: 16px;">
+        Tap once to record, tap again to stop, then choose Vocal.
+      </div>
+      <div class="take-picker" id="phone-take-picker">
+        <div class="section-label" style="margin-bottom: 0;" id="phone-take-title">What should this take become?</div>
+        <div class="grid-3">
+          <button id="btn-choose-vocal" style="border-color:#f472b6;">🎤<br/>Vocal</button>
+          <button id="btn-choose-instrument" style="display:none;border-color:#38bdf8;" disabled>🎹<br/>Instrument</button>
+          <button id="btn-choose-drums" style="display:none;border-color:#fbbf24;" disabled>🥁<br/>Drums</button>
+        </div>
+        <div class="take-inst-bar" style="display:none;">
+          <span style="font-size:11px;color:rgba(248,245,255,0.6);">Instrument:</span>
+          <button class="inst-chip active" data-inst="synth">Synth</button>
+          <button class="inst-chip" data-inst="bass">Bass</button>
+          <button class="inst-chip" data-inst="sax">Sax</button>
+          <button class="inst-chip" data-inst="keys">Keys</button>
+          <button class="inst-chip" data-inst="gtr">Guitar</button>
+        </div>
+        <div style="font-size:11px;color:#94a3b8;text-align:center;">Instrument/Drums: use the studio for now</div>
+        <button id="btn-choose-discard" style="color:#94a3b8;border-color:rgba(255,255,255,0.14);">Discard</button>
+      </div>
+      <input type="file" id="phone-mic-input" accept="audio/*" capture="microphone" style="display:none;" />
+    </div>
+
+    <div class="card">
+      <div class="section-label">Transport, History &amp; Export</div>
       <div class="grid-4">
         <button class="primary" id="btn-play">▶ / 🔇</button>
         <button id="btn-undo">↩ Undo</button>
         <button id="btn-redo">↪ Redo</button>
         <button class="gold" id="btn-fav">★ Save</button>
       </div>
-      <div class="grid-3" style="margin-top:8px;">
-        <button id="btn-vocal" style="border-color:#f472b6;">🎤 Rec Vocal</button>
-        <button id="btn-rec" style="border-color:#fb7185;">● Rec WAV</button>
+      <div class="grid-2" style="margin-top:8px;">
+        <button id="btn-rec" style="border-color:#fb7185;">Export Song</button>
         <button id="btn-midi" style="border-color:#60a5fa;">🎹 MIDI</button>
       </div>
       <div class="slider-row">
@@ -268,18 +336,6 @@
         <input type="range" id="vol-slider" min="0" max="100" value="100" />
         <span id="vol-val">100%</span>
       </div>
-    </div>
-
-    <div class="card">
-      <div class="section-label">Perform from Phone (Works on HTTP &amp; HTTPS)</div>
-      <div class="grid-2" style="margin-bottom: 8px;">
-        <button class="primary" id="btn-hum">🎤 Hum Melody</button>
-        <button class="primary" id="btn-beatbox">🥁 Beatbox Drums</button>
-      </div>
-      <div id="perform-status" style="font-size: 11px; color: #cbd5e1; min-height: 16px;">
-        Tap Hum or Beatbox — auto-quantizes to active key &amp; BPM on next bar!
-      </div>
-      <input type="file" id="phone-mic-input" accept="audio/*" capture="microphone" style="display:none;" />
     </div>
 
     <div class="card">
@@ -344,7 +400,10 @@
         var phoneMicInput = document.getElementById("phone-mic-input");
         var liveBpm = 128;
         var liveKey = "C minor";
-        var pendingPerformMode = "hum";
+        var pendingTakeBlob = null;
+        var pendingTakeDurationSec = 2;
+        var takeRecordStartMs = 0;
+        var selectedPhoneInstrument = "synth";
         var studioStateReceived = false;
         var activeRecorder = null;
         var activeStream = null;
@@ -395,11 +454,18 @@
         }
 
         function sendCmd(cmd, value) {
-          fetch("/api/rtc/send", {
+          return fetch("/api/rtc/send", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ to: "studio", type: "tv-cmd", cmd: cmd, value: value }),
-          }).catch(function () {});
+          })
+            .then(function (r) {
+              if (!r.ok) return { ok: false, delivered: 0 };
+              return r.json().catch(function () { return { ok: true, delivered: 1 }; });
+            })
+            .catch(function () {
+              return { ok: false, delivered: 0 };
+            });
         }
 
         function sendPhoneSignal(type, extra) {
@@ -566,11 +632,7 @@
                 (msg.tvConnected ? "TV LIVE: " : "TV STANDBY: ") + (msg.stats || "--");
               var recBtn = document.getElementById("btn-rec");
               if (recBtn) {
-                recBtn.textContent = msg.isRecording ? "■ Save WAV" : "● Rec WAV";
-              }
-              var vocalBtn = document.getElementById("btn-vocal");
-              if (vocalBtn && typeof msg.vocalRecording === "boolean") {
-                vocalBtn.textContent = msg.vocalRecording ? "■ Save Vocal" : "🎤 Rec Vocal";
+                recBtn.textContent = msg.isRecording ? "■ Save Song" : "Export Song";
               }
               if (msg.overlayMode) updateOverlayButtons(msg.overlayMode);
               if (phoneMuteBanner) {
@@ -638,6 +700,10 @@
         } else {
           openMicBtn.addEventListener("click", function () {
             if (micStopping) return;
+            if (activeRecorder && activeRecorder.state === "recording") {
+              flash("Stop take recording first");
+              return;
+            }
             if (micListening) {
               micStopping = true;
               micListening = false;
@@ -744,69 +810,229 @@
         }
         // ---- End Open Mic ----
 
-        async function uploadAndAnalyzePerform(blob, mode) {
-          performStatus.textContent = "Analyzing " + mode + " (" + liveBpm + " BPM · " + liveKey + ")...";
+        // ---- Unified Single-Take Recorder (Vocal / Instrument / Drums) ----
+        var recordTakeBtn = document.getElementById("btn-record-take");
+        var phoneTakePicker = document.getElementById("phone-take-picker");
+        var phoneTakeTitle = document.getElementById("phone-take-title");
+
+        function encodeMonoOrStereoWavFromAudioBuffer(buf) {
+          var numCh = Math.min(2, buf.numberOfChannels || 1);
+          var sr = buf.sampleRate || 44100;
+          var len = buf.length;
+          var left = buf.getChannelData(0);
+          var right = numCh > 1 ? buf.getChannelData(1) : left;
+          var dataBytes = len * 2 * 2;
+          var ab = new ArrayBuffer(44 + dataBytes);
+          var view = new DataView(ab);
+          function writeStr(off, s) { for (var i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i)); }
+          writeStr(0, "RIFF");
+          view.setUint32(4, 36 + dataBytes, true);
+          writeStr(8, "WAVE");
+          writeStr(12, "fmt ");
+          view.setUint32(16, 16, true);
+          view.setUint16(20, 1, true);
+          view.setUint16(22, 2, true);
+          view.setUint32(24, sr, true);
+          view.setUint32(28, sr * 4, true);
+          view.setUint16(32, 4, true);
+          view.setUint16(34, 16, true);
+          writeStr(36, "data");
+          view.setUint32(40, dataBytes, true);
+          var off = 44;
+          for (var i = 0; i < len; i++) {
+            var sl = Math.max(-1, Math.min(1, left[i]));
+            var srVal = Math.max(-1, Math.min(1, right[i]));
+            view.setInt16(off, sl < 0 ? sl * 0x8000 : sl * 0x7fff, true);
+            view.setInt16(off + 2, srVal < 0 ? srVal * 0x8000 : srVal * 0x7fff, true);
+            off += 4;
+          }
+          return new Blob([ab], { type: "audio/wav" });
+        }
+
+        async function decodeBlobToWavAndDuration(blob, fallbackSec) {
+          var Ctx = window.AudioContext || window.webkitAudioContext;
+          if (!Ctx) {
+            return {
+              ok: false,
+              wavBlob: null,
+              durationSec: fallbackSec,
+              error: "This browser cannot decode audio (Web Audio API unavailable).",
+            };
+          }
+          var ctx = null;
           try {
-            var q = "/api/perform/analyze?mode=" + encodeURIComponent(mode) +
-              "&bpm=" + encodeURIComponent(String(liveBpm)) +
-              "&key=" + encodeURIComponent(liveKey);
-            var r = await fetch(q, {
-              method: "POST",
-              headers: { "Content-Type": blob.type || "application/octet-stream" },
-              body: blob,
-            });
-            var data = await r.json();
-            if (!data.ok || !data.clip) {
-              performStatus.textContent = data.error || "Could not detect " + mode + " — try again closer to mic.";
-              flash("Try again closer to mic");
-              return;
+            ctx = new Ctx();
+            var arr = await blob.arrayBuffer();
+            if (!arr || arr.byteLength === 0) {
+              return {
+                ok: false,
+                wavBlob: null,
+                durationSec: fallbackSec,
+                error: "Recorded audio was empty — please try recording again.",
+              };
             }
-            sendCmd("merge-clip", { clip: data.clip, mode: mode, summary: data.summary });
-            performStatus.textContent = "✓ Queued next bar (" + mode + "): " + data.summary;
-            flash("Queued " + mode + ": " + data.summary);
-          } catch (err) {
-            performStatus.textContent = "Upload failed — check LAN connection.";
+            var decoded = await ctx.decodeAudioData(arr.slice(0));
+            var wavBlob = encodeMonoOrStereoWavFromAudioBuffer(decoded);
+            return {
+              ok: true,
+              wavBlob: wavBlob,
+              durationSec: decoded.duration || fallbackSec,
+            };
+          } catch (e) {
+            return {
+              ok: false,
+              wavBlob: null,
+              durationSec: fallbackSec,
+              error: "Could not decode recorded audio on phone — please try recording again.",
+            };
+          } finally {
+            if (ctx) { try { ctx.close(); } catch (e) {} }
           }
         }
 
-        function triggerPhonePerform(mode, btn) {
-          // If already recording live via MediaRecorder, stop & analyze!
+        function showPhoneTakePicker(blob, approxDurationSec) {
+          pendingTakeBlob = blob;
+          pendingTakeDurationSec = Math.max(0.2, approxDurationSec || 2);
+          if (phoneTakeTitle) {
+            phoneTakeTitle.textContent = "What should this take become? (" + pendingTakeDurationSec.toFixed(1) + "s)";
+          }
+          if (phoneTakePicker) phoneTakePicker.classList.add("open");
+          performStatus.textContent = "Take ready — pick Vocal or Discard.";
+        }
+
+        function hidePhoneTakePicker() {
+          pendingTakeBlob = null;
+          if (phoneTakePicker) phoneTakePicker.classList.remove("open");
+        }
+
+        async function applyPhoneTake(kind) {
+          if (kind === "instrument" || kind === "drums") { performStatus.textContent = "Instrument/Drums: use the studio for now"; return; }
+          var blob = pendingTakeBlob;
+          var dur = pendingTakeDurationSec;
+          hidePhoneTakePicker();
+          if (kind === "discard" || !blob) {
+            performStatus.textContent = "Take discarded.";
+            flash("Take discarded");
+            return;
+          }
+
+          var label =
+            kind === "vocal"
+              ? "vocal"
+              : kind === "drums"
+              ? "drums"
+              : selectedPhoneInstrument;
+          performStatus.textContent = "Decoding & uploading " + label + " take...";
+          try {
+            var prepared = await decodeBlobToWavAndDuration(blob, dur);
+            if (!prepared.ok || !prepared.wavBlob) {
+              performStatus.textContent = prepared.error || "Could not decode recorded audio on phone.";
+              flash("Audio decode failed");
+              return;
+            }
+            var res = await fetch("/api/vocals/save", {
+              method: "POST",
+              headers: { "Content-Type": "audio/wav" },
+              body: prepared.wavBlob,
+            });
+            var data = await res.json();
+            if (!res.ok || !data.ok || !Number.isInteger(data.index) || data.index < 0) {
+              performStatus.textContent = data.error || "Failed to save take on studio.";
+              flash("Upload failed");
+              return;
+            }
+            var manifestUrl =
+              typeof data.manifestUrl === "string" && data.manifestUrl.indexOf("/samples/") === 0
+                ? data.manifestUrl
+                : "/samples/vocals/strudel.json";
+
+            var sent;
+            if (kind === "vocal") {
+              sent = await sendCmd("add-recorded-vocal", {
+                index: data.index,
+                manifestUrl: manifestUrl,
+                durationSec: prepared.durationSec,
+              });
+            } else if (kind === "drums") {
+              sent = await sendCmd("add-recorded-drums", {
+                index: data.index,
+                manifestUrl: manifestUrl,
+              });
+            } else {
+              sent = await sendCmd("add-recorded-instrument", {
+                index: data.index,
+                manifestUrl: manifestUrl,
+                sound: selectedPhoneInstrument,
+              });
+            }
+
+            if (!sent || !sent.ok) {
+              performStatus.textContent = "Saved take, but failed to reach studio — check LAN connection.";
+              flash("Studio unreachable");
+              return;
+            }
+            if (sent.delivered === 0) {
+              performStatus.textContent = "Saved take, but no studio page is open on PC.";
+              flash("Open studio page on PC");
+              return;
+            }
+
+            if (kind === "vocal") {
+              performStatus.textContent = "✓ Vocal queued on next bar (vocal:" + data.index + ")";
+              flash("Queued vocal:" + data.index);
+            } else if (kind === "drums") {
+              performStatus.textContent = "✓ Analyzing & queueing drums on studio...";
+              flash("Sent drums to studio");
+            } else {
+              performStatus.textContent = "✓ Analyzing & queueing " + selectedPhoneInstrument + " on studio...";
+              flash("Sent " + selectedPhoneInstrument + " to studio");
+            }
+          } catch (err) {
+            performStatus.textContent = "Upload failed — check LAN connection.";
+            flash("Upload failed");
+          }
+        }
+
+        function togglePhoneRecordTake() {
           if (activeRecorder && activeRecorder.state === "recording") {
             activeRecorder.stop();
             return;
           }
-          pendingPerformMode = mode;
-          // Secure context (HTTPS / localhost): instant 1-tap live MediaRecorder!
+          // Avoid conflict with Open Mic speech recognition
+          if (micListening && micRec) {
+            try { micRec.stop(); } catch (e) {}
+          }
+          hidePhoneTakePicker();
           if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia && typeof MediaRecorder !== "undefined") {
             navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, autoGainControl: true } })
               .then(function (stream) {
                 activeStream = stream;
                 activeChunks = [];
+                takeRecordStartMs = performance.now();
                 activeRecorder = new MediaRecorder(stream);
-                btn.classList.add("active");
-                btn.textContent = mode === "hum" ? "■ Stop & Loop Hum" : "■ Stop & Loop Beatbox";
-                performStatus.textContent = (mode === "hum" ? "🎤 Humming live..." : "🥁 Beatboxing live...") + " tap again to loop!";
+                recordTakeBtn.classList.add("recording");
+                recordTakeBtn.textContent = "■ Stop Recording";
+                performStatus.textContent = "🎙 Recording... sing, hum, or beatbox, then tap Stop!";
                 activeRecorder.ondataavailable = function (e) {
                   if (e.data && e.data.size > 0) activeChunks.push(e.data);
                 };
                 activeRecorder.onstop = function () {
-                  btn.classList.remove("active");
-                  btn.textContent = mode === "hum" ? "🎤 Hum Melody" : "🥁 Beatbox Drums";
+                  recordTakeBtn.classList.remove("recording");
+                  recordTakeBtn.textContent = "🎙 Record Vocal / Instrument / Drums";
                   if (activeStream) activeStream.getTracks().forEach(function (t) { t.stop(); });
                   activeStream = null;
-                  var blob = new Blob(activeChunks, { type: activeRecorder.mimeType || "audio/webm" });
+                  var durSec = Math.max(0.2, (performance.now() - takeRecordStartMs) / 1000);
+                  var blob = new Blob(activeChunks, { type: (activeRecorder && activeRecorder.mimeType) || "audio/webm" });
                   activeRecorder = null;
-                  void uploadAndAnalyzePerform(blob, mode);
+                  showPhoneTakePicker(blob, durSec);
                 };
                 activeRecorder.start();
               })
               .catch(function () {
-                // Fallback to native OS phone mic capture (works even over plain HTTP!)
                 phoneMicInput.value = "";
                 phoneMicInput.click();
               });
           } else {
-            // Plain LAN HTTP on iOS/Android: native OS mic capture works with zero SSL!
             phoneMicInput.value = "";
             phoneMicInput.click();
           }
@@ -814,13 +1040,21 @@
 
         phoneMicInput.addEventListener("change", function () {
           var file = phoneMicInput.files && phoneMicInput.files[0];
-          if (file) void uploadAndAnalyzePerform(file, pendingPerformMode);
+          if (file) showPhoneTakePicker(file, 2);
         });
 
-        var humBtn = document.getElementById("btn-hum");
-        var beatboxBtn = document.getElementById("btn-beatbox");
-        humBtn.addEventListener("click", function () { triggerPhonePerform("hum", humBtn); });
-        beatboxBtn.addEventListener("click", function () { triggerPhonePerform("beatbox", beatboxBtn); });
+        recordTakeBtn.addEventListener("click", togglePhoneRecordTake);
+        document.getElementById("btn-choose-vocal").addEventListener("click", function () { void applyPhoneTake("vocal"); });
+        document.getElementById("btn-choose-instrument").addEventListener("click", function () { void applyPhoneTake("instrument"); });
+        document.getElementById("btn-choose-drums").addEventListener("click", function () { void applyPhoneTake("drums"); });
+        document.getElementById("btn-choose-discard").addEventListener("click", function () { void applyPhoneTake("discard"); });
+        document.querySelectorAll(".inst-chip").forEach(function (chip) {
+          chip.addEventListener("click", function () {
+            selectedPhoneInstrument = chip.getAttribute("data-inst") || "synth";
+            document.querySelectorAll(".inst-chip").forEach(function (c) { c.classList.remove("active"); });
+            chip.classList.add("active");
+          });
+        });
 
         document.querySelectorAll(".scene-btn").forEach(function (btn) {
           btn.addEventListener("click", function () {
@@ -854,13 +1088,9 @@
           sendCmd("save-favorite");
           flash("Saved to Favorites ★");
         });
-        document.getElementById("btn-vocal").addEventListener("click", function () {
-          sendCmd("toggle-record-vocal");
-          flash("Toggled Vocal Stem Recorder 🎤");
-        });
         document.getElementById("btn-rec").addEventListener("click", function () {
           sendCmd("toggle-record-wav");
-          flash("Toggled Master WAV Recorder");
+          flash("Toggled Export Song (Master WAV)");
         });
         document.getElementById("btn-midi").addEventListener("click", function () {
           sendCmd("export-midi");
