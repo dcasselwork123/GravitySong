@@ -27,6 +27,7 @@ export interface HudCallbacks {
   onPushToTalkEnd: () => void;
   onStopAudio: () => void;
   onSubmitText: (text: string) => void;
+  onToggleBackend: () => void;
   onSaveSettings: (settings: {
     apiKey: string;
     model: string;
@@ -64,6 +65,10 @@ export interface HudController {
   setMicLevel(rms: number, threshold: number): void;
   setStatus(message: string, level?: "info" | "warn" | "error"): void;
   setPhoneMuteState(muted: boolean): void;
+  setBackendState(
+    backend: "claude" | "antigravity",
+    agy?: { available: boolean; quotaPct?: number }
+  ): void;
 }
 
 function escapeHtml(text: string): string {
@@ -132,6 +137,7 @@ export function createHudController(): HudController {
   let usageEl: HTMLElement | null = null;
   let couchBtnEl: HTMLButtonElement | null = null;
   let pttBtnEl: HTMLButtonElement | null = null;
+  let backendBtnEl: HTMLButtonElement | null = null;
   let micFillEl: HTMLElement | null = null;
   let statusEl: HTMLElement | null = null;
   let drawerEl: HTMLElement | null = null;
@@ -269,6 +275,7 @@ export function createHudController(): HudController {
           <div class="dock-row">
             <button class="btn" id="btn-arm" style="border-color:#fbbf24;background:rgba(70,48,12,0.75);">Arm TV Audio</button>
             <button class="btn" id="btn-tv-cast" style="border-color:#60a5fa;background:rgba(16,36,68,0.75);">Beam to TV (RTX 5070)</button>
+            <button class="btn" id="btn-backend" title="Toggle AI backend between Claude Code and Antigravity (agy)" style="border-color:#a78bfa;background:rgba(30,20,60,0.75);">AI: Claude</button>
             <button class="btn btn-couch" id="btn-couch">Couch Mic: OFF</button>
             <div class="mic-meter" title="Live Mic RMS"><div class="mic-meter-fill" id="mic-fill"></div></div>
             <button class="btn btn-ptt" id="btn-ptt">Hold Space / Talk</button>
@@ -298,6 +305,7 @@ export function createHudController(): HudController {
       usageEl = root.querySelector("#hud-usage");
       couchBtnEl = root.querySelector("#btn-couch");
       pttBtnEl = root.querySelector("#btn-ptt");
+      backendBtnEl = root.querySelector("#btn-backend");
       micFillEl = root.querySelector("#mic-fill");
       statusEl = root.querySelector("#hud-status");
       drawerEl = root.querySelector("#hud-drawer");
@@ -366,6 +374,9 @@ export function createHudController(): HudController {
           if (vibe) callbacks.onSubmitText(vibe);
         });
       });
+
+      // Backend toggle
+      backendBtnEl?.addEventListener("click", () => callbacks.onToggleBackend());
 
       // Couch mode toggle, arm audio & stop
       const armBtn = root.querySelector<HTMLButtonElement>("#btn-arm");
@@ -553,6 +564,32 @@ export function createHudController(): HudController {
     setPhoneMuteState(muted) {
       if (!phoneMuteBannerEl) return;
       phoneMuteBannerEl.style.display = muted ? "block" : "none";
+    },
+
+    setBackendState(backend, agy) {
+      if (!backendBtnEl) return;
+      if (backend === "antigravity") {
+        if (!agy?.available) {
+          backendBtnEl.textContent = "AI: Antigravity (unavail) → Claude";
+          backendBtnEl.style.borderColor = "#fbbf24";
+          backendBtnEl.style.background = "rgba(50,35,10,0.80)";
+          backendBtnEl.title =
+            "Antigravity not installed — Claude Code is being used instead. Saved preference: Antigravity.";
+        } else {
+          const quota = agy.quotaPct != null ? ` · ${agy.quotaPct}%` : "";
+          backendBtnEl.textContent = `AI: Antigravity${quota}`;
+          backendBtnEl.style.borderColor = "#34d399";
+          backendBtnEl.style.background = "rgba(16,48,38,0.80)";
+          backendBtnEl.title =
+            "AI backend: Antigravity (gemini-helium-medium). Click to switch to Claude Code.";
+        }
+      } else {
+        backendBtnEl.textContent = "AI: Claude";
+        backendBtnEl.style.borderColor = "#a78bfa";
+        backendBtnEl.style.background = "rgba(30,20,60,0.75)";
+        backendBtnEl.title =
+          "AI backend: Claude Code ($0 API cost). Click to switch to Antigravity.";
+      }
     },
   };
 }

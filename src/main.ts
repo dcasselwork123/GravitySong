@@ -16,6 +16,13 @@ import {
   promptClaudeActions,
   promptClaudeCli,
 } from "./gemini/claudeBridge";
+import {
+  checkAntigravityCli,
+  promptAntigravityActions,
+  promptAntigravityCli,
+  type AntigravityHealthStatus,
+} from "./gemini/antigravityBridge";
+import { loadBackend, saveBackend, type AiBackend } from "./state/backendSelection";
 import { GEMINI_DEFAULTS, USAGE_GUARDRAILS } from "./gemini/schema";
 import { LIVE_SCENE } from "./live/scene";
 import { parseCouchConductorCommand } from "./audio/yue2Superstudio";
@@ -661,9 +668,18 @@ async function handleClip(clip: RecordedClip): Promise<void> {
 let claudeCliAvailable = false;
 let claudeRequestCount = 0;
 let lastClaudeLatencyMs = 0;
+let aiBackend: AiBackend = loadBackend();
+let agyCli: AntigravityHealthStatus = { available: false, binary: null };
+let agyRequestCount = 0;
+let lastAgyLatencyMs = 0;
 const speechSupported = isSpeechRecognitionSupported();
 
 function currentLocalUsageLabel(): string | undefined {
+  if (!isUsingPaidGemini() && aiBackend === "antigravity" && agyCli.available) {
+    const lat = lastAgyLatencyMs ? ` · ${lastAgyLatencyMs}ms` : "";
+    const quota = agyCli.quotaPct != null ? ` · ${agyCli.quotaPct}% left` : "";
+    return `Antigravity (${agyRequestCount})${lat}${quota}`;
+  }
   if (!claudeCliAvailable) return undefined;
   const lat = lastClaudeLatencyMs ? ` · ${lastClaudeLatencyMs}ms` : "";
   return `Claude Sub (${claudeRequestCount})${lat}`;
@@ -691,12 +707,15 @@ async function processCommand(
   event: "voice.prompt" | "text.prompt"
 ): Promise<void> {
   busy = true;
-  const useClaude = !isUsingPaidGemini() && claudeCliAvailable;
+  const payGemini = isUsingPaidGemini();
+  const preferAgy = !payGemini && aiBackend === "antigravity";
 
   hud.setStatus(
-    isUsingPaidGemini()
+    payGemini
       ? "Helium is cooking..."
-      : useClaude
+      : preferAgy && agyCli.available
+      ? `Antigravity is cooking "${text.slice(0, 48)}"...`
+      : claudeCliAvailable
       ? `Claude Max is cooking "${text.slice(0, 48)}"...`
       : "Running Local Demo command..."
   );
@@ -704,7 +723,131 @@ async function processCommand(
   try {
     const playback = transportVersion;
 
-    if (useClaude) {
+    // ── Antigravity path ──────────────────────────────────────────────────────
+    if (preferAgy) {
+      let agyFailed = false;
+
+      if (!agyCli.available) {
+        // Not installed — tell the user and fall through to Claude/Gemini
+        if (claudeCliAvailable) {
+          hud.setStatus("Antigravity not installed — using Claude Code instead");
+          hud.pushEvent({
+            t: elapsedTimestamp(),
+            event: "system.info",
+            source: "system",
+            transcript: "Antigravity CLI not installed — used Claude Code instead.",
+          });
+        }
+        agyFailed = true;
+      } else {
+        try {
+          // Goals (b/c): try fast action path first
+          try {
+            const actResult = await promptAntigravityActions(text, state, currentRig);
+            if (playback !== transportVersion) return;
+
+            if (!actResult.hasFallback) {
+              const composed = applyComposerActions(
+                // eslint-disable-next-line @typescript-eslint/no-explicit-any
+                actResult.actions as any,
+                state,
+                currentRig
+              );
+              if (!composed.needsFullCode) {
+                currentRig = composed.newRig;
+                agyRequestCount += 1;
+                lastAgyLatencyMs = actResult.latencyMs;
+                await applyResponse(composed.response, event, "local");
+                refreshUsageHud();
+                return;
+              }
+            }
+          } catch (actErr) {
+            const actCode = (actErr as { errorCode?: string }).errorCode;
+            if (actCode === "quota" || actCode === "not_signed_in" || actCode === "timeout" || actCode === "not_installed") {
+              throw actErr; // propagate to outer catch — same failure class, skip full-code attempt
+            }
+            // bad_output or unexpected: fall through to full code
+          }
+
+          if (playback !== transportVersion) return;
+
+          const { response, latencyMs } = await promptAntigravityCli(text, state);
+          if (playback !== transportVersion) return;
+          agyRequestCount += 1;
+          lastAgyLatencyMs = latencyMs;
+          await applyResponse(response, event, "local");
+          refreshUsageHud();
+          return;
+        } catch (err) {
+          if (playback !== transportVersion) return;
+          agyFailed = true;
+          const msg = err instanceof Error ? err.message : String(err);
+          const errorCode = (err as { errorCode?: string }).errorCode;
+          if (claudeCliAvailable) {
+            const statusMsg =
+              errorCode === "quota"
+                ? "Antigravity quota out — used Claude Code instead"
+                : errorCode === "not_signed_in"
+                ? "Antigravity not signed in — used Claude Code instead"
+                : errorCode === "timeout"
+                ? "Antigravity timed out — used Claude Code instead"
+                : "Antigravity failed — used Claude Code instead";
+            hud.setStatus(statusMsg);
+            hud.pushEvent({
+              t: elapsedTimestamp(),
+              event: "system.info",
+              source: "system",
+              transcript: `${statusMsg}. ${msg}`,
+            });
+          } else {
+            throw new Error(`Antigravity failed: ${msg}`);
+          }
+        }
+      }
+
+      // Antigravity failed — fall back to Claude if available
+      if (agyFailed && claudeCliAvailable) {
+        try {
+          const actResult = await promptClaudeActions(text, state, currentRig);
+          if (playback !== transportVersion) return;
+
+          if (!actResult.hasFallback) {
+            const composed = applyComposerActions(
+              // eslint-disable-next-line @typescript-eslint/no-explicit-any
+              actResult.actions as any,
+              state,
+              currentRig
+            );
+            if (!composed.needsFullCode) {
+              currentRig = composed.newRig;
+              claudeRequestCount += 1;
+              lastClaudeLatencyMs = actResult.latencyMs;
+              await applyResponse(composed.response, event, "local");
+              refreshUsageHud();
+              return;
+            }
+          }
+        } catch {
+          // Claude action path also failed — fall through to full code
+        }
+
+        if (playback !== transportVersion) return;
+
+        const { response, latencyMs } = await promptClaudeCli(text, state);
+        if (playback !== transportVersion) return;
+        claudeRequestCount += 1;
+        lastClaudeLatencyMs = latencyMs;
+        await applyResponse(response, event, "local");
+        refreshUsageHud();
+        return;
+      }
+
+      // If agyFailed and no Claude, fall through to Gemini/demo below
+    }
+
+    // ── Claude path (primary when aiBackend === "claude") ─────────────────────
+    if (!payGemini && claudeCliAvailable && aiBackend === "claude") {
       // Goals (b/c): try fast action path first
       try {
         const actResult = await promptClaudeActions(text, state, currentRig);
@@ -742,7 +885,7 @@ async function processCommand(
       return;
     }
 
-    // Gemini API path
+    // ── Gemini API path ───────────────────────────────────────────────────────
     const response = await client.sendTextPrompt(text, state);
     if (playback !== transportVersion) return;
     await applyResponse(response, event);
@@ -1136,6 +1279,28 @@ hud.mount(hudRoot, settings, {
   },
   onExportMidi: handleExportMidi,
   onExportProject: handleExportProject,
+  onToggleBackend: () => {
+    if (aiBackend === "claude") {
+      if (!agyCli.available) {
+        hud.setStatus("Antigravity CLI not installed — cannot switch backend", "warn");
+        return;
+      }
+      aiBackend = "antigravity";
+      saveBackend(aiBackend);
+      hud.setBackendState(aiBackend, agyCli);
+      hud.setStatus(`Switched to Antigravity (gemini-helium-medium, $0 quota cost)`);
+    } else {
+      aiBackend = "claude";
+      saveBackend(aiBackend);
+      hud.setBackendState(aiBackend, agyCli);
+      hud.setStatus(
+        claudeCliAvailable
+          ? "Switched to Claude Code ($0 API cost)"
+          : "Switched to Claude Code (not detected yet)"
+      );
+    }
+    refreshUsageHud();
+  },
   onToggleCouchMode: () => {
     if (!isUsingPaidGemini() && speechSupported) {
       if (speech.isContinuousActive()) {
@@ -1255,6 +1420,7 @@ hud.mount(hudRoot, settings, {
   },
 });
 
+hud.setBackendState(aiBackend, agyCli);
 hud.renderFavorites(favorites);
 syncHistoryHud();
 
@@ -1313,11 +1479,24 @@ if (import.meta.hot) {
 void checkClaudeCli().then((health) => {
   claudeCliAvailable = health.available;
   refreshUsageHud();
-  if (health.available && !isUsingPaidGemini()) {
+  if (health.available && !isUsingPaidGemini() && aiBackend === "claude") {
     hud.setStatus(
       speechSupported
         ? "Claude Max + Chrome Speech ready ($0 API cost) — talk or type anything!"
         : "Claude Max ready ($0 API cost) — type any music or 3D world request!"
+    );
+  }
+});
+
+// Detect local Antigravity (agy) CLI — uses David's OAuth plan quota ($0 API key cost)
+void checkAntigravityCli().then((health) => {
+  agyCli = health;
+  hud.setBackendState(aiBackend, agyCli);
+  refreshUsageHud();
+  if (health.available && !isUsingPaidGemini() && aiBackend === "antigravity") {
+    const quota = health.quotaPct != null ? ` · ${health.quotaPct}% quota left` : "";
+    hud.setStatus(
+      `Antigravity ready (gemini-helium-medium${quota}) — talk or type anything!`
     );
   }
 });
