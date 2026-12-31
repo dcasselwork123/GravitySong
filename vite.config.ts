@@ -1002,7 +1002,7 @@ class PersistentClaudeWorker {
   private model = "haiku";
   private pending: PendingTurn | null = null;
   private chain: Promise<unknown> = Promise.resolve();
-  private readonly maxTurns = 20;
+  private readonly maxTurns = 8;
 
   private reset(reason?: string): void {
     if (this.pending) {
@@ -1282,9 +1282,9 @@ function claudeCliBridgePlugin(): Plugin {
               const userMsg = "STATE: " + JSON.stringify(body.state ?? {}) + "\nUSER: " + userPrompt;
               let out: { text: string; latencyMs: number };
               try {
-                out = await actionWorker.send(binary, model, sysPrompt, userMsg, 25_000);
+                out = await actionWorker.send(binary, model, sysPrompt, userMsg, 15_000);
               } catch {
-                out = await runOneShotClaude(binary, model, sysPrompt + "\n\n" + userMsg, 30_000);
+                out = await runOneShotClaude(binary, model, sysPrompt + "\n\n" + userMsg, 15_000);
               }
               const parsed = extractJsonObject(out.text);
               if (!parsed || !Array.isArray(parsed.actions)) {
