@@ -161,6 +161,53 @@
         color: #a7f3d0;
         min-height: 16px;
       }
+      /* Open Mic */
+      .open-mic-btn {
+        width: 100%;
+        min-height: 96px;
+        font-size: 18px;
+        font-weight: 800;
+        letter-spacing: 0.1em;
+        border-radius: 14px;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 6px;
+        margin-bottom: 10px;
+        line-height: 1.3;
+      }
+      .open-mic-btn.listening {
+        background: linear-gradient(135deg, rgba(255, 30, 80, 0.55), rgba(200, 20, 50, 0.45));
+        border-color: #ff3b9a;
+        animation: pulse-mic 1s ease-in-out infinite;
+      }
+      .open-mic-btn:disabled {
+        opacity: 0.4;
+        cursor: not-allowed;
+        pointer-events: none;
+      }
+      @keyframes pulse-mic {
+        0%, 100% { box-shadow: 0 0 0 0 rgba(255, 59, 154, 0.55); }
+        50% { box-shadow: 0 0 0 12px rgba(255, 59, 154, 0); }
+      }
+      .mic-status {
+        font-size: 12px;
+        color: rgba(248, 245, 255, 0.60);
+        min-height: 16px;
+        text-align: center;
+        margin-top: 6px;
+      }
+      .mic-transcript {
+        font-size: 13px;
+        color: #f8f5ff;
+        min-height: 18px;
+        text-align: center;
+        margin-top: 4px;
+        font-style: italic;
+        opacity: 0.85;
+        word-break: break-word;
+      }
     </style>
   </head>
   <body>
@@ -172,6 +219,24 @@
       <div class="now-title" id="now-genre">DISCO LIVE CODER</div>
       <div class="now-meta" id="now-meta">Waiting for studio state...</div>
       <div class="now-stats" id="now-stats">TV Stream: --</div>
+    </div>
+
+    <div class="card">
+      <div class="section-label">Open Mic — Voice Command</div>
+      <button id="btn-open-mic" class="open-mic-btn primary">
+        <span style="font-size:30px">🎤</span>
+        OPEN MIC
+      </button>
+      <div class="mic-status" id="mic-status">Open the studio page on your PC, then tap to send a voice command.</div>
+      <div class="mic-transcript" id="mic-transcript"></div>
+    </div>
+
+    <div class="card">
+      <div class="section-label">Send Text Command</div>
+      <form class="prompt-row" id="prompt-form">
+        <input type="text" id="prompt-input" placeholder='e.g. "afrobeats 108 bpm"...' autocomplete="off" />
+        <button type="submit" class="primary" style="padding: 12px 16px;">Send</button>
+      </form>
     </div>
 
     <div class="card">
@@ -253,14 +318,6 @@
       </div>
     </div>
 
-    <div class="card">
-      <div class="section-label">Send Text Command</div>
-      <form class="prompt-row" id="prompt-form">
-        <input type="text" id="prompt-input" placeholder='e.g. "afrobeats 108 bpm"...' autocomplete="off" />
-        <button type="submit" class="primary" style="padding: 12px 16px;">Send</button>
-      </form>
-    </div>
-
     <div class="toast" id="toast"></div>
 
     <script>
@@ -277,6 +334,7 @@
         var liveBpm = 128;
         var liveKey = "C minor";
         var pendingPerformMode = "hum";
+        var studioStateReceived = false;
         var activeRecorder = null;
         var activeStream = null;
         var activeChunks = [];
@@ -315,6 +373,12 @@
           try {
             var msg = JSON.parse(ev.data);
             if (msg.type === "studio-state") {
+              if (!studioStateReceived) {
+                studioStateReceived = true;
+                if (micStatus && !micListening && micStatus.textContent.indexOf("studio page") !== -1) {
+                  micStatus.textContent = "Tap to give a voice command to the studio.";
+                }
+              }
               if (typeof msg.bpm === "number" && msg.bpm > 0) liveBpm = msg.bpm;
               if (typeof msg.key === "string" && msg.key) liveKey = msg.key;
               nowGenre.textContent =
@@ -340,6 +404,146 @@
             }
           } catch (e) {}
         };
+
+        // ---- Open Mic (Web Speech API) ----
+        var SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+        var openMicBtn = document.getElementById("btn-open-mic");
+        var micStatus = document.getElementById("mic-status");
+        var micTranscript = document.getElementById("mic-transcript");
+        var micRec = null;
+        var micListening = false;
+        var micStopping = false;
+        var micSentFinal = false;
+        var micInterimText = "";
+        var micErrorMsg = null;
+
+        function micSetIdle(statusMsg) {
+          micListening = false;
+          openMicBtn.classList.remove("listening");
+          openMicBtn.innerHTML = '<span style="font-size:30px">🎤</span>OPEN MIC';
+          if (statusMsg !== undefined) micStatus.textContent = statusMsg;
+        }
+
+        function micGetHint() {
+          if (!studioStateReceived) {
+            return "Listening... (open studio page on PC for commands to apply)";
+          }
+          return "Listening... speak your command.";
+        }
+
+        if (!SpeechRec || !window.isSecureContext) {
+          openMicBtn.disabled = true;
+          micStatus.textContent = !window.isSecureContext
+            ? "HTTPS required for microphone. Use the Send Text Command box below."
+            : "Speech recognition not available in this browser. Use the Send Text Command box below.";
+        } else {
+          openMicBtn.addEventListener("click", function () {
+            if (micStopping) return;
+            if (micListening) {
+              micStopping = true;
+              micListening = false;
+              if (micRec) {
+                try { micRec.stop(); } catch (e) {}
+              }
+              return;
+            }
+
+            micSentFinal = false;
+            micErrorMsg = null;
+            micInterimText = "";
+            micTranscript.textContent = "";
+            micStatus.textContent = "Starting...";
+
+            micRec = new SpeechRec();
+            micRec.continuous = false;
+            micRec.interimResults = true;
+            micRec.lang = "en-US";
+
+            micRec.onstart = function () {
+              micListening = true;
+              openMicBtn.classList.add("listening");
+              openMicBtn.innerHTML = '<span style="font-size:30px">🔴</span>LISTENING... TAP TO STOP';
+              micStatus.textContent = micGetHint();
+            };
+
+            micRec.onresult = function (e) {
+              var interim = "";
+              var finalText = "";
+              for (var i = e.resultIndex; i < e.results.length; i++) {
+                if (e.results[i].isFinal) {
+                  finalText += e.results[i][0].transcript;
+                } else {
+                  interim += e.results[i][0].transcript;
+                }
+              }
+              if (interim) {
+                micInterimText = interim;
+                micTranscript.textContent = interim;
+              }
+              if (finalText && !micSentFinal) {
+                micSentFinal = true;
+                var trimmed = finalText.trim();
+                if (trimmed) {
+                  sendCmd("vibe", trimmed);
+                  micTranscript.textContent = trimmed;
+                  var sentMsg = "Sent: " + trimmed;
+                  if (!studioStateReceived) sentMsg += " — open studio on PC to apply";
+                  micStatus.textContent = sentMsg;
+                  flash("Open Mic: " + trimmed);
+                }
+              }
+            };
+
+            micRec.onerror = function (e) {
+              if (e.error === "aborted") return;
+              var msg;
+              if (e.error === "not-allowed" || e.error === "service-not-allowed") {
+                msg = "Mic access denied — allow microphone in Safari Settings, then tap again. Or type below.";
+              } else if (e.error === "no-speech") {
+                msg = "Nothing heard — tap to try again.";
+              } else if (e.error === "network") {
+                msg = "Speech service network error — tap to try again.";
+              } else if (e.error === "audio-capture") {
+                msg = "No microphone detected — check your device.";
+              } else {
+                msg = "Error (" + e.error + ") — tap to try again.";
+              }
+              micErrorMsg = msg;
+              micSetIdle(msg);
+            };
+
+            micRec.onend = function () {
+              micStopping = false;
+              // iOS Safari often ends recognition without a final result; send interim on any auto/manual stop
+              if (!micSentFinal && !micErrorMsg && micInterimText && micInterimText.trim()) {
+                micSentFinal = true;
+                var trimmed = micInterimText.trim();
+                sendCmd("vibe", trimmed);
+                var sentMsg = "Sent: " + trimmed;
+                if (!studioStateReceived) sentMsg += " — open studio on PC to apply";
+                micStatus.textContent = sentMsg;
+                flash("Open Mic: " + trimmed);
+                micTranscript.textContent = trimmed;
+              }
+              var keepStatus;
+              if (micErrorMsg) {
+                keepStatus = micErrorMsg;
+              } else if (micSentFinal) {
+                keepStatus = micStatus.textContent;
+              } else {
+                keepStatus = "Nothing heard — tap to try again.";
+              }
+              micSetIdle(keepStatus);
+            };
+
+            try {
+              micRec.start();
+            } catch (e) {
+              micSetIdle("Could not start mic — tap to try again.");
+            }
+          });
+        }
+        // ---- End Open Mic ----
 
         async function uploadAndAnalyzePerform(blob, mode) {
           performStatus.textContent = "Analyzing " + mode + " (" + liveBpm + " BPM · " + liveKey + ")...";
