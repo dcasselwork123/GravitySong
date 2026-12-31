@@ -143,13 +143,43 @@ export function createStageController(): StageController {
     return m;
   }
 
+  function collectReferencedTextures(mats: THREE.Material[]): Set<THREE.Texture> {
+    const out = new Set<THREE.Texture>();
+    for (const m of mats) {
+      for (const val of Object.values(m as unknown as Record<string, unknown>)) {
+        if (val instanceof THREE.Texture) out.add(val);
+      }
+    }
+    return out;
+  }
+
+  function disposeCustomMaterials(mats: THREE.Material[]): void {
+    const protectedTextures = collectReferencedTextures(disposableMats);
+    if (activeCustom && activeCustom.mats !== mats) {
+      for (const tex of collectReferencedTextures(activeCustom.mats)) {
+        protectedTextures.add(tex);
+      }
+    }
+    if (scene?.environment instanceof THREE.Texture) {
+      protectedTextures.add(scene.environment);
+    }
+    if (scene?.background instanceof THREE.Texture) {
+      protectedTextures.add(scene.background);
+    }
+    const ownedTextures = collectReferencedTextures(mats);
+    for (const tex of ownedTextures) {
+      if (!protectedTextures.has(tex)) tex.dispose();
+    }
+    for (const m of mats) m.dispose();
+  }
+
   function disposeCustomWorld(handle: CustomWorldHandle | null): void {
     if (!handle) return;
     if (scene && handle.group.parent === scene) {
       scene.remove(handle.group);
     }
     for (const g of handle.geos) g.dispose();
-    for (const m of handle.mats) m.dispose();
+    disposeCustomMaterials(handle.mats);
     handle.geos.length = 0;
     handle.mats.length = 0;
   }
@@ -460,7 +490,7 @@ export function createStageController(): StageController {
     } catch (err) {
       // Clean up failed candidate and keep existing world running
       for (const g of candidateGeos) g.dispose();
-      for (const m of candidateMats) m.dispose();
+      disposeCustomMaterials(candidateMats);
       const message = err instanceof Error ? err.message : String(err);
       return { ok: false, rolledBack: true, error: message };
     }

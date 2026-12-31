@@ -107,8 +107,9 @@ export function createTvBroadcaster(opts: {
   let bgWorker: Worker | null = null;
   let sse: EventSource | null = null;
   let pc: RTCPeerConnection | null = null;
+  let tvVideoTracks: MediaStreamTrack[] = [];
   let pendingTvIce: RTCIceCandidateInit[] = [];
-  type ListenerPeer = { pc: RTCPeerConnection; pendingIce: RTCIceCandidateInit[] };
+  type ListenerPeer = { pc: RTCPeerConnection; pendingIce: RTCIceCandidateInit[]; videoTracks: MediaStreamTrack[] };
   const MAX_LISTENERS = 4;
   const listenerPeers = new Map<string, ListenerPeer>();
   const connectedListeners = new Set<string>();
@@ -179,9 +180,24 @@ export function createTvBroadcaster(opts: {
     });
   }
 
+  function closeTvPeer(): void {
+    if (statsTimer !== null) {
+      window.clearInterval(statsTimer);
+      statsTimer = null;
+    }
+    for (const t of tvVideoTracks) t.stop();
+    tvVideoTracks = [];
+    if (pc) {
+      pc.close();
+      pc = null;
+    }
+  }
+
   function closeListener(listenerId: string): void {
     const lp = listenerPeers.get(listenerId);
     if (lp) {
+      for (const t of lp.videoTracks) t.stop();
+      lp.videoTracks = [];
       lp.pc.close();
       listenerPeers.delete(listenerId);
     }
@@ -212,12 +228,14 @@ export function createTvBroadcaster(opts: {
     }
 
     const lpc = new RTCPeerConnection({ iceServers: [] });
-    const lp: ListenerPeer = { pc: lpc, pendingIce: [] };
+    const lp: ListenerPeer = { pc: lpc, pendingIce: [], videoTracks: [] };
     listenerPeers.set(listenerId, lp);
 
     try {
       const videoStream = compCanvas.captureStream(STREAM_FPS);
-      for (const track of videoStream.getVideoTracks()) {
+      const tracks = videoStream.getVideoTracks();
+      lp.videoTracks = tracks;
+      for (const track of tracks) {
         const transceiver = lpc.addTransceiver(track, {
           direction: "sendonly",
           streams: [videoStream],
@@ -235,8 +253,7 @@ export function createTvBroadcaster(opts: {
     const audioStream = opts.getAudioStream();
     if (!audioStream) {
       void postSignal("remote", { type: "phone-unavailable", listenerId, reason: "No audio stream" });
-      lpc.close();
-      listenerPeers.delete(listenerId);
+      closeListener(listenerId);
       return;
     }
     for (const track of audioStream.getAudioTracks()) {
@@ -276,16 +293,26 @@ export function createTvBroadcaster(opts: {
       }
     };
 
-    const offer = await lpc.createOffer();
-    const boostedOffer: RTCSessionDescriptionInit = {
-      type: offer.type,
-      sdp: offer.sdp ? boostOpusStereoSdp(offer.sdp) : offer.sdp,
-    };
-    await lpc.setLocalDescription(boostedOffer);
-    await waitForIceGathering(lpc);
+    try {
+      const offer = await lpc.createOffer();
+      const boostedOffer: RTCSessionDescriptionInit = {
+        type: offer.type,
+        sdp: offer.sdp ? boostOpusStereoSdp(offer.sdp) : offer.sdp,
+      };
+      await lpc.setLocalDescription(boostedOffer);
+      await waitForIceGathering(lpc);
 
-    if (listenerPeers.get(listenerId) !== lp) return;
-    void postSignal("remote", { type: "phone-offer", listenerId, sdp: lpc.localDescription });
+      if (listenerPeers.get(listenerId) !== lp) return;
+      void postSignal("remote", { type: "phone-offer", listenerId, sdp: lpc.localDescription });
+    } catch {
+      if (listenerPeers.get(listenerId) === lp) {
+        closeListener(listenerId);
+      } else {
+        for (const t of lp.videoTracks) t.stop();
+        lp.videoTracks = [];
+        lpc.close();
+      }
+    }
   }
 
   function waitForIceGathering(peer: RTCPeerConnection): Promise<void> {
@@ -724,14 +751,7 @@ export function createTvBroadcaster(opts: {
     // Guarantee live MasterBus + continuous Opus PCM stream BEFORE creating the WebRTC offer
     await opts.ensureAudioReady();
 
-    if (pc) {
-      pc.close();
-      pc = null;
-    }
-    if (statsTimer !== null) {
-      window.clearInterval(statsTimer);
-      statsTimer = null;
-    }
+    closeTvPeer();
 
     await postSignal("tv", {
       type: "progress",
@@ -745,7 +765,9 @@ export function createTvBroadcaster(opts: {
 
     // 1. Video track (720p30, prefer H.264 Constrained Baseline/Main for Samsung Tizen 5.5)
     const videoStream = compCanvas.captureStream(STREAM_FPS);
-    for (const track of videoStream.getVideoTracks()) {
+    const localVideoTracks = videoStream.getVideoTracks();
+    tvVideoTracks = localVideoTracks;
+    for (const track of localVideoTracks) {
       const transceiver = peer.addTransceiver(track, {
         direction: "sendonly",
         streams: [videoStream],
@@ -795,6 +817,7 @@ export function createTvBroadcaster(opts: {
     }
 
     peer.onicecandidate = (ev) => {
+      if (peer !== pc) return;
       if (ev.candidate) {
         void postSignal("tv", { type: "ice", candidate: ev.candidate });
       }
@@ -813,22 +836,31 @@ export function createTvBroadcaster(opts: {
       }
     };
 
-    const offer = await peer.createOffer();
-    const boostedOffer: RTCSessionDescriptionInit = {
-      type: offer.type,
-      sdp: offer.sdp ? boostOpusStereoSdp(offer.sdp) : offer.sdp,
-    };
-    await peer.setLocalDescription(boostedOffer);
-    await waitForIceGathering(peer);
-    if (peer !== pc) return;
+    try {
+      const offer = await peer.createOffer();
+      const boostedOffer: RTCSessionDescriptionInit = {
+        type: offer.type,
+        sdp: offer.sdp ? boostOpusStereoSdp(offer.sdp) : offer.sdp,
+      };
+      await peer.setLocalDescription(boostedOffer);
+      await waitForIceGathering(peer);
+      if (peer !== pc) return;
 
-    await postSignal("tv", {
-      type: "progress",
-      percent: 88,
-      message: "Locking 720p30 Hardware Decoder & Stereo Opus...",
-    });
-    await postSignal("tv", { type: "offer", sdp: peer.localDescription });
-    opts.onStatus?.("Sending 720p30 H.264 + Stereo Opus stream to Samsung TV...");
+      await postSignal("tv", {
+        type: "progress",
+        percent: 88,
+        message: "Locking 720p30 Hardware Decoder & Stereo Opus...",
+      });
+      await postSignal("tv", { type: "offer", sdp: peer.localDescription });
+      opts.onStatus?.("Sending 720p30 H.264 + Stereo Opus stream to Samsung TV...");
+    } catch {
+      if (peer === pc) {
+        closeTvPeer();
+      } else {
+        for (const t of localVideoTracks) t.stop();
+        peer.close();
+      }
+    }
   }
 
   function start(): void {
@@ -853,7 +885,7 @@ export function createTvBroadcaster(opts: {
           listenerId?: string;
         };
         if (msg.type === "tv-ready") {
-          void createOfferForTv();
+          void createOfferForTv().catch(() => {});
         } else if (msg.type === "remote-joined") {
           broadcastRemoteState();
         } else if (msg.type === "tv-cmd" && msg.cmd) {
@@ -882,7 +914,7 @@ export function createTvBroadcaster(opts: {
             pendingTvIce.push(msg.candidate);
           }
         } else if (msg.type === "phone-listen" && msg.listenerId) {
-          void createOfferForListener(msg.listenerId);
+          void createOfferForListener(msg.listenerId).catch(() => {});
         } else if (msg.type === "phone-answer" && msg.listenerId && msg.sdp) {
           const lp = listenerPeers.get(msg.listenerId);
           if (lp) {
@@ -918,12 +950,7 @@ export function createTvBroadcaster(opts: {
   function stop(): void {
     // Close only the TV WebRTC peer; keep SSE, RAF, and listener peers running so
     // the phone remote and phone-listen stay connected.
-    if (statsTimer !== null) {
-      window.clearInterval(statsTimer);
-      statsTimer = null;
-    }
-    pc?.close();
-    pc = null;
+    closeTvPeer();
     opts.onStatus?.("TV Broadcast stopped.");
   }
 
@@ -980,12 +1007,15 @@ export function createTvBroadcaster(opts: {
       document.removeEventListener("visibilitychange", onVisibilityChange);
       sse?.close();
       sse = null;
-      pc?.close();
-      pc = null;
+      closeTvPeer();
       if (connectedListeners.size > 0) {
         opts.onPhoneListenerChange?.(0);
       }
-      listenerPeers.forEach((lp) => lp.pc.close());
+      listenerPeers.forEach((lp) => {
+        for (const t of lp.videoTracks) t.stop();
+        lp.videoTracks = [];
+        lp.pc.close();
+      });
       listenerPeers.clear();
       listenerGraceTimers.forEach((id) => window.clearTimeout(id));
       listenerGraceTimers.clear();

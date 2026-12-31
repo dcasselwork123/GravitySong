@@ -43,6 +43,9 @@ export function createVocalRecorder(): VocalRecorder {
     if (stream) {
       for (const t of stream.getTracks()) t.stop();
     }
+    if (ctx && ctx.state !== "closed") {
+      void ctx.close().catch(() => {});
+    }
     source = null;
     proc = null;
     muteGain = null;
@@ -60,38 +63,43 @@ export function createVocalRecorder(): VocalRecorder {
           autoGainControl: true,
         },
       });
-      ctx = new AudioContext();
-      if (ctx.state === "suspended") {
-        await ctx.resume();
+      try {
+        ctx = new AudioContext();
+        if (ctx.state === "suspended") {
+          await ctx.resume();
+        }
+        sampleRate = ctx.sampleRate || 48000;
+        leftChunks = [];
+        rightChunks = [];
+
+        source = ctx.createMediaStreamSource(stream);
+        proc = ctx.createScriptProcessor(4096, 2, 2);
+        muteGain = ctx.createGain();
+        muteGain.gain.value = 0;
+
+        // Mark internal nodes so MasterBus tap does NOT route raw mic back into speakers/TV
+        (source as unknown as { __isMasterBusNode?: boolean }).__isMasterBusNode = true;
+        (proc as unknown as { __isMasterBusNode?: boolean }).__isMasterBusNode = true;
+        (muteGain as unknown as { __isMasterBusNode?: boolean }).__isMasterBusNode = true;
+
+        proc.onaudioprocess = (ev) => {
+          if (!recording) return;
+          const inL = ev.inputBuffer.getChannelData(0);
+          const inR =
+            ev.inputBuffer.numberOfChannels > 1 ? ev.inputBuffer.getChannelData(1) : inL;
+          leftChunks.push(new Float32Array(inL));
+          rightChunks.push(new Float32Array(inR));
+        };
+
+        source.connect(proc);
+        proc.connect(muteGain);
+        muteGain.connect(ctx.destination);
+        recording = true;
+        startMs = performance.now();
+      } catch (err) {
+        cleanup();
+        throw err;
       }
-      sampleRate = ctx.sampleRate || 48000;
-      leftChunks = [];
-      rightChunks = [];
-
-      source = ctx.createMediaStreamSource(stream);
-      proc = ctx.createScriptProcessor(4096, 2, 2);
-      muteGain = ctx.createGain();
-      muteGain.gain.value = 0;
-
-      // Mark internal nodes so MasterBus tap does NOT route raw mic back into speakers/TV
-      (source as unknown as { __isMasterBusNode?: boolean }).__isMasterBusNode = true;
-      (proc as unknown as { __isMasterBusNode?: boolean }).__isMasterBusNode = true;
-      (muteGain as unknown as { __isMasterBusNode?: boolean }).__isMasterBusNode = true;
-
-      proc.onaudioprocess = (ev) => {
-        if (!recording) return;
-        const inL = ev.inputBuffer.getChannelData(0);
-        const inR =
-          ev.inputBuffer.numberOfChannels > 1 ? ev.inputBuffer.getChannelData(1) : inL;
-        leftChunks.push(new Float32Array(inL));
-        rightChunks.push(new Float32Array(inR));
-      };
-
-      source.connect(proc);
-      proc.connect(muteGain);
-      muteGain.connect(ctx.destination);
-      recording = true;
-      startMs = performance.now();
     },
 
     async stopAndSave(): Promise<SavedVocalTake | null> {

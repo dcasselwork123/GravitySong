@@ -192,10 +192,23 @@ function ensureMasterTap(): void {
   masterBusInstalled = true;
   originalConnect = AudioNode.prototype.connect as unknown as RawConnectFn;
 
-  // Never let @strudel/web's internal initAudioOnFirstClick() close an AudioContext
-  // while cyclist/superdough or our WebRTC MasterBus is attached to it.
+  // Never let @strudel/web's internal initAudioOnFirstClick() close the engine's
+  // AudioContext while cyclist/superdough or our WebRTC MasterBus is attached to it,
+  // but allow other AudioContexts (e.g. vocal recorder, mic capture) to close normally.
+  const originalClose = AudioContext.prototype.close;
   AudioContext.prototype.close = function (this: AudioContext): Promise<void> {
-    return this.resume().catch(() => {});
+    let strudelCtx: AudioContext | null = null;
+    try {
+      if (typeof strudel.getAudioContext === "function") {
+        strudelCtx = strudel.getAudioContext() ?? null;
+      }
+    } catch {
+      strudelCtx = null;
+    }
+    if ((activeBus && this === activeBus.ctx) || (strudelCtx && this === strudelCtx)) {
+      return this.resume().catch(() => {});
+    }
+    return originalClose.call(this);
   };
 
   const orig = originalConnect;

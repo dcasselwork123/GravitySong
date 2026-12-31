@@ -91,7 +91,9 @@ function formatStreamEntry(ev: StreamEvent): string {
           : ""
       }${
         ev.intent.bpm
-          ? `, <span class="t-key">"bpm"</span>: <span class="t-num">${ev.intent.bpm}</span>`
+          ? `, <span class="t-key">"bpm"</span>: <span class="t-num">${escapeHtml(
+              String(ev.intent.bpm)
+            )}</span>`
           : ""
       }${
         ev.intent.detail
@@ -411,6 +413,11 @@ export function createHudController(): HudController {
       window.addEventListener("keyup", (e) => {
         if (e.code !== "Space" || !spaceHeld) return;
         e.preventDefault();
+        spaceHeld = false;
+        callbacks.onPushToTalkEnd();
+      });
+      window.addEventListener("blur", () => {
+        if (!spaceHeld) return;
         spaceHeld = false;
         callbacks.onPushToTalkEnd();
       });
