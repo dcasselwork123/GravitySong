@@ -840,12 +840,12 @@ const voice = createVoiceCapture({
   },
   onAutoSleep: () => {
     hud.setMicState({ couchActive: false, speaking: false, pttRecording: false });
-    hud.setStatus("Couch Mic auto-slept after 10 min of silence (quota protected).", "warn");
+    hud.setStatus("Couch Mic auto-slept after 30 min of silence (quota protected).", "warn");
     hud.pushEvent({
       t: elapsedTimestamp(),
       event: "system.info",
       source: "system",
-      transcript: "Couch Mic auto-slept after 10 minutes of silence.",
+      transcript: "Couch Mic auto-slept after 30 minutes of silence.",
     });
   },
   onError: (message) => {

@@ -13,7 +13,7 @@ export const USAGE_GUARDRAILS = {
   minSpeechSeconds: 0.6,
   silenceEndMs: 900,
   minIntervalMs: 2500,
-  autoSleepMs: 10 * 60 * 1000, // 10 min couch auto-sleep
+  autoSleepMs: 30 * 60 * 1000, // 30 min couch auto-sleep
   defaultSessionCap: 60,
   audioBitsPerSecond: 32_000,
   maxClipBytes: 2_000_000,

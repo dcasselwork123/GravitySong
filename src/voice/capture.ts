@@ -197,7 +197,7 @@ export function createVoiceCapture(callbacks: VoiceCaptureCallbacks): VoiceCaptu
       }
     }
 
-    // Couch auto-sleep after 10 minutes of silence so you never burn quota overnight
+    // Couch auto-sleep after 30 minutes of silence so you never burn quota overnight
     if (now - lastActivityMs >= USAGE_GUARDRAILS.autoSleepMs) {
       stopCouchMode();
       callbacks.onAutoSleep?.();
