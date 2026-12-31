@@ -1,9 +1,66 @@
-import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { basename, extname, normalize, resolve } from "node:path";
+import { basename, dirname, extname, isAbsolute, normalize, relative, resolve } from "node:path";
 import { defineConfig, type Plugin } from "vite";
+
+const AUDIO_EXT_RE = /\.(wav|mp3|ogg|flac|m4a|aac|aiff|webm)$/i;
+
+function isPathInside(parentDir: string, candidatePath: string): boolean {
+  const rel = relative(resolve(parentDir), resolve(candidatePath));
+  if (isAbsolute(rel)) return false;
+  const first = rel.split(/[\\/]/)[0];
+  return first !== "..";
+}
+
+function runChildProcess(
+  cmd: string,
+  args: string[],
+  timeoutMs: number,
+  maxBuffer = 4 * 1024 * 1024
+): Promise<{ status: number | null; stdout: string; stderr: string; timedOut: boolean }> {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const child = spawn(cmd, args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+    let stdout = "";
+    let stderr = "";
+    let outBytes = 0;
+    let errBytes = 0;
+    let timedOut = false;
+    let settled = false;
+
+    const finish = (
+      err: Error | null,
+      res?: { status: number | null; stdout: string; stderr: string; timedOut: boolean }
+    ) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) rejectPromise(err);
+      else resolvePromise(res!);
+    };
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+    }, timeoutMs);
+
+    child.stdout?.on("data", (chunk: Buffer) => {
+      outBytes += chunk.length;
+      if (outBytes <= maxBuffer) stdout += chunk.toString("utf8");
+    });
+    child.stderr?.on("data", (chunk: Buffer) => {
+      errBytes += chunk.length;
+      if (errBytes <= maxBuffer) stderr += chunk.toString("utf8");
+    });
+    child.on("error", (err) => finish(err));
+    child.on("close", (code) => finish(null, { status: code, stdout, stderr, timedOut }));
+  });
+}
 
 interface SseClient {
   role: "studio" | "tv" | "remote";
@@ -40,11 +97,23 @@ function tvSignalingPlugin(): Plugin {
     return false;
   }
 
+  function safeWrite(res: ServerResponse, chunk: string): boolean {
+    if (res.writableEnded || res.destroyed) return false;
+    try {
+      res.write(chunk);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   function broadcastTo(targetRole: "studio" | "tv" | "remote", payload: unknown): void {
     const line = `data: ${JSON.stringify(payload)}\n\n`;
     for (const c of clients) {
       if (c.role === targetRole) {
-        c.res.write(line);
+        if (!safeWrite(c.res, line)) {
+          clients.delete(c);
+        }
       }
     }
   }
@@ -89,7 +158,7 @@ function tvSignalingPlugin(): Plugin {
           Connection: "keep-alive",
           "Access-Control-Allow-Origin": "*",
         });
-        res.write(`data: ${JSON.stringify({ type: "connected", role })}\n\n`);
+        safeWrite(res, `data: ${JSON.stringify({ type: "connected", role })}\n\n`);
 
         const client: SseClient = { role, res };
         // Evict any stale duplicate client of studio/tv so two studio tabs
@@ -111,7 +180,8 @@ function tvSignalingPlugin(): Plugin {
 
         if (role === "tv") {
           if (hasRole("studio")) {
-            res.write(
+            safeWrite(
+              res,
               `data: ${JSON.stringify({
                 type: "progress",
                 percent: 45,
@@ -120,7 +190,8 @@ function tvSignalingPlugin(): Plugin {
             );
           } else {
             const woke = maybeAutoWakeStudio();
-            res.write(
+            safeWrite(
+              res,
               `data: ${JSON.stringify({
                 type: "progress",
                 percent: 32,
@@ -139,20 +210,23 @@ function tvSignalingPlugin(): Plugin {
         }
 
         const keepAlive = setInterval(() => {
-          res.write(": ping\n\n");
+          if (!safeWrite(res, ": ping\n\n")) {
+            clearInterval(keepAlive);
+            clients.delete(client);
+          }
         }, 15_000);
 
         req.on("close", () => {
           clearInterval(keepAlive);
-          clients.delete(client);
-          if (role === "tv" || role === "studio") {
+          const wasPresent = clients.delete(client);
+          if (wasPresent && (role === "tv" || role === "studio") && !hasRole(role)) {
             broadcastTo(role === "tv" ? "studio" : "tv", { type: "peer-left", role });
           }
         });
       });
 
       server.middlewares.use("/api/rtc/send", (req: IncomingMessage, res: ServerResponse) => {
-        res.setHeader("Access-Control-Allow-Origin", "*");
+        if (!checkOptionalOrigin(req, res)) return;
         res.setHeader("Access-Control-Allow-Headers", "Content-Type");
         if (req.method === "OPTIONS") {
           res.writeHead(204);
@@ -189,7 +263,7 @@ function tvSignalingPlugin(): Plugin {
       // Live Vocal Stem Recorder endpoint -> saves 16-bit WAV takes into public/samples/vocals/
       // and updates public/samples/vocals/strudel.json so Strudel & any AI agent can play s("vocal:N")!
       server.middlewares.use("/api/vocals/save", (req: IncomingMessage, res: ServerResponse) => {
-        res.setHeader("Access-Control-Allow-Origin", "*");
+        if (!checkOptionalOrigin(req, res)) return;
         res.setHeader("Access-Control-Allow-Headers", "Content-Type");
         if (req.method === "OPTIONS") {
           res.writeHead(204);
@@ -308,8 +382,8 @@ function yue2BridgePlugin(): Plugin {
     name: "yue2-studio-bridge",
     configureServer(server) {
       // GET /api/yue2/health -> checks local YuE2-Studio API + staged SMB assets
-      server.middlewares.use("/api/yue2/health", async (_req: IncomingMessage, res: ServerResponse) => {
-        res.setHeader("Access-Control-Allow-Origin", "*");
+      server.middlewares.use("/api/yue2/health", async (req: IncomingMessage, res: ServerResponse) => {
+        if (!checkOptionalOrigin(req, res)) return;
         let apiOnline = false;
         let apiStatus: number | null = null;
         try {
@@ -348,8 +422,8 @@ function yue2BridgePlugin(): Plugin {
       });
 
       // GET /api/yue2/samples -> lists imported YuE2 stems/tracks available to Strudel as s("yue2:N")
-      server.middlewares.use("/api/yue2/samples", (_req: IncomingMessage, res: ServerResponse) => {
-        res.setHeader("Access-Control-Allow-Origin", "*");
+      server.middlewares.use("/api/yue2/samples", (req: IncomingMessage, res: ServerResponse) => {
+        if (!checkOptionalOrigin(req, res)) return;
         const manifest = readYue2Manifest();
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ ok: true, manifestUrl: "/samples/yue2/strudel.json", ...manifest }));
@@ -358,7 +432,7 @@ function yue2BridgePlugin(): Plugin {
       // POST /api/yue2/import -> imports either raw audio bytes OR JSON { sourcePath, name } from YUE2_ROOT
       // into public/samples/yue2/ and updates public/samples/yue2/strudel.json
       server.middlewares.use("/api/yue2/import", (req: IncomingMessage, res: ServerResponse) => {
-        res.setHeader("Access-Control-Allow-Origin", "*");
+        if (!checkOptionalOrigin(req, res)) return;
         res.setHeader("Access-Control-Allow-Headers", "Content-Type");
         if (req.method === "OPTIONS") {
           res.writeHead(204);
@@ -393,11 +467,15 @@ function yue2BridgePlugin(): Plugin {
                 res.end('{"ok":false,"error":"Missing sourcePath"}');
                 return;
               }
-              const normRoot = normalize(YUE2_ROOT).toLowerCase();
               const normSrc = normalize(payload.sourcePath);
-              if (!normSrc.toLowerCase().startsWith(normRoot)) {
+              if (!isPathInside(YUE2_ROOT, normSrc)) {
                 res.writeHead(403, { "Content-Type": "application/json" });
                 res.end('{"ok":false,"error":"sourcePath must be inside YUE2_ROOT"}');
+                return;
+              }
+              if (!AUDIO_EXT_RE.test(normSrc)) {
+                res.writeHead(400, { "Content-Type": "application/json" });
+                res.end('{"ok":false,"error":"Unsupported audio file extension"}');
                 return;
               }
               if (!existsSync(normSrc)) {
@@ -452,7 +530,7 @@ function yue2BridgePlugin(): Plugin {
 
       // Upgrade 1: POST /api/yue2/analyze -> Self-Listening MixLens AI Audio Critique (0 VRAM)
       server.middlewares.use("/api/yue2/analyze", (req: IncomingMessage, res: ServerResponse) => {
-        res.setHeader("Access-Control-Allow-Origin", "*");
+        if (!checkOptionalOrigin(req, res)) return;
         res.setHeader("Access-Control-Allow-Headers", "Content-Type");
         if (req.method === "OPTIONS") {
           res.writeHead(204);
@@ -468,12 +546,25 @@ function yue2BridgePlugin(): Plugin {
         req.on("data", (c) => {
           raw += String(c);
         });
-        req.on("end", () => {
+        req.on("end", async () => {
           try {
             const body = JSON.parse(raw) as { filePath?: string; genre?: string; key?: string };
-            if (!body.filePath || !existsSync(body.filePath)) {
+            if (
+              !body.filePath ||
+              body.filePath.trim().startsWith("-") ||
+              !AUDIO_EXT_RE.test(body.filePath) ||
+              !existsSync(body.filePath)
+            ) {
               res.writeHead(400, { "Content-Type": "application/json" });
-              res.end('{"ok":false,"error":"filePath missing or not found"}');
+              res.end('{"ok":false,"error":"filePath missing, invalid, or not found"}');
+              return;
+            }
+            if (
+              (body.genre !== undefined && String(body.genre).trim().startsWith("-")) ||
+              (body.key !== undefined && String(body.key).trim().startsWith("-"))
+            ) {
+              res.writeHead(400, { "Content-Type": "application/json" });
+              res.end('{"ok":false,"error":"Invalid genre or key"}');
               return;
             }
             const mixlens = resolve(YUE2_ROOT, "app", "resources", "analysis-tools", "mixlens.exe");
@@ -485,9 +576,12 @@ function yue2BridgePlugin(): Plugin {
             const args = ["analyze", body.filePath, "--ai"];
             if (body.genre) args.push("--genre", body.genre);
             if (body.key) args.push("--key", body.key);
-            const stdout = execFileSync(mixlens, args, { encoding: "utf8", timeout: 45_000 });
+            const proc = await runChildProcess(mixlens, args, 45_000);
+            if (proc.timedOut || proc.status !== 0) {
+              throw new Error(proc.stderr || proc.stdout || (proc.timedOut ? "mixlens timed out" : "mixlens failed"));
+            }
             res.writeHead(200, { "Content-Type": "application/json" });
-            res.end(JSON.stringify({ ok: true, report: stdout }));
+            res.end(JSON.stringify({ ok: true, report: proc.stdout }));
           } catch (err) {
             res.writeHead(500, { "Content-Type": "application/json" });
             res.end(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }));
@@ -498,7 +592,7 @@ function yue2BridgePlugin(): Plugin {
       // Upgrade 2: POST /api/yue2/stems -> Zero-VRAM FFmpeg Hybrid Stem Splitter (vox/bass/other)
       // Registers yue2_vox, yue2_bass, yue2_other into public/samples/yue2/strudel.json
       server.middlewares.use("/api/yue2/stems", (req: IncomingMessage, res: ServerResponse) => {
-        res.setHeader("Access-Control-Allow-Origin", "*");
+        if (!checkOptionalOrigin(req, res)) return;
         res.setHeader("Access-Control-Allow-Headers", "Content-Type");
         if (req.method === "OPTIONS") {
           res.writeHead(204);
@@ -514,12 +608,17 @@ function yue2BridgePlugin(): Plugin {
         req.on("data", (c) => {
           raw += String(c);
         });
-        req.on("end", () => {
+        req.on("end", async () => {
           try {
             const body = JSON.parse(raw) as { sourcePath?: string; name?: string; bpm?: number };
-            if (!body.sourcePath || !existsSync(body.sourcePath)) {
+            if (
+              !body.sourcePath ||
+              body.sourcePath.trim().startsWith("-") ||
+              !AUDIO_EXT_RE.test(body.sourcePath) ||
+              !existsSync(body.sourcePath)
+            ) {
               res.writeHead(400, { "Content-Type": "application/json" });
-              res.end('{"ok":false,"error":"sourcePath missing or not found"}');
+              res.end('{"ok":false,"error":"sourcePath missing, invalid, or not found"}');
               return;
             }
             const slug = sanitizeSlug(body.name ?? basename(body.sourcePath, extname(body.sourcePath)));
@@ -531,21 +630,29 @@ function yue2BridgePlugin(): Plugin {
             const otherOut = resolve(stemsDir, "other.wav");
 
             // Fast zero-VRAM frequency + mid/side stem isolation via FFmpeg
-            execFileSync("ffmpeg", [
-              "-y", "-hide_banner", "-loglevel", "error", "-i", body.sourcePath,
-              "-af", "pan=mono|c0=0.5*c0+0.5*c1,highpass=f=220,lowpass=f=4800",
-              "-ar", "48000", "-ac", "2", voxOut,
-            ], { timeout: 60_000 });
-            execFileSync("ffmpeg", [
-              "-y", "-hide_banner", "-loglevel", "error", "-i", body.sourcePath,
-              "-af", "lowpass=f=180",
-              "-ar", "48000", "-ac", "2", bassOut,
-            ], { timeout: 60_000 });
-            execFileSync("ffmpeg", [
-              "-y", "-hide_banner", "-loglevel", "error", "-i", body.sourcePath,
-              "-af", "stereotools=mlev=0.35:slev=1.25,highpass=f=180",
-              "-ar", "48000", "-ac", "2", otherOut,
-            ], { timeout: 60_000 });
+            const stemJobs: string[][] = [
+              [
+                "-y", "-hide_banner", "-loglevel", "error", "-i", body.sourcePath,
+                "-af", "pan=mono|c0=0.5*c0+0.5*c1,highpass=f=220,lowpass=f=4800",
+                "-ar", "48000", "-ac", "2", voxOut,
+              ],
+              [
+                "-y", "-hide_banner", "-loglevel", "error", "-i", body.sourcePath,
+                "-af", "lowpass=f=180",
+                "-ar", "48000", "-ac", "2", bassOut,
+              ],
+              [
+                "-y", "-hide_banner", "-loglevel", "error", "-i", body.sourcePath,
+                "-af", "stereotools=mlev=0.35:slev=1.25,highpass=f=180",
+                "-ar", "48000", "-ac", "2", otherOut,
+              ],
+            ];
+            for (const ffArgs of stemJobs) {
+              const proc = await runChildProcess("ffmpeg", ffArgs, 60_000);
+              if (proc.timedOut || proc.status !== 0) {
+                throw new Error(proc.stderr || proc.stdout || (proc.timedOut ? "ffmpeg timed out" : "ffmpeg failed"));
+              }
+            }
 
             const samplesDir = getYue2SamplesDir();
             const manifestPath = resolve(samplesDir, "strudel.json");
@@ -617,7 +724,7 @@ function yue2BridgePlugin(): Plugin {
 
       // Upgrade 4: POST /api/yue2/transcribe -> SheetSage2 Audio-to-ABC-Score on yue-server (:18087)
       server.middlewares.use("/api/yue2/transcribe", (req: IncomingMessage, res: ServerResponse) => {
-        res.setHeader("Access-Control-Allow-Origin", "*");
+        if (!checkOptionalOrigin(req, res)) return;
         res.setHeader("Access-Control-Allow-Headers", "Content-Type");
         if (req.method === "OPTIONS") {
           res.writeHead(204);
@@ -650,7 +757,7 @@ function yue2BridgePlugin(): Plugin {
 
       // POST /api/perform/analyze?mode=hum|beatbox&bpm=128&key=F%20minor -> Universal Phone/Browser Hum & Beatbox analyzer
       server.middlewares.use("/api/perform/analyze", (req: IncomingMessage, res: ServerResponse) => {
-        res.setHeader("Access-Control-Allow-Origin", "*");
+        if (!checkOptionalOrigin(req, res)) return;
         res.setHeader("Access-Control-Allow-Headers", "Content-Type");
         res.setHeader("Access-Control-Allow-Methods", "POST,OPTIONS");
         if (req.method === "OPTIONS") {
@@ -669,7 +776,7 @@ function yue2BridgePlugin(): Plugin {
         const key = (url.searchParams.get("key") ?? "C minor").slice(0, 32);
         const chunks: Buffer[] = [];
         req.on("data", (c: Buffer) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
-        req.on("end", () => {
+        req.on("end", async () => {
           const tmpFile = resolve(tmpdir(), `dlc-perform-${Date.now()}-${Math.random().toString(36).slice(2, 7)}.audio`);
           try {
             const buf = Buffer.concat(chunks);
@@ -680,13 +787,13 @@ function yue2BridgePlugin(): Plugin {
             }
             writeFileSync(tmpFile, buf);
             const scriptPath = resolve(process.cwd(), "scripts", "analyze-perform.py");
-            const proc = spawnSync("python", [scriptPath, tmpFile, mode, String(bpm), key], {
-              encoding: "utf8",
-              timeout: 45_000,
-              maxBuffer: 4 * 1024 * 1024,
-            });
-            try { unlinkSync(tmpFile); } catch { /* ignore */ }
-            if (proc.status !== 0) {
+            const proc = await runChildProcess(
+              "python",
+              [scriptPath, tmpFile, mode, String(bpm), key],
+              45_000,
+              4 * 1024 * 1024
+            );
+            if (proc.timedOut || proc.status !== 0) {
               res.writeHead(500, { "Content-Type": "application/json" });
               res.end(JSON.stringify({ ok: false, error: proc.stderr || proc.stdout || "analyze-perform failed" }));
               return;
@@ -694,16 +801,17 @@ function yue2BridgePlugin(): Plugin {
             res.writeHead(200, { "Content-Type": "application/json" });
             res.end(proc.stdout.trim() || JSON.stringify({ ok: false, error: "Empty analyzer response" }));
           } catch (err) {
-            try { unlinkSync(tmpFile); } catch { /* ignore */ }
             res.writeHead(500, { "Content-Type": "application/json" });
             res.end(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }));
+          } finally {
+            try { unlinkSync(tmpFile); } catch { /* ignore */ }
           }
         });
       });
 
       // POST /api/yue2/fusion -> Upgrade 5: Agent-Callable Multi-Pass Beat-Locked DJ Fusion Engine
       server.middlewares.use("/api/yue2/fusion", (req: IncomingMessage, res: ServerResponse) => {
-        res.setHeader("Access-Control-Allow-Origin", "*");
+        if (!checkOptionalOrigin(req, res)) return;
         res.setHeader("Access-Control-Allow-Headers", "Content-Type");
         res.setHeader("Access-Control-Allow-Methods", "POST,OPTIONS");
         if (req.method === "OPTIONS") {
@@ -718,7 +826,7 @@ function yue2BridgePlugin(): Plugin {
         }
         const chunks: Buffer[] = [];
         req.on("data", (c: Buffer) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
-        req.on("end", () => {
+        req.on("end", async () => {
           try {
             const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}") as {
               slug?: string;
@@ -737,6 +845,11 @@ function yue2BridgePlugin(): Plugin {
             }
             const slug = sanitizeSlug(body.slug ?? `fusion-${Date.now()}`);
             const outDir = body.outputDir ? resolve(body.outputDir) : resolve(getYue2SamplesDir(), "fusion", slug);
+            if (body.outputDir && !isPathInside(process.cwd(), outDir) && !isPathInside(YUE2_ROOT, outDir)) {
+              res.writeHead(400, { "Content-Type": "application/json" });
+              res.end(JSON.stringify({ ok: false, error: "outputDir must be inside project folder or YUE2_ROOT" }));
+              return;
+            }
             mkdirSync(outDir, { recursive: true });
             const recipePath = resolve(outDir, `${slug}.recipe.json`);
             writeFileSync(
@@ -757,12 +870,13 @@ function yue2BridgePlugin(): Plugin {
               )
             );
             const scriptPath = resolve(process.cwd(), "scripts", "dj-fusion.py");
-            const proc = spawnSync("python", [scriptPath, recipePath], {
-              encoding: "utf8",
-              timeout: 900_000,
-              maxBuffer: 20 * 1024 * 1024,
-            });
-            if (proc.status !== 0) {
+            const proc = await runChildProcess(
+              "python",
+              [scriptPath, recipePath],
+              900_000,
+              20 * 1024 * 1024
+            );
+            if (proc.timedOut || proc.status !== 0) {
               res.writeHead(500, { "Content-Type": "application/json" });
               res.end(JSON.stringify({ ok: false, error: proc.stderr || proc.stdout || "dj-fusion failed" }));
               return;
@@ -797,7 +911,7 @@ function yue2BridgePlugin(): Plugin {
 
       // ALL /api/yue2/proxy/* -> transparent local proxy to YuE2-Studio Axum API (127.0.0.1:8791)
       server.middlewares.use("/api/yue2/proxy", (req: IncomingMessage, res: ServerResponse) => {
-        res.setHeader("Access-Control-Allow-Origin", "*");
+        if (!checkOptionalOrigin(req, res)) return;
         res.setHeader("Access-Control-Allow-Headers", "Content-Type");
         res.setHeader("Access-Control-Allow-Methods", "GET,POST,PUT,DELETE,OPTIONS");
         if (req.method === "OPTIONS") {
@@ -854,11 +968,47 @@ function resolveClaudeBinary(): string | null {
   ].filter((v): v is string => Boolean(v));
 
   for (const candidate of candidates) {
-    if (candidate === "claude" || existsSync(candidate)) {
+    if (candidate === "claude") {
+      if (process.platform === "win32") {
+        try {
+          const whereRes = spawnSync("where.exe", ["claude"], {
+            encoding: "utf8",
+            timeout: 2000,
+            windowsHide: true,
+          });
+          if (whereRes.status === 0 && whereRes.stdout) {
+            const lines = whereRes.stdout
+              .split(/\r?\n/)
+              .map((l) => l.trim())
+              .filter(Boolean);
+            const exeLine = lines.find((l) => /\.exe$/i.test(l) && existsSync(l));
+            if (exeLine) return exeLine;
+            for (const line of lines) {
+              if (/\.cmd$/i.test(line)) {
+                const siblingExe = resolve(dirname(line), "claude.exe");
+                if (existsSync(siblingExe)) return siblingExe;
+              }
+            }
+          }
+        } catch {
+          // fall through to bare "claude"
+        }
+      }
+      return candidate;
+    }
+    if (existsSync(candidate)) {
       return candidate;
     }
   }
   return null;
+}
+
+function buildClaudeEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  delete env.ANTHROPIC_API_KEY;
+  delete env.ANTHROPIC_AUTH_TOKEN;
+  delete env.ANTHROPIC_BASE_URL;
+  return env;
 }
 
 function resolveAgyBinary(): string | null {
@@ -950,24 +1100,42 @@ function getAllowedOriginsEnv(): Set<string> {
   return new Set(raw.split(",").map((s) => s.trim()).filter(Boolean));
 }
 
+function isTrustedOriginHeader(origin: string, lanMode: boolean): boolean {
+  const extraAllowed = getAllowedOriginsEnv();
+  if (extraAllowed.has(origin)) return true;
+  try {
+    const parsed = new URL(origin);
+    return (
+      (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+      isTrustedHost(parsed.hostname, lanMode)
+    );
+  } catch {
+    return false;
+  }
+}
+
+function checkOptionalOrigin(req: IncomingMessage, res: ServerResponse): boolean {
+  const origin = typeof req.headers.origin === "string" ? req.headers.origin.trim() : "";
+  if (!origin) {
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    return true;
+  }
+  if (!isTrustedOriginHeader(origin, isLanModeEnabled())) {
+    res.writeHead(403, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ ok: false, error: "Forbidden origin" }));
+    return false;
+  }
+  res.setHeader("Access-Control-Allow-Origin", origin);
+  res.setHeader("Vary", "Origin");
+  return true;
+}
+
 function checkClaudeOrigin(req: IncomingMessage, res: ServerResponse): boolean {
   const lanMode = isLanModeEnabled();
   const origin = typeof req.headers.origin === "string" ? req.headers.origin.trim() : "";
-  const extraAllowed = getAllowedOriginsEnv();
 
   if (origin) {
-    let allowed = extraAllowed.has(origin);
-    if (!allowed) {
-      try {
-        const parsed = new URL(origin);
-        if ((parsed.protocol === "http:" || parsed.protocol === "https:") && isTrustedHost(parsed.hostname, lanMode)) {
-          allowed = true;
-        }
-      } catch {
-        allowed = false;
-      }
-    }
-    if (!allowed) {
+    if (!isTrustedOriginHeader(origin, lanMode)) {
       res.writeHead(403, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ ok: false, error: "Forbidden origin for Claude bridge" }));
       return false;
@@ -979,7 +1147,7 @@ function checkClaudeOrigin(req: IncomingMessage, res: ServerResponse): boolean {
 
   const hostHeader = typeof req.headers.host === "string" ? req.headers.host : "";
   const hostname = stripPort(hostHeader);
-  if (hostname && !isTrustedHost(hostname, lanMode)) {
+  if (!hostname || !isTrustedHost(hostname, lanMode)) {
     res.writeHead(403, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ ok: false, error: "Forbidden host for Claude bridge" }));
     return false;
@@ -1050,6 +1218,7 @@ class PersistentClaudeWorker {
       "--system-prompt", systemPrompt,
     ];
     const child = spawn(binary, args, {
+      env: buildClaudeEnv(),
       shell: process.platform === "win32" && binary === "claude",
       stdio: ["pipe", "pipe", "pipe"],
     });
@@ -1139,6 +1308,7 @@ function runOneShotClaude(
       "--effort", "low",
     ];
     const child = spawn(binary, args, {
+      env: buildClaudeEnv(),
       shell: process.platform === "win32" && binary === "claude",
       stdio: ["pipe", "pipe", "pipe"],
     });
