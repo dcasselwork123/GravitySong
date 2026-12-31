@@ -372,7 +372,13 @@
           if (!listenAudio) return;
           listenAudio.muted = false;
           listenAudio.srcObject = new MediaStream();
-          listenAudio.play().catch(function() {});
+          try {
+            var primingPromise = listenAudio.play();
+            if (primingPromise) primingPromise.catch(function() {
+              // Priming rejection expected on empty stream; reset element to clean state
+              listenAudio.pause();
+            });
+          } catch(e) {}
         }
 
         function resumeAudio() {
@@ -478,9 +484,15 @@
                     listenStatus.textContent = "● Live";
                   }
                 }).catch(function () {
+                  if (currentPc !== listenPc) return; // stale session, discard
                   audioPlayBlocked = true;
                   if (listenStatus) listenStatus.textContent = "Tap here to hear audio";
                 });
+              }
+              // Re-set video srcObject if already attached so the stream includes the audio track for AirPlay
+              if (listenVideo && listenVideo.srcObject) {
+                listenVideo.srcObject = currentListenStream;
+                listenVideo.muted = true;
               }
             } else if (track.kind === "video") {
               // Muted visual preview; AirPlay unmutes via event handler below

@@ -33,6 +33,8 @@ const STREAM_W = 1280;
 const STREAM_H = 720;
 const STREAM_FPS = 30;
 const FRAME_INTERVAL_MS = 1000 / STREAM_FPS;
+const BG_FPS = 15;
+const BG_INTERVAL_MS = Math.round(1000 / BG_FPS);
 const MAX_VIDEO_BITRATE = 2_500_000;
 
 function boostOpusStereoSdp(sdp: string): string {
@@ -102,6 +104,7 @@ export function createTvBroadcaster(opts: {
   let lastDrawMs = 0;
   let statsTimer: number | null = null;
   let hiddenFrameTimer: number | null = null;
+  let bgWorker: Worker | null = null;
   let sse: EventSource | null = null;
   let pc: RTCPeerConnection | null = null;
   let pendingTvIce: RTCIceCandidateInit[] = [];
@@ -488,11 +491,25 @@ export function createTvBroadcaster(opts: {
       window.clearInterval(hiddenFrameTimer);
       hiddenFrameTimer = null;
     }
+    if (bgWorker !== null) {
+      bgWorker.terminate();
+      bgWorker = null;
+    }
   }
 
   function startHiddenTimer(): void {
-    if (hiddenFrameTimer !== null || !active) return;
-    hiddenFrameTimer = window.setInterval(renderCompositeFrame, FRAME_INTERVAL_MS);
+    if (hiddenFrameTimer !== null || bgWorker !== null || !active) return;
+    try {
+      const src = `var t=null;self.onmessage=function(e){if(e.data==="start"){clearInterval(t);t=setInterval(function(){self.postMessage("tick")},${BG_INTERVAL_MS})}else{clearInterval(t)}};`;
+      const url = URL.createObjectURL(new Blob([src], { type: "text/javascript" }));
+      const w = new Worker(url);
+      URL.revokeObjectURL(url);
+      bgWorker = w;
+      w.onmessage = () => { renderCompositeFrame(); };
+      w.postMessage("start");
+    } catch {
+      hiddenFrameTimer = window.setInterval(renderCompositeFrame, BG_INTERVAL_MS);
+    }
   }
 
   function onVisibilityChange(): void {
@@ -505,6 +522,7 @@ export function createTvBroadcaster(opts: {
 
   function renderCompositeFrame(nowMs = performance.now()): void {
     if (!active || !ctx2d) return;
+    cancelAnimationFrame(rafId);
     rafId = requestAnimationFrame(renderCompositeFrame);
 
     if (nowMs - lastDrawMs < FRAME_INTERVAL_MS - 1.5) return;
@@ -964,6 +982,9 @@ export function createTvBroadcaster(opts: {
       sse = null;
       pc?.close();
       pc = null;
+      if (connectedListeners.size > 0) {
+        opts.onPhoneListenerChange?.(0);
+      }
       listenerPeers.forEach((lp) => lp.pc.close());
       listenerPeers.clear();
       listenerGraceTimers.forEach((id) => window.clearTimeout(id));

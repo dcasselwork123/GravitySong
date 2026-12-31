@@ -88,6 +88,7 @@ let masterBusInstalled = false;
 let activeBus: MasterBus | null = null;
 let originalConnect: RawConnectFn | null = null;
 const busListeners = new Set<(stream: MediaStream) => void>();
+let desiredLocalMuted = false;
 
 function createBusOnContext(ctx: AudioContext, orig: RawConnectFn): MasterBus | null {
   if (ctx.state === "closed") return null;
@@ -122,7 +123,7 @@ function createBusOnContext(ctx: AudioContext, orig: RawConnectFn): MasterBus | 
 
   // Dedicated gain for local speaker output — muted when a phone listener is active
   const localOutputGain = ctx.createGain();
-  localOutputGain.gain.value = 1.0;
+  localOutputGain.gain.value = desiredLocalMuted ? 0 : 1.0;
 
   const streamDest = ctx.createMediaStreamDestination();
 
@@ -574,10 +575,13 @@ export function createLiveAudioEngine(): LiveAudioEngine {
   }
 
   function setLocalOutputMuted(muted: boolean): void {
+    desiredLocalMuted = muted;
     if (!activeBus) return;
-    const now = activeBus.ctx.currentTime;
-    activeBus.localOutputGain.gain.cancelScheduledValues(now);
-    activeBus.localOutputGain.gain.setTargetAtTime(muted ? 0.0 : 1.0, now, 0.08);
+    const { ctx, localOutputGain } = activeBus;
+    const now = ctx.currentTime;
+    localOutputGain.gain.cancelScheduledValues(now);
+    localOutputGain.gain.setValueAtTime(localOutputGain.gain.value, now);
+    localOutputGain.gain.linearRampToValueAtTime(muted ? 0 : 1, now + 0.015);
   }
 
   function setMasterVolume(vol: number): void {
