@@ -47,13 +47,23 @@ function isSceneArchetype(value: unknown): value is SceneArchetype {
   );
 }
 
-/** Strips accidental markdown fences from LLM-generated JS code. */
+/** Rewrites unavailable sample names to loaded equivalents, only inside s("...")/sound("...") string args. */
+function fixSampleAliases(code: string): string {
+  return code.replace(/(\b(?:s|sound)\s*\(\s*)(["'`])([\s\S]*?)\2/g, (_m, prefix: string, q: string, inner: string) => {
+    const fixed = inner.replace(/\boh\b/g, "808oh").replace(/\brim\b/g, "rs");
+    return `${prefix}${q}${fixed}${q}`;
+  });
+}
+
+/** Strips accidental markdown fences from LLM-generated JS code, and fixes sample aliases. */
 export function sanitizeLiveCode(raw: string): string {
-  return raw
-    .trim()
-    .replace(/^```[a-zA-Z0-9_-]*\s*/u, "")
-    .replace(/\s*```$/u, "")
-    .trim();
+  return fixSampleAliases(
+    raw
+      .trim()
+      .replace(/^```[a-zA-Z0-9_-]*\s*/u, "")
+      .replace(/\s*```$/u, "")
+      .trim()
+  );
 }
 
 export const sanitizeStrudelCode = sanitizeLiveCode;

@@ -218,6 +218,84 @@ describe("applyComposerActions", () => {
   });
 });
 
+describe("applyComposerActions — bare mini-notation wrapping", () => {
+  it("wraps a bare mini-notation pattern in s()", () => {
+    const actions: ComposerAction[] = [
+      { action: "add_track", track: "drums", pattern: "bd*4, ~ sd ~ sd, [~ hh]*4" },
+    ];
+    const { newRig } = applyComposerActions(actions, state, defaultRig());
+    const pat = newRig.tracks["drums"] ?? "";
+    expect(pat).toMatch(/^s\("/);
+    expect(pat).toContain("bd*4, ~ sd ~ sd, [~ hh]*4");
+  });
+
+  it("leaves an already-valid Strudel expression untouched", () => {
+    const expr = `s("bd*4").gain(0.9)`;
+    const actions: ComposerAction[] = [
+      { action: "add_track", track: "drums", pattern: expr },
+    ];
+    const { newRig } = applyComposerActions(actions, state, defaultRig());
+    expect(newRig.tracks["drums"]).toBe(expr);
+  });
+
+  it("compiles wrapped pattern into valid-looking Strudel stack code", () => {
+    const actions: ComposerAction[] = [
+      { action: "add_track", track: "drums", pattern: "bd*4" },
+      { action: "set_tempo", bpm: 120 },
+    ];
+    const { response } = applyComposerActions(actions, state, defaultRig());
+    expect(response.strudelCode).toContain(`s("bd*4")`);
+    expect(response.strudelCode).toContain("stack(");
+  });
+});
+
+describe("applyComposerActions — drum track detection", () => {
+  it("produces a bd pattern for track 'kick' with patch 'sine' (not a chord stab)", () => {
+    const actions: ComposerAction[] = [
+      { action: "add_track", track: "kick", patch: "sine" },
+    ];
+    const { newRig } = applyComposerActions(actions, state, defaultRig());
+    const pat = newRig.tracks["kick"] ?? "";
+    expect(pat).toMatch(/s\("bd\*4"\)/);
+    expect(pat).not.toContain("note(");
+  });
+
+  it("produces a snare pattern for track 'snare' with patch 'tambourine'", () => {
+    const actions: ComposerAction[] = [
+      { action: "add_track", track: "snare", patch: "tambourine" },
+    ];
+    const { newRig } = applyComposerActions(actions, state, defaultRig());
+    const pat = newRig.tracks["snare"] ?? "";
+    expect(pat).toContain("sd");
+  });
+
+  it("produces a hats pattern for track 'hats' with patch 'shaker'", () => {
+    const actions: ComposerAction[] = [
+      { action: "add_track", track: "hats", patch: "shaker" },
+    ];
+    const { newRig } = applyComposerActions(actions, state, defaultRig());
+    const pat = newRig.tracks["hats"] ?? "";
+    expect(pat).toMatch(/s\("hh\*8"\)/);
+  });
+
+  it("produces a drum pattern when patch itself is a drum sound (bd)", () => {
+    const actions: ComposerAction[] = [
+      { action: "add_track", track: "beat", patch: "bd" },
+    ];
+    const { newRig } = applyComposerActions(actions, state, defaultRig());
+    const pat = newRig.tracks["beat"] ?? "";
+    expect(pat).toMatch(/s\("bd/);
+  });
+
+  it("applies swing effect to drum pattern when requested", () => {
+    const actions: ComposerAction[] = [
+      { action: "add_track", track: "drums", patch: "bd", effects: ["swing"] },
+    ];
+    const { newRig } = applyComposerActions(actions, state, defaultRig());
+    expect(newRig.tracks["drums"]).toContain(".swing(4)");
+  });
+});
+
 describe("COMPACT_ACTION_SYSTEM_PROMPT", () => {
   it("is under 1.3 KB", () => {
     expect(COMPACT_ACTION_SYSTEM_PROMPT.length).toBeLessThan(1300);

@@ -92,3 +92,36 @@ describe("Infinite-genre SessionState reducer", () => {
     expect(estimateUsageUsd(1_000_000, 500_000, 500_000)).toBeCloseTo(5.0, 5);
   });
 });
+
+describe("sanitizeLiveCode — sample alias rewriting", () => {
+  it("rewrites oh to 808oh inside s() string args", () => {
+    expect(sanitizeStrudelCode(`s("[~ oh]*4").gain(0.45)`)).toBe(`s("[~ 808oh]*4").gain(0.45)`);
+  });
+
+  it("rewrites rim to rs inside s() string args", () => {
+    expect(sanitizeStrudelCode(`s("~ ~ rim ~ ~ rim ~ ~")`)).toBe(`s("~ ~ rs ~ ~ rs ~ ~")`);
+  });
+
+  it("does NOT rewrite oh or rim outside sound strings", () => {
+    const code = `const oh = 1; const rim = 2;`;
+    expect(sanitizeStrudelCode(code)).toBe(code);
+  });
+
+  it("does NOT rewrite 808oh (already correct)", () => {
+    const code = `s("~ 808oh ~ 808oh").gain(0.45)`;
+    expect(sanitizeStrudelCode(code)).toBe(code);
+  });
+
+  it("rewrites oh and rim in sound() calls too", () => {
+    expect(sanitizeStrudelCode(`sound("oh rim bd")`)).toBe(`sound("808oh rs bd")`);
+  });
+
+  it("handles multiple s() calls in one code block", () => {
+    const code = `stack(\n  s("bd*4"),\n  s("~ oh ~ oh"),\n  s("~ ~ rim ~")\n)`;
+    const result = sanitizeStrudelCode(code);
+    expect(result).toContain("808oh");
+    expect(result).toContain("rs");
+    expect(result).not.toMatch(/\boh\b/);
+    expect(result).not.toMatch(/\brim\b/);
+  });
+});

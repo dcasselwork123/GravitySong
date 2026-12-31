@@ -91,7 +91,7 @@ const GENRE_PRESETS: Record<string, GenrePreset> = {
       tracks: {
         drums: `s("bd*4").gain(0.9)`,
         snare: `s("~ cp ~ cp").gain(0.7).room(0.35)`,
-        hats: `s("[~ oh]*4").gain(0.45)`,
+        hats: `s("[~ 808oh]*4").gain(0.45)`,
         bass: `note("a1 ~ a2 ~ g1 ~ e2 g2").s("sawtooth").lpf(420).decay(0.22).sustain(0.3).gain(0.68)`,
         chords: `note("<[a3,c4,e4,g4,b4] [f3,a3,c4,e4] [d3,f3,a3,c4] [e3,g3,b3,d4]>").s("triangle").struct("x ~ ~ x ~ ~ x ~").lpf(1500).room(0.55).delay(0.35).gain(0.44)`,
       },
@@ -134,7 +134,7 @@ const GENRE_PRESETS: Record<string, GenrePreset> = {
       archetype: "velvet_lounge",
       tracks: {
         drums: `s("bd ~ ~ bd ~ ~ bd ~").gain(0.88)`,
-        snare: `s("~ ~ rim ~ ~ rim ~ ~").gain(0.75).swing(4)`,
+        snare: `s("~ ~ rs ~ ~ rs ~ ~").gain(0.75).swing(4)`,
         hats: `s("hh*8").gain(0.35).swing(4)`,
         bass: `note("g2 ~ ~ g2 ~ d2 ~ f2").s("sine").decay(0.25).sustain(0.3).gain(0.75)`,
         chords: `note("<[g3,bb3,d4,f4] [eb3,g3,bb3,d4] [c3,eb3,g3,bb3] [d3,f3,a3,c4]>").s("triangle").struct("x ~ ~ x ~ x ~ ~").lpf(1900).room(0.4).gain(0.44)`,
@@ -223,6 +223,47 @@ function tambourinePattern(): string {
   return `s("perc*8").swing(4).gain(0.42).delay(0.12)`;
 }
 
+// ─── Drum helpers ─────────────────────────────────────────────────────────────
+
+const DRUM_TRACK_RE = /^(?:drums?|kick|bd|snare|sd|hi.?hats?|hats?|hihat|hh|808oh|open.?hat|oh|clap|cp|perc|rim|rs|toms?)$/i;
+const DRUM_PATCH_RE = /^(?:bd|sd|hh|cp|808oh|oh|rim|rs|perc|tabla)$/i;
+
+function isDrumTrack(track: string): boolean {
+  return DRUM_TRACK_RE.test(track.trim());
+}
+
+function isDrumPatch(patch: string): boolean {
+  return DRUM_PATCH_RE.test(patch.trim());
+}
+
+function buildDrumPattern(track: string, patch: string, effects: string[] | undefined): string {
+  const t = `${track} ${patch}`.toLowerCase();
+  let base: string;
+  if (/\bkick\b|\bbd\b/.test(t)) base = `s("bd*4").gain(0.9)`;
+  else if (/\bsnare\b|\bsd\b/.test(t)) base = `s("~ sd ~ sd").gain(0.75)`;
+  else if (/\bhi.?hat\b|\bhats?\b|\bhh\b/.test(t)) base = `s("hh*8").gain(0.5)`;
+  else if (/\bopen.?hat\b|\b808oh\b|\boh\b/.test(t)) base = `s("~ 808oh ~ 808oh").gain(0.45)`;
+  else if (/\bclap\b|\bcp\b/.test(t)) base = `s("~ cp ~ cp").gain(0.6)`;
+  else if (/\brim\b|\brs\b/.test(t)) base = `s("~ rs ~ rs").gain(0.55)`;
+  else if (/\bperc\b/.test(t)) base = `s("perc*8").gain(0.42)`;
+  else base = `s("bd*4").gain(0.9)`;
+  const fx = effects ?? [];
+  if (fx.includes("swing")) base += ".swing(4)";
+  if (fx.includes("reverb")) base += ".room(0.35)";
+  if (fx.includes("delay")) base += ".delay(0.2)";
+  return base;
+}
+
+// Detect whether a pattern string is already a Strudel expression vs bare mini-notation
+const STRUDEL_EXPR_RE = /^(?:s|sound|note|n|stack|setcpm|arrange)\s*\(|\.(?:gain|room|delay|lpf|hpf|swing|pan|every|struct|speed)\s*\(/;
+
+function normalizeTrackPattern(_track: string, pattern: string): string {
+  const trimmed = pattern.trim();
+  if (STRUDEL_EXPR_RE.test(trimmed)) return trimmed;
+  // Bare mini-notation: wrap in s("...") — commas inside are valid parallel layers
+  return `s("${trimmed.replace(/"/g, '\\"')}")`;
+}
+
 function organPattern(chords: string[], octave = 3): string {
   const voicing = chordsToStrudelPattern(chords, octave);
   return `${voicing}.s("triangle").struct("x ~ x ~").lpf(2200).lpq(2).room(0.6).delay(0.25).gain(0.42)`;
@@ -244,7 +285,7 @@ function drumsPattern(): string {
 }
 
 function hatsPattern(): string {
-  return `s("[~ oh]*4").gain(0.48).swing(4)`;
+  return `s("[~ 808oh]*4").gain(0.48).swing(4)`;
 }
 
 // ─── tryLocalFastCommand ──────────────────────────────────────────────────────
@@ -528,7 +569,10 @@ export function applyComposerActions(
         break;
       }
       case "add_track": {
-        const pattern = act.pattern ?? buildInstrumentPattern(act.track, act.patch ?? "sawtooth", act.effects, r);
+        const rawPat = act.pattern;
+        const pattern = rawPat
+          ? normalizeTrackPattern(act.track, rawPat)
+          : buildInstrumentPattern(act.track, act.patch ?? "sawtooth", act.effects, r);
         r.tracks[act.track] = pattern;
         intentParts.push(`+${act.track}`);
         break;
@@ -614,6 +658,10 @@ function buildInstrumentPattern(
   effects: string[] | undefined,
   rig: StudioRig
 ): string {
+  if (isDrumTrack(track) || isDrumPatch(patch)) {
+    return buildDrumPattern(track, patch, effects);
+  }
+
   const fx = effects ?? [];
   let base: string;
 
@@ -654,10 +702,9 @@ function buildInstrumentPattern(
   if (fx.includes("swing")) base += ".swing(4)";
   if (fx.includes("distortion")) base += ".distort(0.4)";
 
-  void track;
   return base;
 }
 
 // ─── COMPACT_ACTION_SYSTEM_PROMPT ─────────────────────────────────────────────
 
-export const COMPACT_ACTION_SYSTEM_PROMPT = "Live music studio JSON controller. Return ONLY: {\"actions\":[...],\"summary\":\"short\"}\nActions: set_style(style,bpm?,key?), set_progression(chords[],bars?), set_instrument(track,patch,effects?[]), add_track(track,patch?,pattern?,effects?[]), remove_track(track), set_tempo(bpm?,delta?), set_key(key), set_visuals(archetype?,palette?,intensity?,bloom?,cameraSpeed?), transcribe_hum(track?,notes[],patch?), fallback_full_code(reason?)\nPatches: sawtooth triangle square sine supersaw organ rhodes piano guitar bass pad sax tambourine shaker\nEffects: leslie phaser reverb delay lpf swing distortion\nArchetypes: disco_ball neon_tunnel liquid_horizon cosmic_nebula wireframe_grid velvet_lounge\nUse fallback_full_code ONLY for custom 3D Three.js geometry, full multi-section songs, or custom Strudel syntax actions cannot express.\nExample: {\"actions\":[{\"action\":\"add_track\",\"track\":\"tambourine\",\"patch\":\"tambourine\",\"effects\":[\"swing\"]}],\"summary\":\"Added tambourine\"}";
+export const COMPACT_ACTION_SYSTEM_PROMPT = "Live music studio JSON controller. Return ONLY: {\"actions\":[...],\"summary\":\"short\"}\nActions: set_style(style,bpm?,key?), set_progression(chords[],bars?), set_instrument(track,patch,effects?[]), add_track(track,patch?,pattern?,effects?[]), remove_track(track), set_tempo(bpm?,delta?), set_key(key), set_visuals(archetype?,palette?,intensity?,bloom?,cameraSpeed?), transcribe_hum(track?,notes[],patch?), fallback_full_code(reason?)\nPatches: sawtooth triangle square sine supersaw organ rhodes piano guitar bass pad sax tambourine shaker\nEffects: leslie phaser reverb delay lpf swing distortion\nArchetypes: disco_ball neon_tunnel liquid_horizon cosmic_nebula wireframe_grid velvet_lounge\nUse fallback_full_code ONLY for custom 3D Three.js geometry, full multi-section songs, or custom Strudel syntax actions cannot express.\nDrum add_track: set pattern to full Strudel expr: s(\"bd*4\") kick, s(\"~ sd ~ sd\") snare, s(\"hh*8\") hats, s(\"~ cp ~ cp\") clap. Use 808oh not oh, rs not rim.\nExample: {\"actions\":[{\"action\":\"add_track\",\"track\":\"tambourine\",\"patch\":\"tambourine\",\"effects\":[\"swing\"]}],\"summary\":\"Added tambourine\"}";
