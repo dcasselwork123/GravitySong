@@ -1,6 +1,11 @@
 import type { RecordedInstrument } from "../composer/recordedTracks";
 import type { TvOverlayMode } from "../stream/tvBroadcaster";
 import type { SessionState, StreamEvent, UsageStats } from "../types/session";
+import {
+  formatQualityButtonLabel,
+  type QualityTier,
+  type VisualQualityMode,
+} from "../visuals/quality";
 
 export type HudViewMode = "stream" | "code" | "split";
 
@@ -36,6 +41,7 @@ export interface HudCallbacks {
   onStopAudio: () => void;
   onSubmitText: (text: string) => void;
   onToggleBackend: () => void;
+  onCycleVisualQuality: () => void;
   onSaveSettings: (settings: {
     apiKey: string;
     model: string;
@@ -77,6 +83,11 @@ export interface HudController {
   setBackendState(
     backend: "claude" | "antigravity",
     agy?: { available: boolean; quotaPct?: number }
+  ): void;
+  setVisualQualityState(
+    mode: VisualQualityMode,
+    activeTier: QualityTier,
+    fps?: number
   ): void;
 }
 
@@ -137,6 +148,7 @@ function formatStreamEntry(ev: StreamEvent): string {
 
 export function createHudController(): HudController {
   let viewMode: HudViewMode = "stream";
+  let panelCollapsed = false;
   const events: StreamEvent[] = [];
 
   let ribbonEl: HTMLElement | null = null;
@@ -149,6 +161,8 @@ export function createHudController(): HudController {
   let couchBtnEl: HTMLButtonElement | null = null;
   let pttBtnEl: HTMLButtonElement | null = null;
   let backendBtnEl: HTMLButtonElement | null = null;
+  let qualityBtnEl: HTMLButtonElement | null = null;
+  let collapseBtnEl: HTMLButtonElement | null = null;
   let micFillEl: HTMLElement | null = null;
   let statusEl: HTMLElement | null = null;
   let drawerEl: HTMLElement | null = null;
@@ -169,8 +183,13 @@ export function createHudController(): HudController {
   function applyViewMode(): void {
     if (!mainEl || !streamPanelEl || !codePanelEl) return;
     mainEl.classList.toggle("split", viewMode === "split");
+    mainEl.classList.toggle("collapsed", panelCollapsed);
     streamPanelEl.style.display = viewMode === "code" ? "none" : "block";
     codePanelEl.style.display = viewMode === "stream" ? "none" : "block";
+    if (collapseBtnEl) {
+      collapseBtnEl.textContent = panelCollapsed ? "Show Panel" : "Hide Panel";
+      collapseBtnEl.classList.toggle("active", panelCollapsed);
+    }
   }
 
   return {
@@ -199,6 +218,8 @@ export function createHudController(): HudController {
               <button class="btn btn-tab" data-view="code">LIVE_CODE</button>
               <button class="btn btn-tab" data-view="split">SPLIT</button>
             </div>
+            <button class="btn btn-collapse" id="btn-hud-collapse" title="Collapse or expand transcript/code overlay so the 3D visualizer takes center stage">Hide Panel</button>
+            <button class="btn btn-quality" id="btn-visual-quality" title="Cycle 3D Graphics Quality (Auto -> High -> Medium -> Low)">GFX: Auto (High)</button>
             <button class="btn" id="btn-undo" title="Undo Groove (Previous Scene)" disabled>Undo</button>
             <button class="btn" id="btn-redo" title="Redo Groove" disabled>Redo</button>
             <button class="btn" id="btn-fav" title="Bookmark Current Groove & 3D World">★ Save</button>
@@ -359,6 +380,8 @@ export function createHudController(): HudController {
       couchBtnEl = root.querySelector("#btn-couch");
       pttBtnEl = root.querySelector("#btn-ptt");
       backendBtnEl = root.querySelector("#btn-backend");
+      qualityBtnEl = root.querySelector("#btn-visual-quality");
+      collapseBtnEl = root.querySelector("#btn-hud-collapse");
       micFillEl = root.querySelector("#mic-fill");
       statusEl = root.querySelector("#hud-status");
       drawerEl = root.querySelector("#hud-drawer");
@@ -381,10 +404,20 @@ export function createHudController(): HudController {
           const next = btn.dataset.view as HudViewMode | undefined;
           if (!next) return;
           viewMode = next;
+          panelCollapsed = false;
           root.querySelectorAll(".btn-tab[data-view]").forEach((b) => b.classList.remove("active"));
           btn.classList.add("active");
           applyViewMode();
         });
+      });
+
+      collapseBtnEl?.addEventListener("click", () => {
+        panelCollapsed = !panelCollapsed;
+        applyViewMode();
+      });
+
+      qualityBtnEl?.addEventListener("click", () => {
+        callbacks.onCycleVisualQuality();
       });
 
       // TV overlay mode switcher
@@ -686,6 +719,13 @@ export function createHudController(): HudController {
         backendBtnEl.title =
           "AI backend: Claude Code ($0 API cost). Click to switch to Antigravity.";
       }
+    },
+
+    setVisualQualityState(mode, activeTier, fps) {
+      if (!qualityBtnEl) return;
+      qualityBtnEl.textContent = formatQualityButtonLabel(mode, activeTier);
+      const fpsPart = typeof fps === "number" && fps > 0 ? ` · ~${fps} FPS` : "";
+      qualityBtnEl.title = `3D Graphics Quality: ${mode.toUpperCase()} (active: ${activeTier}${fpsPart}). Click to cycle Auto → High → Medium → Low.`;
     },
   };
 }

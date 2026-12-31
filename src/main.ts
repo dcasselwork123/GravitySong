@@ -49,6 +49,7 @@ import {
 } from "./state/reducer";
 import type { GeminiLiveCodeResponse, SessionState } from "./types/session";
 import { createHudController, type SavedFavorite, type TakePickerChoice } from "./ui/hud";
+import { cycleVisualQualityMode } from "./visuals/quality";
 import { createStageController } from "./visuals/stage";
 import {
   createTvBroadcaster,
@@ -598,6 +599,9 @@ const tvBroadcaster = createTvBroadcaster({
     hud.setPhoneMuteState(muted);
     tvBroadcaster.setPcMuted(muted);
     tvBroadcaster.broadcastRemoteState();
+  },
+  onBroadcastStateChange: (live) => {
+    stage.setBroadcastActive(live || tvManuallyStarted);
   },
 });
 audio.onBroadcastAudioStreamChange((nextStream) => {
@@ -1700,11 +1704,13 @@ hud.mount(hudRoot, settings, {
       tvBroadcaster.stop(); // closes TV peer only; signaling (SSE) stays alive
       tvManuallyStarted = false;
       hud.setTvBroadcastState(false);
+      stage.setBroadcastActive(false);
     } else {
       void audio.init().then(() => {
         tvBroadcaster.start(); // idempotent — signaling already running
         tvManuallyStarted = true;
         hud.setTvBroadcastState(true);
+        stage.setBroadcastActive(true);
       });
     }
   },
@@ -1750,6 +1756,16 @@ hud.mount(hudRoot, settings, {
       );
     }
     refreshUsageHud();
+  },
+  onCycleVisualQuality: () => {
+    const current = stage.getQualityStats().mode;
+    const next = cycleVisualQualityMode(current);
+    stage.setQualityMode(next);
+    const stats = stage.getQualityStats();
+    hud.setVisualQualityState(stats.mode, stats.activeTier, stats.fps);
+    hud.setStatus(
+      `3D Graphics Quality set to ${stats.mode.toUpperCase()} (active: ${stats.activeTier})`
+    );
   },
   onToggleCouchMode: () => {
     if (!isUsingPaidGemini() && speechSupported) {
@@ -1872,6 +1888,10 @@ hud.mount(hudRoot, settings, {
 });
 
 hud.setBackendState(aiBackend, agyCli);
+{
+  const initialGfx = stage.getQualityStats();
+  hud.setVisualQualityState(initialGfx.mode, initialGfx.activeTier, initialGfx.fps);
+}
 hud.renderFavorites(favorites);
 syncHistoryHud();
 
@@ -1969,9 +1989,20 @@ let lastBeatIdx = -1;
 let lastPlayingFlag = false;
 let lastRecSec = -1;
 let lastVocalRecSec = -1;
-function meterLoop(): void {
+let lastGfxKey = "";
+let lastGfxCheckMs = 0;
+function meterLoop(nowMs = performance.now()): void {
   const snap = audio.getMeterSnapshot();
   stage.setAudioMeter(snap);
+  if (nowMs - lastGfxCheckMs > 500) {
+    lastGfxCheckMs = nowMs;
+    const q = stage.getQualityStats();
+    const key = `${q.mode}:${q.activeTier}`;
+    if (key !== lastGfxKey) {
+      lastGfxKey = key;
+      hud.setVisualQualityState(q.mode, q.activeTier, q.fps);
+    }
+  }
   if (snap.beatIndex !== lastBeatIdx || snap.isPlaying !== lastPlayingFlag) {
     lastBeatIdx = snap.beatIndex;
     lastPlayingFlag = snap.isPlaying;
