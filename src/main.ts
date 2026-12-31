@@ -1,6 +1,11 @@
 import "./style.css";
 import { createLiveAudioEngine } from "./audio/engine";
-import { createVocalRecorder } from "./audio/vocalRecorder";
+import {
+  concatChunks,
+  createVocalRecorder,
+  saveVocalTake,
+  type CapturedTake,
+} from "./audio/vocalRecorder";
 import {
   encodeStereoWav,
   exportSessionToMidi,
@@ -26,7 +31,11 @@ import { loadBackend, saveBackend, type AiBackend } from "./state/backendSelecti
 import { GEMINI_DEFAULTS, USAGE_GUARDRAILS } from "./gemini/schema";
 import { LIVE_SCENE } from "./live/scene";
 import { parseCouchConductorCommand } from "./audio/yue2Superstudio";
-import { beginCapture } from "./audio/performCapture";
+import {
+  analyzeBeatboxBuffer,
+  analyzeHumBuffer,
+  beginCapture,
+} from "./audio/performCapture";
 import { isValidPerformClip } from "./audio/clipValidator";
 import { createMidiInput } from "./audio/midiInput";
 import {
@@ -39,7 +48,7 @@ import {
   travelHistory,
 } from "./state/reducer";
 import type { GeminiLiveCodeResponse, SessionState } from "./types/session";
-import { createHudController, type SavedFavorite } from "./ui/hud";
+import { createHudController, type SavedFavorite, type TakePickerChoice } from "./ui/hud";
 import { createStageController } from "./visuals/stage";
 import {
   createTvBroadcaster,
@@ -49,10 +58,22 @@ import {
 import { createVoiceCapture, type RecordedClip } from "./voice/capture";
 import {
   applyComposerActions,
+  compileRigToStrudel,
   defaultRig,
   tryLocalFastCommand,
   type StudioRig,
 } from "./composer/actions";
+import {
+  addRecordedTrackToRig,
+  buildBeatboxTrackPattern,
+  buildInstrumentTrackPattern,
+  buildVocalTrackPattern,
+  extractMarkedRecordedTracks,
+  isRecordedInstrument,
+  preserveRecordedTracksInResponse,
+  type RecordedInstrument,
+  type RecordedTrackName,
+} from "./composer/recordedTracks";
 
 const STORAGE_KEY = "disco_live_coder_settings_v2";
 const FAVORITES_KEY = "disco_live_coder_favorites_v1";
@@ -158,14 +179,15 @@ let favorites = loadFavorites();
 let currentRig: StudioRig = defaultRig();
 
 function syncRigToCustomCode(nextState: SessionState): void {
+  const detected = extractMarkedRecordedTracks(nextState.strudelCode);
   currentRig = {
     style: nextState.genre,
     key: nextState.key,
     bpm: nextState.bpm,
     chords: currentRig.chords,
     archetype: nextState.visuals.archetype,
-    tracks: {},
-    customCode: nextState.strudelCode,
+    tracks: { ...detected },
+    customCode: nextState.strudelCode || undefined,
   };
 }
 
@@ -256,7 +278,9 @@ function handleRemoteCommand(command: RemoteCommand): void {
       break;
     }
     case "reload-live-scene": {
-      void applyResponse(latestLiveScene, "audio.swap", "gemini");
+      void applyResponse(latestLiveScene, "audio.swap", "gemini").then((ok) => {
+        if (ok) syncRigToCustomCode(state);
+      });
       break;
     }
     case "undo": {
@@ -321,6 +345,184 @@ function handleRemoteCommand(command: RemoteCommand): void {
     }
     case "export-midi": {
       handleExportMidi();
+      break;
+    }
+    case "add-recorded-vocal": {
+      const payload = typeof command.value === "object" && command.value ? command.value : null;
+      const index = typeof payload?.index === "number" ? payload.index : -1;
+      const durationSec = typeof payload?.durationSec === "number" && payload.durationSec > 0 ? payload.durationSec : 2;
+      const manifestUrl = typeof payload?.manifestUrl === "string" ? payload.manifestUrl : "/samples/vocals/strudel.json";
+      if (
+        !Number.isInteger(index) ||
+        index < 0 ||
+        !manifestUrl.startsWith("/samples/") ||
+        manifestUrl.includes("..")
+      ) {
+        hud.setStatus("Rejected invalid phone vocal take.", "warn");
+        break;
+      }
+      void (async () => {
+        try {
+          await audio.init();
+          await audio.loadSampleUrls([manifestUrl], true);
+          const { pattern, bars } = buildVocalTrackPattern(index, durationSec, state.bpm);
+          const ok = await applyRecordedLayer("vocal", pattern, {
+            summary: `Phone vocal:${index} (${bars} bar${bars === 1 ? "" : "s"})`,
+            sampleUrl: manifestUrl,
+          });
+          if (ok) {
+            tvBroadcaster.showToast(
+              `🎤 PHONE VOCAL QUEUED (${bars} BAR${bars === 1 ? "" : "S"})`,
+              `s("vocal:${index}") lands on next bar`,
+              "#f472b6"
+            );
+            tvBroadcaster.broadcastRemoteState({ lastVocal: `vocal:${index}` });
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          hud.setStatus(`Phone vocal error: ${msg}`, "error");
+        }
+      })();
+      break;
+    }
+    case "add-recorded-instrument": {
+      const payload = typeof command.value === "object" && command.value ? command.value : null;
+      const rawSound = typeof payload?.sound === "string" ? payload.sound : "synth";
+      const sound: RecordedInstrument = isRecordedInstrument(rawSound) ? rawSound : "synth";
+      if (typeof payload?.index === "number") {
+        const index = payload.index;
+        const manifestUrl = typeof payload.manifestUrl === "string" ? payload.manifestUrl : "";
+        if (
+          !Number.isInteger(index) ||
+          index < 0 ||
+          !manifestUrl.startsWith("/samples/") ||
+          manifestUrl.includes("..")
+        ) {
+          hud.setStatus("Rejected invalid phone instrument take.", "warn");
+          break;
+        }
+        void (async () => {
+          try {
+            hud.setStatus(`Analyzing phone ${sound} take...`);
+            const { samples, sampleRate } = await loadRecordedTakeMono(index, manifestUrl);
+            const clip = analyzeHumBuffer(samples, sampleRate, state.bpm, state.key);
+            const pattern = buildInstrumentTrackPattern(clip, sound);
+            if (!pattern) {
+              hud.setStatus(
+                "No melody notes detected from phone take — try humming closer to the mic.",
+                "warn"
+              );
+              return;
+            }
+            const ok = await applyRecordedLayer("melody", pattern, {
+              summary: `Phone ${sound} melody`,
+            });
+            if (ok) {
+              tvBroadcaster.showToast(
+                `🎹 PHONE ${sound.toUpperCase()} QUEUED`,
+                "Lands on next bar",
+                "#38bdf8"
+              );
+              tvBroadcaster.broadcastRemoteState();
+            }
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            hud.setStatus(`Phone instrument error: ${msg}`, "error");
+          }
+        })();
+        break;
+      }
+      const clip = typeof payload?.clip === "string" ? payload.clip : "";
+      const summary = typeof payload?.summary === "string" ? payload.summary : `${sound} melody`;
+      if (!clip || !isValidPerformClip(clip)) {
+        hud.setStatus("Rejected invalid phone instrument clip.", "warn");
+        break;
+      }
+      const pattern = buildInstrumentTrackPattern(clip, sound);
+      if (!pattern) {
+        hud.setStatus("Could not build melody from phone clip.", "warn");
+        break;
+      }
+      void applyRecordedLayer("melody", pattern, {
+        summary: `Phone ${sound} melody: ${summary}`,
+      }).then((ok) => {
+        if (ok) {
+          tvBroadcaster.showToast(
+            `🎹 PHONE ${sound.toUpperCase()} QUEUED`,
+            `${summary} (lands next bar)`,
+            "#38bdf8"
+          );
+        }
+      });
+      break;
+    }
+    case "add-recorded-drums": {
+      const payload = typeof command.value === "object" && command.value ? command.value : null;
+      if (typeof payload?.index === "number") {
+        const index = payload.index;
+        const manifestUrl = typeof payload.manifestUrl === "string" ? payload.manifestUrl : "";
+        if (
+          !Number.isInteger(index) ||
+          index < 0 ||
+          !manifestUrl.startsWith("/samples/") ||
+          manifestUrl.includes("..")
+        ) {
+          hud.setStatus("Rejected invalid phone drum take.", "warn");
+          break;
+        }
+        void (async () => {
+          try {
+            hud.setStatus("Analyzing phone drum take...");
+            const { samples, sampleRate } = await loadRecordedTakeMono(index, manifestUrl);
+            const clip = analyzeBeatboxBuffer(samples, sampleRate, state.bpm);
+            const pattern = buildBeatboxTrackPattern(clip);
+            if (!pattern) {
+              hud.setStatus(
+                "No drum hits detected from phone take — try beatboxing closer to the mic.",
+                "warn"
+              );
+              return;
+            }
+            const ok = await applyRecordedLayer("beatbox", pattern, {
+              summary: "Phone beatbox drums",
+            });
+            if (ok) {
+              tvBroadcaster.showToast(
+                "🥁 PHONE BEATBOX QUEUED",
+                "Lands on next bar",
+                "#fbbf24"
+              );
+              tvBroadcaster.broadcastRemoteState();
+            }
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            hud.setStatus(`Phone drums error: ${msg}`, "error");
+          }
+        })();
+        break;
+      }
+      const clip = typeof payload?.clip === "string" ? payload.clip : "";
+      const summary = typeof payload?.summary === "string" ? payload.summary : "beatbox drums";
+      if (!clip || !isValidPerformClip(clip)) {
+        hud.setStatus("Rejected invalid phone drum clip.", "warn");
+        break;
+      }
+      const pattern = buildBeatboxTrackPattern(clip);
+      if (!pattern) {
+        hud.setStatus("Could not build drums from phone clip.", "warn");
+        break;
+      }
+      void applyRecordedLayer("beatbox", pattern, {
+        summary: `Phone beatbox: ${summary}`,
+      }).then((ok) => {
+        if (ok) {
+          tvBroadcaster.showToast(
+            "🥁 PHONE BEATBOX QUEUED",
+            `${summary} (lands next bar)`,
+            "#fbbf24"
+          );
+        }
+      });
       break;
     }
     case "merge-clip": {
@@ -802,8 +1004,9 @@ async function processCommand(
 
           if (playback !== transportVersion) return;
 
-          const { response, latencyMs } = await promptAntigravityCli(text, state);
+          const { response: rawResponse, latencyMs } = await promptAntigravityCli(text, state);
           if (playback !== transportVersion) return;
+          const response = preserveRecordedTracksInResponse(state.strudelCode, currentRig, rawResponse, text);
           agyRequestCount += 1;
           lastAgyLatencyMs = latencyMs;
           const ok = await applyResponse(response, event, "local");
@@ -868,8 +1071,9 @@ async function processCommand(
 
         if (playback !== transportVersion) return;
 
-        const { response, latencyMs } = await promptClaudeCli(text, state);
+        const { response: rawResponse, latencyMs } = await promptClaudeCli(text, state);
         if (playback !== transportVersion) return;
+        const response = preserveRecordedTracksInResponse(state.strudelCode, currentRig, rawResponse, text);
         claudeRequestCount += 1;
         lastClaudeLatencyMs = latencyMs;
         const ok = await applyResponse(response, event, "local");
@@ -914,8 +1118,9 @@ async function processCommand(
       if (playback !== transportVersion) return;
 
       // Fall back to full Sonnet code generation
-      const { response, latencyMs } = await promptClaudeCli(text, state);
+      const { response: rawResponse, latencyMs } = await promptClaudeCli(text, state);
       if (playback !== transportVersion) return;
+      const response = preserveRecordedTracksInResponse(state.strudelCode, currentRig, rawResponse, text);
       claudeRequestCount += 1;
       lastClaudeLatencyMs = latencyMs;
       const ok = await applyResponse(response, event, "local");
@@ -925,8 +1130,9 @@ async function processCommand(
     }
 
     // ── Gemini API path ───────────────────────────────────────────────────────
-    const response = await client.sendTextPrompt(text, state);
+    const rawResponse = await client.sendTextPrompt(text, state);
     if (playback !== transportVersion) return;
+    const response = preserveRecordedTracksInResponse(state.strudelCode, currentRig, rawResponse, text);
     const ok = await applyResponse(response, event);
     if (ok) syncRigToCustomCode(state);
   } catch (err) {
@@ -1067,7 +1273,7 @@ window.addEventListener("keydown", e => {
     idleStart = performance.now();
     midi.arm();
   } else if (key === "h" || key === "b") {
-    if (voice.isRecording() && !voice.isCouchModeActive()) return;
+    if (vocalRecorder.isRecording() || (voice.isRecording() && !voice.isCouchModeActive())) return;
     const resume = voice.isCouchModeActive();
     const resumeSpeech = speech.isContinuousActive();
     if (resume) voice.stopCouchMode();
@@ -1170,10 +1376,211 @@ async function handleTimedVocalRecord(bars: number, countInBars = 1): Promise<vo
   timedVocalTimers.push(startTid);
 }
 
+async function loadRecordedTakeMono(
+  index: number,
+  manifestUrl: string
+): Promise<{ samples: Float32Array; sampleRate: number }> {
+  if (
+    !Number.isInteger(index) ||
+    index < 0 ||
+    !manifestUrl.startsWith("/samples/") ||
+    manifestUrl.includes("..")
+  ) {
+    throw new Error("Invalid recorded take reference");
+  }
+  const cacheBust = `${manifestUrl}${manifestUrl.includes("?") ? "&" : "?"}t=${Date.now()}`;
+  const manifestRes = await fetch(cacheBust, { cache: "no-store" });
+  if (!manifestRes.ok) {
+    throw new Error(`Failed to load sample manifest (${manifestRes.status})`);
+  }
+  const manifest = (await manifestRes.json()) as {
+    _base?: unknown;
+    vocal?: unknown;
+  };
+  const takes = Array.isArray(manifest.vocal) ? manifest.vocal : [];
+  const entry = takes[index];
+  if (typeof entry !== "string" || !entry || entry.includes("..") || /^[a-z]+:/i.test(entry)) {
+    throw new Error(`Take index ${index} not found in manifest`);
+  }
+  const rawBase =
+    typeof manifest._base === "string" && manifest._base.startsWith("/samples/") && !manifest._base.includes("..")
+      ? manifest._base
+      : "/samples/vocals/";
+  const wavUrl = `${rawBase.replace(/\/?$/, "/")}${entry.replace(/^\/+/, "")}`;
+  const wavRes = await fetch(wavUrl, { cache: "no-store" });
+  if (!wavRes.ok) {
+    throw new Error(`Failed to fetch recorded WAV (${wavRes.status})`);
+  }
+  const wavBytes = await wavRes.arrayBuffer();
+  const decoder = new OfflineAudioContext(1, 1, 44100);
+  const decoded = await decoder.decodeAudioData(wavBytes);
+  return {
+    samples: decoded.getChannelData(0),
+    sampleRate: decoded.sampleRate,
+  };
+}
+
+let pendingCapturedTake: CapturedTake | null = null;
+
+async function applyRecordedLayer(
+  name: RecordedTrackName,
+  pattern: string,
+  opts: { summary: string; sampleUrl?: string }
+): Promise<boolean> {
+  if (
+    !currentRig.customCode &&
+    Object.keys(currentRig.tracks).length === 0 &&
+    state.strudelCode.trim().length > 0
+  ) {
+    syncRigToCustomCode(state);
+  }
+  const prevRig = currentRig;
+  const nextRig = addRecordedTrackToRig(currentRig, name, pattern);
+  const strudelCode = compileRigToStrudel(nextRig);
+  const sampleUrls = opts.sampleUrl
+    ? Array.from(new Set([...state.sampleUrls, opts.sampleUrl]))
+    : undefined;
+  currentRig = nextRig;
+  return applyResponse(
+    {
+      transcript: opts.summary,
+      intent: { action: "compose.add_layer", detail: opts.summary },
+      strudelCode,
+      bpm: nextRig.bpm,
+      key: nextRig.key,
+      sampleUrls,
+    },
+    "audio.swap",
+    "local",
+    undefined,
+    false,
+    prevRig
+  );
+}
+
+async function handleToggleRecordTake(): Promise<void> {
+  if (vocalRecorder.isRecording()) {
+    audio.setDucked(false);
+    hud.setTakeRecordingState(false);
+    const take = vocalRecorder.stop();
+    tvBroadcaster.broadcastRemoteState({ vocalRecording: false });
+    if (!take) {
+      hud.setStatus("Recorded take was empty.", "warn");
+      return;
+    }
+    pendingCapturedTake = take;
+    hud.showTakePicker(take.durationSec);
+    hud.setStatus(`Captured ${take.durationSec.toFixed(1)}s take — choose Vocal, Instrument, or Drums.`);
+    return;
+  }
+
+  if (pttInProgress || held || (voice.isRecording() && !voice.isCouchModeActive())) {
+    hud.setStatus("Finish push-to-talk before recording a take.", "warn");
+    return;
+  }
+
+  if (pendingCapturedTake) {
+    pendingCapturedTake = null;
+    hud.showTakePicker(null);
+  }
+
+  try {
+    await audio.init();
+    await vocalRecorder.start();
+    if (settings.autoDuck) audio.setDucked(true);
+    hud.setTakeRecordingState(true, 0);
+    tvBroadcaster.showToast(
+      "🎙 RECORDING TAKE...",
+      "Sing, hum, or beatbox — tap Stop when done",
+      "#f472b6"
+    );
+    tvBroadcaster.broadcastRemoteState({ vocalRecording: true });
+    hud.setStatus("Recording take (sing, hum, or beatbox) — tap again to stop...");
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    hud.setStatus(`Mic access error: ${msg}`, "error");
+  }
+}
+
+async function handleApplyRecordedTake(choice: TakePickerChoice): Promise<void> {
+  hud.showTakePicker(null);
+  const take = pendingCapturedTake;
+  pendingCapturedTake = null;
+  if (choice.kind === "discard" || !take) {
+    hud.setStatus("Take discarded.");
+    return;
+  }
+
+  if (choice.kind === "vocal") {
+    hud.setStatus("Saving vocal take...");
+    try {
+      const saved = await saveVocalTake(take);
+      if (!saved) {
+        hud.setStatus("Vocal take was empty.", "warn");
+        return;
+      }
+      await audio.loadSampleUrls([saved.manifestUrl], true);
+      const { pattern, bars } = buildVocalTrackPattern(saved.index, saved.durationSec, state.bpm);
+      const ok = await applyRecordedLayer("vocal", pattern, {
+        summary: `Added vocal:${saved.index} (${bars} bar${bars === 1 ? "" : "s"})`,
+        sampleUrl: saved.manifestUrl,
+      });
+      if (ok) {
+        tvBroadcaster.showToast(
+          `🎤 VOCAL QUEUED (${bars} BAR${bars === 1 ? "" : "S"})`,
+          `s("vocal:${saved.index}") lands on next bar`,
+          "#f472b6"
+        );
+        tvBroadcaster.broadcastRemoteState({ lastVocal: `vocal:${saved.index}` });
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      hud.setStatus(`Vocal save error: ${msg}`, "error");
+    }
+    return;
+  }
+
+  const mono = concatChunks(take.left);
+  if (choice.kind === "instrument") {
+    const clip = analyzeHumBuffer(mono, take.sampleRate, state.bpm, state.key);
+    const pattern = buildInstrumentTrackPattern(clip, choice.instrument);
+    if (!pattern) {
+      hud.setStatus("No melody notes detected — try humming a bit closer to the mic.", "warn");
+      return;
+    }
+    const ok = await applyRecordedLayer("melody", pattern, {
+      summary: `Added ${choice.instrument} melody`,
+    });
+    if (ok) {
+      tvBroadcaster.showToast(
+        `🎹 ${choice.instrument.toUpperCase()} MELODY QUEUED`,
+        "Lands on next bar",
+        "#38bdf8"
+      );
+    }
+    return;
+  }
+
+  if (choice.kind === "drums") {
+    const clip = analyzeBeatboxBuffer(mono, take.sampleRate, state.bpm);
+    const pattern = buildBeatboxTrackPattern(clip);
+    if (!pattern) {
+      hud.setStatus("No drum hits detected — try beatboxing closer to the mic.", "warn");
+      return;
+    }
+    const ok = await applyRecordedLayer("beatbox", pattern, {
+      summary: "Added beatbox drums",
+    });
+    if (ok) {
+      tvBroadcaster.showToast("🥁 BEATBOX DRUMS QUEUED", "Lands on next bar", "#fbbf24");
+    }
+  }
+}
+
 async function handleToggleRecordVocal(): Promise<void> {
   if (vocalRecorder.isRecording()) {
     audio.setDucked(false);
-    hud.setVocalRecordingState(false);
+    hud.setTakeRecordingState(false);
     let lastVocal: string | undefined;
     try {
       const saved = await vocalRecorder.stopAndSave();
@@ -1184,24 +1591,17 @@ async function handleToggleRecordVocal(): Promise<void> {
       await audio.loadSampleUrls([saved.manifestUrl], true);
       const token = `vocal:${saved.index}`;
       lastVocal = token;
-      const ev = {
-        t: elapsedTimestamp(),
-        event: "voice.prompt" as const,
-        source: "local" as const,
-        transcript: `Recorded ${saved.durationSec.toFixed(1)}s vocal stem -> ${token} (${saved.filename})`,
-        intent: {
-          action: "vocal.recorded",
-          detail: `Playable as s("${token}") — tell your agent how to flip it!`,
-        },
-      };
-      hud.pushEvent(ev);
-      tvBroadcaster.pushEvent(ev);
+      const { pattern, bars } = buildVocalTrackPattern(saved.index, saved.durationSec, state.bpm);
+      await applyRecordedLayer("vocal", pattern, {
+        summary: `Recorded ${saved.durationSec.toFixed(1)}s vocal -> ${token} (${bars} bar${bars === 1 ? "" : "s"})`,
+        sampleUrl: saved.manifestUrl,
+      });
       tvBroadcaster.showToast(
         `🎤 VOCAL SAVED: ${token}`,
-        `Tell your agent: "chop ${token} into the drop!"`,
+        `Looped (${bars} bar${bars === 1 ? "" : "s"}) on next bar`,
         "#f472b6"
       );
-      hud.setStatus(`Saved ${saved.filename} as s("${token}") — ready for Helium!`);
+      hud.setStatus(`Saved ${saved.filename} as s("${token}") and queued on next bar!`);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       hud.setStatus(`Vocal save error: ${msg}`, "error");
@@ -1217,10 +1617,10 @@ async function handleToggleRecordVocal(): Promise<void> {
     await audio.init();
     await vocalRecorder.start();
     if (settings.autoDuck) audio.setDucked(true);
-    hud.setVocalRecordingState(true, 0);
+    hud.setTakeRecordingState(true, 0);
     tvBroadcaster.showToast(
       "🎤 RECORDING VOCAL STEM...",
-      "Sing, rap, or hum — tap Save Vocal when done",
+      "Sing, rap, or hum — tap Stop when done",
       "#f472b6"
     );
     tvBroadcaster.broadcastRemoteState({ vocalRecording: true });
@@ -1321,8 +1721,11 @@ hud.mount(hudRoot, settings, {
   onSaveFavorite: handleSaveFavorite,
   onLoadFavorite: handleLoadFavorite,
   onToggleRecordWav: handleToggleRecordWav,
-  onToggleRecordVocal: () => {
-    void handleToggleRecordVocal();
+  onToggleRecordTake: () => {
+    void handleToggleRecordTake();
+  },
+  onApplyRecordedTake: (choice) => {
+    void handleApplyRecordedTake(choice);
   },
   onExportMidi: handleExportMidi,
   onExportProject: handleExportProject,
@@ -1387,7 +1790,7 @@ hud.mount(hudRoot, settings, {
     }
   },
   onPushToTalkStart: () => {
-    if (held) return;
+    if (held || vocalRecorder.isRecording()) return;
     void audio.init();
 
     if (!isUsingPaidGemini() && speechSupported) {
@@ -1518,7 +1921,9 @@ if (import.meta.hot) {
       ?.LIVE_SCENE;
     if (nextScene) {
       latestLiveScene = nextScene;
-      void applyResponse(nextScene, "voice.prompt", "gemini");
+      void applyResponse(nextScene, "voice.prompt", "gemini").then((ok) => {
+        if (ok) syncRigToCustomCode(state);
+      });
     }
   });
 }
@@ -1586,11 +1991,11 @@ function meterLoop(): void {
     const vSec = Math.floor(vocalRecorder.getDurationSec());
     if (vSec !== lastVocalRecSec) {
       lastVocalRecSec = vSec;
-      hud.setVocalRecordingState(true, vSec);
+      hud.setTakeRecordingState(true, vSec);
     }
   } else if (lastVocalRecSec !== -1) {
     lastVocalRecSec = -1;
-    hud.setVocalRecordingState(false);
+    hud.setTakeRecordingState(false);
   }
   requestAnimationFrame(meterLoop);
 }

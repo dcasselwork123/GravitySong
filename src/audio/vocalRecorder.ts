@@ -7,8 +7,56 @@ export interface SavedVocalTake {
   durationSec: number;
 }
 
+export interface CapturedTake {
+  left: Float32Array[];
+  right: Float32Array[];
+  sampleRate: number;
+  durationSec: number;
+}
+
+export function concatChunks(chunks: Float32Array[]): Float32Array {
+  let total = 0;
+  for (const c of chunks) total += c.length;
+  const out = new Float32Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    out.set(c, offset);
+    offset += c.length;
+  }
+  return out;
+}
+
+export async function saveVocalTake(take: CapturedTake): Promise<SavedVocalTake | null> {
+  if (take.left.length === 0) return null;
+  const wav = encodeStereoWav(take.left, take.right, take.sampleRate);
+  const res = await fetch("/api/vocals/save", {
+    method: "POST",
+    headers: { "Content-Type": "audio/wav" },
+    body: new Blob([wav.buffer as ArrayBuffer], { type: "audio/wav" }),
+  });
+  if (!res.ok) {
+    throw new Error(`Failed to save vocal take (${res.status})`);
+  }
+  const data = (await res.json()) as {
+    ok?: boolean;
+    index?: number;
+    filename?: string;
+    manifestUrl?: string;
+  };
+  if (!data.ok || typeof data.index !== "number" || !data.filename || !data.manifestUrl) {
+    return null;
+  }
+  return {
+    index: data.index,
+    filename: data.filename,
+    manifestUrl: data.manifestUrl,
+    durationSec: take.durationSec,
+  };
+}
+
 export interface VocalRecorder {
   start(): Promise<void>;
+  stop(): CapturedTake | null;
   stopAndSave(): Promise<SavedVocalTake | null>;
   isRecording(): boolean;
   getDurationSec(): number;
@@ -102,7 +150,7 @@ export function createVocalRecorder(): VocalRecorder {
       }
     },
 
-    async stopAndSave(): Promise<SavedVocalTake | null> {
+    stop(): CapturedTake | null {
       if (!recording) return null;
       recording = false;
       const durationSec = Math.max(0.1, (performance.now() - startMs) / 1000);
@@ -114,30 +162,13 @@ export function createVocalRecorder(): VocalRecorder {
       cleanup();
 
       if (l.length === 0) return null;
-      const wav = encodeStereoWav(l, r, sr);
-      const res = await fetch("/api/vocals/save", {
-        method: "POST",
-        headers: { "Content-Type": "audio/wav" },
-        body: new Blob([wav.buffer as ArrayBuffer], { type: "audio/wav" }),
-      });
-      if (!res.ok) {
-        throw new Error(`Failed to save vocal take (${res.status})`);
-      }
-      const data = (await res.json()) as {
-        ok?: boolean;
-        index?: number;
-        filename?: string;
-        manifestUrl?: string;
-      };
-      if (!data.ok || typeof data.index !== "number" || !data.filename || !data.manifestUrl) {
-        return null;
-      }
-      return {
-        index: data.index,
-        filename: data.filename,
-        manifestUrl: data.manifestUrl,
-        durationSec,
-      };
+      return { left: l, right: r, sampleRate: sr, durationSec };
+    },
+
+    async stopAndSave(): Promise<SavedVocalTake | null> {
+      const take = this.stop();
+      if (!take) return null;
+      return saveVocalTake(take);
     },
 
     isRecording: () => recording,

@@ -1,7 +1,14 @@
+import type { RecordedInstrument } from "../composer/recordedTracks";
 import type { TvOverlayMode } from "../stream/tvBroadcaster";
 import type { SessionState, StreamEvent, UsageStats } from "../types/session";
 
 export type HudViewMode = "stream" | "code" | "split";
+
+export type TakePickerChoice =
+  | { kind: "vocal" }
+  | { kind: "instrument"; instrument: RecordedInstrument }
+  | { kind: "drums" }
+  | { kind: "discard" };
 
 export interface SavedFavorite {
   id: string;
@@ -20,7 +27,8 @@ export interface HudCallbacks {
   onSaveFavorite: () => void;
   onLoadFavorite: (id: string) => void;
   onToggleRecordWav: () => void;
-  onToggleRecordVocal: () => void;
+  onToggleRecordTake: () => void;
+  onApplyRecordedTake: (choice: TakePickerChoice) => void;
   onExportMidi: () => void;
   onExportProject: () => void;
   onPushToTalkStart: () => void;
@@ -57,7 +65,8 @@ export interface HudController {
   setTvOverlayMode(mode: TvOverlayMode): void;
   setTvBroadcastState(live: boolean): void;
   setRecordingState(recording: boolean, seconds?: number): void;
-  setVocalRecordingState(recording: boolean, seconds?: number): void;
+  setTakeRecordingState(recording: boolean, seconds?: number): void;
+  showTakePicker(durationSec: number | null): void;
   setBeatIndex(beatIndex: number, isPlaying: boolean): void;
   pushEvent(event: StreamEvent): void;
   renderUsage(stats: UsageStats, hasKey: boolean, localLabel?: string): void;
@@ -147,7 +156,10 @@ export function createHudController(): HudController {
   let redoBtnEl: HTMLButtonElement | null = null;
   let tvBtnEl: HTMLButtonElement | null = null;
   let recBtnEl: HTMLButtonElement | null = null;
-  let vocalBtnEl: HTMLButtonElement | null = null;
+  let takeBtnEl: HTMLButtonElement | null = null;
+  let takePickerEl: HTMLElement | null = null;
+  let takePickerTitleEl: HTMLElement | null = null;
+  let selectedInstrument: RecordedInstrument = "synth";
   let favContainerEl: HTMLElement | null = null;
   let beatDotEls: HTMLElement[] = [];
   let phoneMuteBannerEl: HTMLElement | null = null;
@@ -190,8 +202,7 @@ export function createHudController(): HudController {
             <button class="btn" id="btn-undo" title="Undo Groove (Previous Scene)" disabled>Undo</button>
             <button class="btn" id="btn-redo" title="Redo Groove" disabled>Redo</button>
             <button class="btn" id="btn-fav" title="Bookmark Current Groove & 3D World">★ Save</button>
-            <button class="btn" id="btn-rec-vocal" title="Sing, rap, or hum a vocal stem straight into the track (s('vocal:N'))" style="border-color:#f472b6;">🎤 Rec Vocal</button>
-            <button class="btn" id="btn-rec-wav" title="Record & Export Master 16-bit Stereo WAV" style="border-color:#fb7185;">● Rec WAV</button>
+            <button class="btn" id="btn-rec-wav" title="Record & Export Master 16-bit Stereo WAV" style="border-color:#fb7185;">Export Song</button>
             <button class="btn" id="btn-exp-midi" title="Export Multi-Track MIDI (.mid) for Ableton, FL Studio, Logic Pro">MIDI</button>
             <button class="btn" id="btn-exp-proj" title="Export Editable Strudel + Arrangement Bundle">.strudel</button>
             <div class="usage-pill" id="hud-usage">Local Mode · <strong>$0.0000</strong></div>
@@ -262,6 +273,45 @@ export function createHudController(): HudController {
           </div>
         </div>
 
+        <div class="take-picker-backdrop hud-interactive" id="take-picker" style="display:none;">
+          <div class="take-picker-card">
+            <div class="take-picker-header">
+              <strong id="take-picker-title">What should this take become?</strong>
+              <span class="t-dim" style="font-size:11px;">Single capture · lands on next bar</span>
+            </div>
+            <div class="take-picker-grid">
+              <button class="btn take-choice-btn" id="take-choice-vocal" style="border-color:#f472b6;">
+                <span class="take-choice-icon">🎤</span>
+                <span>Vocal</span>
+                <small class="t-dim">Looping vocal track</small>
+              </button>
+              <button class="btn take-choice-btn" id="take-choice-instrument" style="border-color:#38bdf8;">
+                <span class="take-choice-icon">🎹</span>
+                <span>Instrument</span>
+                <small class="t-dim">Hum → melody track</small>
+              </button>
+              <button class="btn take-choice-btn" id="take-choice-drums" style="border-color:#fbbf24;">
+                <span class="take-choice-icon">🥁</span>
+                <span>Drums</span>
+                <small class="t-dim">Beatbox → drum track</small>
+              </button>
+            </div>
+            <div class="take-inst-row">
+              <span class="t-dim" style="font-size:11px;">Instrument sound:</span>
+              <div class="take-inst-pills" id="take-inst-pills">
+                <button class="vibe-chip take-inst-pill active" data-inst="synth">Synth</button>
+                <button class="vibe-chip take-inst-pill" data-inst="bass">Bass</button>
+                <button class="vibe-chip take-inst-pill" data-inst="sax">Sax</button>
+                <button class="vibe-chip take-inst-pill" data-inst="keys">Keys</button>
+                <button class="vibe-chip take-inst-pill" data-inst="gtr">Guitar</button>
+              </div>
+            </div>
+            <div class="take-picker-footer">
+              <button class="btn" id="take-choice-discard" style="border-color:rgba(255,255,255,0.2);color:#94a3b8;">Discard</button>
+            </div>
+          </div>
+        </div>
+
         <div class="hud-dock hud-interactive">
           <div class="quick-vibes" id="hud-vibes">
             <button class="vibe-chip" data-vibe="disco">Disco 122</button>
@@ -281,6 +331,7 @@ export function createHudController(): HudController {
             <button class="btn btn-couch" id="btn-couch">Couch Mic: OFF</button>
             <div class="mic-meter" title="Live Mic RMS"><div class="mic-meter-fill" id="mic-fill"></div></div>
             <button class="btn btn-ptt" id="btn-ptt">Hold Space / Talk</button>
+            <button class="btn btn-record-take" id="btn-rec-take" title="Tap to record from mic, tap again to stop and choose Vocal, Instrument, or Drums">🎙 Record Vocal / Instrument / Drums</button>
             <button class="btn" id="btn-stop">Hush</button>
             <form class="prompt-form" id="prompt-form">
               <input
@@ -315,7 +366,9 @@ export function createHudController(): HudController {
       redoBtnEl = root.querySelector("#btn-redo");
       tvBtnEl = root.querySelector("#btn-tv-cast");
       recBtnEl = root.querySelector("#btn-rec-wav");
-      vocalBtnEl = root.querySelector("#btn-rec-vocal");
+      takeBtnEl = root.querySelector("#btn-rec-take");
+      takePickerEl = root.querySelector("#take-picker");
+      takePickerTitleEl = root.querySelector("#take-picker-title");
       favContainerEl = root.querySelector("#hud-favorites");
       beatDotEls = Array.from(root.querySelectorAll<HTMLElement>(".beat-dot"));
       phoneMuteBannerEl = root.querySelector("#hud-phone-mute");
@@ -347,9 +400,32 @@ export function createHudController(): HudController {
       redoBtnEl?.addEventListener("click", () => callbacks.onRedo());
       root.querySelector("#btn-fav")?.addEventListener("click", () => callbacks.onSaveFavorite());
       recBtnEl?.addEventListener("click", () => callbacks.onToggleRecordWav());
-      vocalBtnEl?.addEventListener("click", () => callbacks.onToggleRecordVocal());
+      takeBtnEl?.addEventListener("click", () => callbacks.onToggleRecordTake());
       root.querySelector("#btn-exp-midi")?.addEventListener("click", () => callbacks.onExportMidi());
       root.querySelector("#btn-exp-proj")?.addEventListener("click", () => callbacks.onExportProject());
+
+      // Take picker choices
+      root.querySelectorAll<HTMLButtonElement>(".take-inst-pill").forEach((pill) => {
+        pill.addEventListener("click", () => {
+          const inst = pill.dataset.inst as RecordedInstrument | undefined;
+          if (!inst) return;
+          selectedInstrument = inst;
+          root.querySelectorAll(".take-inst-pill").forEach((p) => p.classList.remove("active"));
+          pill.classList.add("active");
+        });
+      });
+      root.querySelector("#take-choice-vocal")?.addEventListener("click", () => {
+        callbacks.onApplyRecordedTake({ kind: "vocal" });
+      });
+      root.querySelector("#take-choice-instrument")?.addEventListener("click", () => {
+        callbacks.onApplyRecordedTake({ kind: "instrument", instrument: selectedInstrument });
+      });
+      root.querySelector("#take-choice-drums")?.addEventListener("click", () => {
+        callbacks.onApplyRecordedTake({ kind: "drums" });
+      });
+      root.querySelector("#take-choice-discard")?.addEventListener("click", () => {
+        callbacks.onApplyRecordedTake({ kind: "discard" });
+      });
 
       // Settings drawer
       const settingsBtn = root.querySelector("#hud-settings-btn");
@@ -496,16 +572,29 @@ export function createHudController(): HudController {
 
     setRecordingState(recording, seconds = 0) {
       if (!recBtnEl) return;
-      recBtnEl.textContent = recording ? `■ Save WAV (${Math.floor(seconds)}s)` : "● Rec WAV";
+      recBtnEl.textContent = recording ? `■ Save Song (${Math.floor(seconds)}s)` : "Export Song";
       recBtnEl.style.background = recording ? "rgba(159, 18, 57, 0.85)" : "";
       recBtnEl.style.borderColor = recording ? "#fb7185" : "rgba(251, 113, 133, 0.55)";
     },
 
-    setVocalRecordingState(recording, seconds = 0) {
-      if (!vocalBtnEl) return;
-      vocalBtnEl.textContent = recording ? `■ Save Vocal (${Math.floor(seconds)}s)` : "🎤 Rec Vocal";
-      vocalBtnEl.style.background = recording ? "rgba(157, 23, 77, 0.88)" : "";
-      vocalBtnEl.style.borderColor = recording ? "#f472b6" : "rgba(244, 114, 182, 0.55)";
+    setTakeRecordingState(recording, seconds = 0) {
+      if (!takeBtnEl) return;
+      takeBtnEl.classList.toggle("recording", recording);
+      takeBtnEl.textContent = recording
+        ? `■ Stop Recording (${Math.floor(seconds)}s)`
+        : "🎙 Record Vocal / Instrument / Drums";
+    },
+
+    showTakePicker(durationSec) {
+      if (!takePickerEl) return;
+      if (durationSec === null) {
+        takePickerEl.style.display = "none";
+        return;
+      }
+      if (takePickerTitleEl) {
+        takePickerTitleEl.textContent = `What should this take become? (${durationSec.toFixed(1)}s)`;
+      }
+      takePickerEl.style.display = "flex";
     },
 
     setBeatIndex(beatIndex, isPlaying) {

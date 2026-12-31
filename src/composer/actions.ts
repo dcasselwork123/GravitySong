@@ -1,10 +1,12 @@
 import type { GeminiLiveCodeResponse, SceneArchetype, SessionState, VisualConfig } from "../types/session";
+import { isRecordedTrackName, tryRecordedTrackEdit } from "./recordedTracks";
 
 // ─── StudioRig ────────────────────────────────────────────────────────────────
 
 export type TrackName =
   | "drums" | "snare" | "hats" | "bass" | "chords" | "organ"
-  | "tambourine" | "arp" | "lead" | "topline";
+  | "tambourine" | "arp" | "lead" | "topline"
+  | "vocal" | "melody" | "beatbox";
 
 export interface StudioRig {
   style: string;
@@ -181,12 +183,21 @@ function presetToResponse(
 
 export function compileRigToStrudel(rig: StudioRig): string {
   if (rig.customCode) return rig.customCode;
-  const parts: string[] = [];
-  for (const pattern of Object.values(rig.tracks)) {
-    if (pattern && pattern.trim()) parts.push(`  ${pattern.trim()}`);
-  }
-  if (parts.length === 0) return "";
-  return `setcpm(${rig.bpm}/4)\nstack(\n${parts.join(",\n")}\n)`;
+  const entries = Object.entries(rig.tracks).filter(([, pattern]) => Boolean(pattern && pattern.trim()));
+  if (entries.length === 0) return "";
+  const lines: string[] = [];
+  entries.forEach(([name, pattern], idx) => {
+    const comma = idx < entries.length - 1 ? "," : "";
+    const trimmed = pattern!.trim();
+    if (isRecordedTrackName(name)) {
+      lines.push(`  // disco-rec:${name} begin`);
+      lines.push(`  ${trimmed}${comma}`);
+      lines.push(`  // disco-rec:${name} end`);
+    } else {
+      lines.push(`  ${trimmed}${comma}`);
+    }
+  });
+  return `setcpm(${rig.bpm}/4)\nstack(\n${lines.join("\n")}\n)`;
 }
 
 // ─── Chord symbol → Strudel note array ────────────────────────────────────────
@@ -462,6 +473,10 @@ export function tryLocalFastCommand(
       newRig,
     };
   }
+
+  // ── Recorded track follow-up edits (work in BOTH rig mode and customCode mode) ──
+  const recEdit = tryRecordedTrackEdit(text, rig, compileRigToStrudel);
+  if (recEdit) return recEdit;
 
   // ── When customCode is set, do NOT run rig-only layer or FX edits ──
   if (rig.customCode) return null;

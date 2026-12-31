@@ -332,6 +332,97 @@ body,
   background: rgba(110, 18, 62, 0.85);
 }
 
+.btn-record-take {
+  padding: 11px 18px;
+  font-size: 14px;
+  font-weight: 700;
+  border-color: #f472b6;
+  background: linear-gradient(135deg, rgba(244, 114, 182, 0.25), rgba(106, 61, 255, 0.28));
+}
+
+.btn-record-take.recording {
+  border-color: #ff3b9a;
+  background: rgba(157, 23, 77, 0.9);
+  box-shadow: 0 0 22px rgba(255, 59, 154, 0.55);
+}
+
+.take-picker-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(6, 4, 12, 0.72);
+  backdrop-filter: blur(8px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 40;
+  padding: 16px;
+}
+
+.take-picker-card {
+  width: min(560px, 100%);
+  background: rgba(14, 10, 28, 0.96);
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  border-radius: 16px;
+  padding: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.75);
+}
+
+.take-picker-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.take-picker-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 10px;
+}
+
+.take-choice-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 16px 10px;
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.take-choice-icon {
+  font-size: 26px;
+}
+
+.take-inst-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.take-inst-pills {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.take-inst-pill.active {
+  border-color: #38bdf8;
+  background: rgba(56, 189, 248, 0.22);
+  color: #e0f2fe;
+}
+
+.take-picker-footer {
+  display: flex;
+  justify-content: flex-end;
+}
+
 .mic-meter {
   width: 72px;
   height: 8px;
