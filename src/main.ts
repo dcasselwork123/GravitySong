@@ -13,6 +13,7 @@ import {
   checkClaudeCli,
   createSpeechTranscriber,
   isSpeechRecognitionSupported,
+  promptClaudeActions,
   promptClaudeCli,
 } from "./gemini/claudeBridge";
 import { GEMINI_DEFAULTS, USAGE_GUARDRAILS } from "./gemini/schema";
@@ -20,7 +21,15 @@ import { LIVE_SCENE } from "./live/scene";
 import { parseCouchConductorCommand } from "./audio/yue2Superstudio";
 import { beginCapture } from "./audio/performCapture";
 import { createMidiInput } from "./audio/midiInput";
-import { applyLiveCodeResponse, createBlankSessionState, snapshot, saveScene, queueScene, commitScene, travelHistory } from "./state/reducer";
+import {
+  applyLiveCodeResponse,
+  createBlankSessionState,
+  snapshot,
+  saveScene,
+  queueScene,
+  commitScene,
+  travelHistory,
+} from "./state/reducer";
 import type { GeminiLiveCodeResponse, SessionState } from "./types/session";
 import { createHudController, type SavedFavorite } from "./ui/hud";
 import { createStageController } from "./visuals/stage";
@@ -30,6 +39,12 @@ import {
   type TvOverlayMode,
 } from "./stream/tvBroadcaster";
 import { createVoiceCapture, type RecordedClip } from "./voice/capture";
+import {
+  applyComposerActions,
+  defaultRig,
+  tryLocalFastCommand,
+  type StudioRig,
+} from "./composer/actions";
 
 const STORAGE_KEY = "disco_live_coder_settings_v2";
 const FAVORITES_KEY = "disco_live_coder_favorites_v1";
@@ -65,6 +80,7 @@ interface StoredSettings {
   sessionCap: number;
   sensitivity: number;
   autoDuck: boolean;
+  provider: "subscription" | "gemini"; // Goal (f): explicit provider opt-in
 }
 
 function loadSettings(): StoredSettings {
@@ -87,6 +103,8 @@ function loadSettings(): StoredSettings {
             ? parsed.sensitivity
             : 0.045,
         autoDuck: parsed.autoDuck !== false,
+        // Goal (f): default to "subscription" even if apiKey already saved
+        provider: parsed.provider === "gemini" ? "gemini" : "subscription",
       };
     }
   } catch {
@@ -98,6 +116,7 @@ function loadSettings(): StoredSettings {
     sessionCap: USAGE_GUARDRAILS.defaultSessionCap,
     sensitivity: 0.045,
     autoDuck: true,
+    provider: "subscription",
   };
 }
 
@@ -127,6 +146,22 @@ let busy = false;
 let latestLiveScene: GeminiLiveCodeResponse = LIVE_SCENE;
 let favorites = loadFavorites();
 
+// Goal (a): StudioRig maintained alongside SessionState
+let currentRig: StudioRig = defaultRig();
+
+// Goal (c): FIFO command queue
+interface QueuedCommand {
+  text: string;
+  event: "voice.prompt" | "text.prompt";
+  version: number;
+}
+let commandQueue: QueuedCommand[] = [];
+
+// Goal (f): helper — only use Gemini API when explicitly opted in
+function isUsingPaidGemini(): boolean {
+  return settings.provider === "gemini" && settings.apiKey.trim().length > 0;
+}
+
 function snapshotCurrentAsResponse(summary = "Restored groove"): GeminiLiveCodeResponse {
   return {
     ...snapshot(state),
@@ -155,7 +190,7 @@ const audio = createLiveAudioEngine();
 const vocalRecorder = createVocalRecorder();
 const stage = createStageController();
 const client = createLiveCoderClient({
-  apiKey: settings.apiKey,
+  apiKey: settings.provider === "gemini" ? settings.apiKey : "",
   model: settings.model,
   sessionCap: settings.sessionCap,
 });
@@ -370,7 +405,7 @@ async function applyResponse(
   const streamEv = {
     t: elapsedTimestamp(),
     event: eventType,
-    source: sourceOverride ?? (client.hasApiKey() ? "gemini" : "local"),
+    source: sourceOverride ?? (isUsingPaidGemini() ? "gemini" : "local"),
     transcript: response.transcript,
     intent: response.intent,
   } as const;
@@ -404,32 +439,70 @@ async function applyResponse(
     }
   }
 
-  // Hot-swap live Strudel audio code if updated
+  // Goal (d): Bar-quantized audio apply when playing, immediate when stopped
   if (!scheduled && (state.revision !== prevRevision || response.intent.action === "compose.clear")) {
     if (state.sampleUrls.length > 0) {
       await audio.loadSampleUrls(state.sampleUrls);
       if (playback !== transportVersion || state.revision !== target.revision) return;
     }
     const resetClock = state.sections.length > 0 && response.sections !== undefined;
-    const evalResult = await audio.evaluateCode(state.strudelCode, state.bpm, resetClock);
-    if (evalResult.ok) {
-      stage.triggerTransitionPulse(1.0);
-      hud.setStatus(
-        state.strudelCode
-          ? `Live: ${state.genre} @ ${state.bpm} BPM (${state.key})`
-          : "Blank canvas — ready for your next idea."
-      );
+
+    if (
+      audio.isPlaying() &&
+      response.intent.action !== "compose.clear" &&
+      state.strudelCode
+    ) {
+      // Schedule on next bar boundary
+      try {
+        await audio.scheduleScene(state.strudelCode, state.bpm, resetClock, () => {
+          if (transportVersion === playback) {
+            stage.triggerTransitionPulse(1.0);
+            hud.setStatus(
+              `Live: ${state.genre} @ ${state.bpm} BPM (${state.key})`
+            );
+          }
+        });
+      } catch {
+        // Fallback to immediate evaluation if schedule fails
+        const evalResult = await audio.evaluateCode(state.strudelCode, state.bpm, resetClock);
+        if (evalResult.ok) {
+          stage.triggerTransitionPulse(1.0);
+          hud.setStatus(`Live: ${state.genre} @ ${state.bpm} BPM (${state.key})`);
+        } else {
+          hud.pushEvent({
+            t: elapsedTimestamp(),
+            event: "system.info",
+            source: "system",
+            transcript: evalResult.rolledBack
+              ? "Audio syntax hiccup — smoothly kept previous groove playing."
+              : "Could not evaluate generated Strudel pattern.",
+            note: evalResult.error,
+          });
+          hud.setStatus(`Audio eval error (auto-protected): ${evalResult.error ?? "unknown"}`, "warn");
+        }
+      }
     } else {
-      hud.pushEvent({
-        t: elapsedTimestamp(),
-        event: "system.info",
-        source: "system",
-        transcript: evalResult.rolledBack
-          ? "Audio syntax hiccup — smoothly kept previous groove playing."
-          : "Could not evaluate generated Strudel pattern.",
-        note: evalResult.error,
-      });
-      hud.setStatus(`Audio eval error (auto-protected): ${evalResult.error ?? "unknown"}`, "warn");
+      // Not playing or compose.clear: evaluate immediately
+      const evalResult = await audio.evaluateCode(state.strudelCode, state.bpm, resetClock);
+      if (evalResult.ok) {
+        stage.triggerTransitionPulse(1.0);
+        hud.setStatus(
+          state.strudelCode
+            ? `Live: ${state.genre} @ ${state.bpm} BPM (${state.key})`
+            : "Blank canvas — ready for your next idea."
+        );
+      } else {
+        hud.pushEvent({
+          t: elapsedTimestamp(),
+          event: "system.info",
+          source: "system",
+          transcript: evalResult.rolledBack
+            ? "Audio syntax hiccup — smoothly kept previous groove playing."
+            : "Could not evaluate generated Strudel pattern.",
+          note: evalResult.error,
+        });
+        hud.setStatus(`Audio eval error (auto-protected): ${evalResult.error ?? "unknown"}`, "warn");
+      }
     }
   }
 }
@@ -440,6 +513,8 @@ function hush() {
   audio.stop();
   state = { ...state, queuedScene: null };
   midi.cancel();
+  // Goal (c): clear queued commands on hush
+  commandQueue = [];
   tvBroadcaster.broadcastRemoteState();
 }
 
@@ -476,7 +551,6 @@ function routeLocal(text: string, event: "voice.prompt" | "text.prompt"): boolea
     }
     case "mute_layer": {
       if (!state.strudelCode) { hud.setStatus("No layers yet"); break; }
-      // Filter resolved Strudel events so nested arrangements and named patterns survive.
       const test = {
         bass: "/bass|sub/i.test(v.s) || Number(v.note) < 48 || /^[a-g][#b]?[012]$/i.test(v.note)",
         drums: "/^(bd|sd|hh|oh|cp|kick|snare|hat|drum|perc|rim|tom|crash)/i.test(v.s)",
@@ -572,6 +646,7 @@ async function handleClip(clip: RecordedClip): Promise<void> {
     });
   } finally {
     busy = false;
+    drainCommandQueue();
   }
 }
 
@@ -583,19 +658,135 @@ const speechSupported = isSpeechRecognitionSupported();
 function currentLocalUsageLabel(): string | undefined {
   if (!claudeCliAvailable) return undefined;
   const lat = lastClaudeLatencyMs ? ` · ${lastClaudeLatencyMs}ms` : "";
-  return `Claude Max (${claudeRequestCount})${lat}`;
+  return `Claude Sub (${claudeRequestCount})${lat}`;
 }
 
 function refreshUsageHud(): void {
-  hud.renderUsage(client.getUsageStats(), client.hasApiKey(), currentLocalUsageLabel());
+  // Goal (f): pass hasKey only for paid Gemini mode
+  hud.renderUsage(client.getUsageStats(), isUsingPaidGemini(), currentLocalUsageLabel());
+}
+
+// Goal (c): drain command queue in FIFO order
+function drainCommandQueue(): void {
+  while (commandQueue.length > 0) {
+    const next = commandQueue.shift()!;
+    // Skip items enqueued before a hush
+    if (next.version !== transportVersion) continue;
+    void processCommand(next.text, next.event);
+    return;
+  }
+}
+
+// Goal (a/b): core command processor with local fast path, action path, then full code
+async function processCommand(
+  text: string,
+  event: "voice.prompt" | "text.prompt"
+): Promise<void> {
+  busy = true;
+  const useClaude = !isUsingPaidGemini() && claudeCliAvailable;
+
+  hud.setStatus(
+    isUsingPaidGemini()
+      ? "Helium is cooking..."
+      : useClaude
+      ? `Claude Max is cooking "${text.slice(0, 48)}"...`
+      : "Running Local Demo command..."
+  );
+
+  try {
+    const playback = transportVersion;
+
+    if (useClaude) {
+      // Goals (b/c): try fast action path first
+      try {
+        const actResult = await promptClaudeActions(text, state, currentRig);
+        if (playback !== transportVersion) return;
+
+        if (!actResult.hasFallback) {
+          const composed = applyComposerActions(
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
+            actResult.actions as any,
+            state,
+            currentRig
+          );
+          if (!composed.needsFullCode) {
+            currentRig = composed.newRig;
+            claudeRequestCount += 1;
+            lastClaudeLatencyMs = actResult.latencyMs;
+            await applyResponse(composed.response, event, "local");
+            refreshUsageHud();
+            return;
+          }
+        }
+      } catch {
+        // Action path failed — fall through to full code
+      }
+
+      if (playback !== transportVersion) return;
+
+      // Fall back to full Sonnet code generation
+      const { response, latencyMs } = await promptClaudeCli(text, state);
+      if (playback !== transportVersion) return;
+      claudeRequestCount += 1;
+      lastClaudeLatencyMs = latencyMs;
+      await applyResponse(response, event, "local");
+      refreshUsageHud();
+      return;
+    }
+
+    // Gemini API path
+    const response = await client.sendTextPrompt(text, state);
+    if (playback !== transportVersion) return;
+    await applyResponse(response, event);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    hud.setStatus(msg, "error");
+    hud.pushEvent({
+      t: elapsedTimestamp(),
+      event: "system.info",
+      source: "system",
+      transcript: msg,
+    });
+  } finally {
+    busy = false;
+    drainCommandQueue();
+  }
+}
+
+async function handleText(
+  text: string,
+  event: "voice.prompt" | "text.prompt" = "text.prompt"
+): Promise<void> {
+  // Goal (a): routeLocal FIRST (undo/redo/hush/bpm/mute/scene)
+  if (routeLocal(text, event)) return;
+
+  // Goal (a): tryLocalFastCommand BEFORE any model call
+  const fastResult = tryLocalFastCommand(text, state, currentRig);
+  if (fastResult) {
+    currentRig = fastResult.newRig;
+    await applyResponse(fastResult.response, event, "local");
+    return;
+  }
+
+  // Goal (c): queue instead of drop when busy
+  if (busy) {
+    commandQueue.push({ text, event, version: transportVersion });
+    hud.setStatus(`Queued (${commandQueue.length}): "${text.slice(0, 48)}"`, "info");
+    return;
+  }
+
+  await processCommand(text, event);
 }
 
 const speech = createSpeechTranscriber({
   onInterim: (text) => {
-    hud.setStatus(`Heard: "${text}"`);
+    if (pttInProgress && text.trim()) pttSpeechFired = true;
+    hud.setStatus('Heard: "' + text + '"');
   },
   onFinal: (text) => {
     hud.setStatus(`Voice: "${text}"`);
+    // Goal (h): track whether speech fired during PTT press
+    if (pttInProgress) pttSpeechFired = true;
     void handleText(text, "voice.prompt");
   },
   onActiveChange: (active) => {
@@ -615,51 +806,12 @@ const speech = createSpeechTranscriber({
   },
 });
 
-async function handleText(
-  text: string,
-  event: "voice.prompt" | "text.prompt" = "text.prompt"
-): Promise<void> {
-  if (routeLocal(text, event)) return;
-  if (busy) {
-    hud.setStatus("Still cooking previous request...", "warn");
-    return;
-  }
-  busy = true;
-  const useClaude = !client.hasApiKey() && claudeCliAvailable;
-  hud.setStatus(
-    client.hasApiKey()
-      ? "Helium is cooking..."
-      : useClaude
-      ? `Claude Max is cooking "${text.slice(0, 48)}"...`
-      : "Running Local Demo command..."
-  );
-  try {
-    const playback = transportVersion;
-    if (useClaude) {
-      const { response, latencyMs } = await promptClaudeCli(text, state);
-      if (playback !== transportVersion) return;
-      claudeRequestCount += 1;
-      lastClaudeLatencyMs = latencyMs;
-      await applyResponse(response, event, "local");
-      refreshUsageHud();
-      return;
-    }
-    const response = await client.sendTextPrompt(text, state);
-    if (playback !== transportVersion) return;
-    await applyResponse(response, event);
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    hud.setStatus(msg, "error");
-    hud.pushEvent({
-      t: elapsedTimestamp(),
-      event: "system.info",
-      source: "system",
-      transcript: msg,
-    });
-  } finally {
-    busy = false;
-  }
-}
+// Goal (h): PTT hum-capture state
+let pttInProgress = false;
+let pttSpeechFired = false;
+let pttHumClip: string | null = null;
+let pttHumFinish: (() => void) | null = null;
+let pttGraceTimer: number | null = null;
 
 const voice = createVoiceCapture({
   onClipReady: (clip) => {
@@ -779,11 +931,6 @@ function clearTimedVocalTimers(): void {
   timedVocalTimers = [];
 }
 
-/**
- * Agent-triggered BPM-synced count-in + exact N-bar vocal take!
- * Flashes a 4-beat countdown on the TV, records for exact `bars`, auto-saves
- * to public/samples/vocals/take-N.wav, and reloads Strudel's vocal manifest.
- */
 async function handleTimedVocalRecord(bars: number, countInBars = 1): Promise<void> {
   clearTimedVocalTimers();
   if (vocalRecorder.isRecording()) {
@@ -976,7 +1123,7 @@ hud.mount(hudRoot, settings, {
   onExportMidi: handleExportMidi,
   onExportProject: handleExportProject,
   onToggleCouchMode: () => {
-    if (!client.hasApiKey() && speechSupported) {
+    if (!isUsingPaidGemini() && speechSupported) {
       if (speech.isContinuousActive()) {
         speech.stopContinuous();
         hud.setMicState({ couchActive: false, speaking: false, pttRecording: false });
@@ -1016,15 +1163,51 @@ hud.mount(hudRoot, settings, {
   onPushToTalkStart: () => {
     if (held) return;
     void audio.init();
-    if (!client.hasApiKey() && speechSupported) {
+
+    if (!isUsingPaidGemini() && speechSupported) {
+      // Goal (h): subscription mode — speech + parallel silent hum capture
+      pttInProgress = true;
+      pttSpeechFired = false;
+      pttHumClip = null;
+      if (pttGraceTimer !== null) window.clearTimeout(pttGraceTimer);
       speech.startOnce();
+      // Parallel hum capture (errors are silently ignored)
+      const capturePlayback = transportVersion;
+      try {
+        pttHumFinish = beginCapture(true, state.key, position, () => {}, (clip) => {
+          if (capturePlayback === transportVersion && clip) {
+            pttHumClip = clip;
+          }
+        });
+      } catch {
+        pttHumFinish = null;
+      }
       return;
     }
+
     void voice.startPushToTalk();
   },
   onPushToTalkEnd: () => {
-    if (!client.hasApiKey() && speechSupported) {
+    if (!isUsingPaidGemini() && speechSupported) {
       speech.stopOnce();
+      // Stop hum capture
+      try {
+        pttHumFinish?.();
+      } catch {
+        // ignore mic-sharing errors
+      }
+      pttHumFinish = null;
+      // Goal (h): grace window — if speech produced no words, use hum
+      pttGraceTimer = window.setTimeout(() => {
+        pttGraceTimer = null;
+        pttInProgress = false;
+        if (!pttSpeechFired && pttHumClip) {
+          mergeClip(pttHumClip);
+          hud.setStatus("Hummed melody layered on next bar!");
+        }
+        pttHumClip = null;
+        pttSpeechFired = false;
+      }, 250);
       return;
     }
     void voice.stopPushToTalk();
@@ -1042,15 +1225,15 @@ hud.mount(hudRoot, settings, {
     settings = next;
     saveSettings(next);
     client.setConfig({
-      apiKey: next.apiKey,
+      apiKey: next.provider === "gemini" ? next.apiKey : "",
       model: next.model,
       sessionCap: next.sessionCap,
     });
     voice.setSensitivity(next.sensitivity);
     refreshUsageHud();
     hud.setStatus(
-      next.apiKey
-        ? `Saved! Connected to ${next.model} (cap: ${next.sessionCap} req).`
+      isUsingPaidGemini()
+        ? `Saved! Gemini API connected to ${next.model} (cap: ${next.sessionCap} req).`
         : claudeCliAvailable
         ? "Saved! Using your Claude subscription via local Claude CLI ($0 API cost)."
         : "Saved! Running in zero-key Antigravity HMR + Local Mode."
@@ -1116,7 +1299,7 @@ if (import.meta.hot) {
 void checkClaudeCli().then((health) => {
   claudeCliAvailable = health.available;
   refreshUsageHud();
-  if (health.available && !client.hasApiKey()) {
+  if (health.available && !isUsingPaidGemini()) {
     hud.setStatus(
       speechSupported
         ? "Claude Max + Chrome Speech ready ($0 API cost) — talk or type anything!"

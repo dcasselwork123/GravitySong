@@ -33,6 +33,7 @@ export interface HudCallbacks {
     sessionCap: number;
     sensitivity: number;
     autoDuck: boolean;
+    provider: "subscription" | "gemini";
   }) => void;
 }
 
@@ -45,6 +46,7 @@ export interface HudController {
       sessionCap: number;
       sensitivity: number;
       autoDuck: boolean;
+      provider: "subscription" | "gemini";
     },
     callbacks: HudCallbacks
   ): void;
@@ -151,6 +153,7 @@ export function createHudController(): HudController {
 
   return {
     mount(root, initialSettings, callbacks) {
+      const provSub = initialSettings.provider !== "gemini";
       root.innerHTML = `
         <div class="hud-topbar hud-interactive">
           <div class="session-ribbon" id="hud-ribbon">
@@ -197,7 +200,14 @@ export function createHudController(): HudController {
             (Replace localhost with your PC's LAN IP on your phone)
           </div>
           <label class="field">
-            Gemini API Key (saved locally in browser only)
+            AI Provider
+            <select id="set-provider" style="width:100%;background:#111;color:#e2e8f0;border:1px solid #334155;padding:4px 8px;border-radius:4px;">
+              <option value="subscription" ${provSub ? "selected" : ""}>Claude Subscription ($0 API)</option>
+              <option value="gemini" ${!provSub ? "selected" : ""}>Gemini API (Paid per use)</option>
+            </select>
+          </label>
+          <label class="field">
+            Gemini API Key (required for Gemini provider)
             <input type="password" id="set-apikey" placeholder="AIza..." value="${escapeHtml(
               initialSettings.apiKey
             )}" />
@@ -339,7 +349,9 @@ export function createHudController(): HudController {
         const sessionCap = Number(root.querySelector<HTMLInputElement>("#set-cap")?.value ?? 60);
         const sensitivity = Number(root.querySelector<HTMLInputElement>("#set-sens")?.value ?? 0.045);
         const autoDuck = Boolean(root.querySelector<HTMLInputElement>("#set-duck")?.checked);
-        callbacks.onSaveSettings({ apiKey, model, sessionCap, sensitivity, autoDuck });
+        const providerVal = root.querySelector<HTMLSelectElement>("#set-provider")?.value ?? "subscription";
+        const provider: "subscription" | "gemini" = providerVal === "gemini" ? "gemini" : "subscription";
+        callbacks.onSaveSettings({ apiKey, model, sessionCap, sensitivity, autoDuck, provider });
         drawerEl?.classList.remove("open");
       });
 
@@ -494,14 +506,16 @@ export function createHudController(): HudController {
     renderUsage(stats, hasKey, localLabel) {
       if (!usageEl) return;
       if (!hasKey) {
-        const label = localLabel ?? `Local Mode (${stats.localRequests})`;
-        usageEl.innerHTML = `${escapeHtml(label)} · <strong>$0.0000</strong>`;
+        const label = localLabel ?? `Claude Sub ($0)`;
+        usageEl.innerHTML = `${escapeHtml(label)} · <strong style="color:#34d399;">$0.0000</strong>`;
+        usageEl.style.borderColor = "";
         return;
       }
       const totalTok = stats.inputTokens + stats.outputTokens + stats.thoughtsTokens;
-      usageEl.innerHTML = `Helium ${stats.geminiRequests}/${stats.sessionCap} · ${totalTok.toLocaleString()} tok · <strong>$${stats.estimatedUsd.toFixed(
+      usageEl.innerHTML = `<span style="color:#fbbf24;font-weight:700;">PAID Gemini API</span> · ${stats.geminiRequests}/${stats.sessionCap} · ${totalTok.toLocaleString()} tok · <strong style="color:#fbbf24;">$${stats.estimatedUsd.toFixed(
         4
       )}</strong>${stats.lastLatencyMs ? ` · ${stats.lastLatencyMs}ms` : ""}`;
+      usageEl.style.borderColor = "#fbbf24";
     },
 
     setMicState({ couchActive, speaking, pttRecording }) {
