@@ -102,6 +102,9 @@ export function createTvBroadcaster(opts: {
   let sse: EventSource | null = null;
   let pc: RTCPeerConnection | null = null;
   let pendingTvIce: RTCIceCandidateInit[] = [];
+  type ListenerPeer = { pc: RTCPeerConnection; pendingIce: RTCIceCandidateInit[] };
+  const MAX_LISTENERS = 4;
+  const listenerPeers = new Map<string, ListenerPeer>();
   let currentSession: SessionState | null = null;
   let overlayMode: TvOverlayMode = "stream";
   let lastStatsSummary = "Ready";
@@ -164,6 +167,89 @@ export function createTvBroadcaster(opts: {
       transcript: currentSession.lastSummary,
       ...extra,
     });
+  }
+
+  function closeListener(listenerId: string): void {
+    const lp = listenerPeers.get(listenerId);
+    if (lp) {
+      lp.pc.close();
+      listenerPeers.delete(listenerId);
+    }
+  }
+
+  async function createOfferForListener(listenerId: string): Promise<void> {
+    try {
+      await opts.ensureAudioReady();
+    } catch {
+      void postSignal("remote", { type: "phone-unavailable", listenerId, reason: "Audio not ready" });
+      return;
+    }
+
+    // Close the same id first so a reconnecting peer doesn't count toward the cap.
+    closeListener(listenerId);
+
+    if (listenerPeers.size >= MAX_LISTENERS) {
+      const oldestId = listenerPeers.keys().next().value;
+      if (oldestId !== undefined) closeListener(oldestId);
+    }
+
+    const lpc = new RTCPeerConnection({ iceServers: [] });
+    const lp: ListenerPeer = { pc: lpc, pendingIce: [] };
+    listenerPeers.set(listenerId, lp);
+
+    try {
+      const videoStream = compCanvas.captureStream(STREAM_FPS);
+      for (const track of videoStream.getVideoTracks()) {
+        const transceiver = lpc.addTransceiver(track, {
+          direction: "sendonly",
+          streams: [videoStream],
+        });
+        const codecs = RTCRtpSender.getCapabilities("video")?.codecs ?? [];
+        const h264 = codecs.filter((c) => c.mimeType.toLowerCase() === "video/h264");
+        const rest = codecs.filter((c) => c.mimeType.toLowerCase() !== "video/h264");
+        const ordered = [...h264, ...rest];
+        if (ordered.length > 0) transceiver.setCodecPreferences(ordered);
+      }
+    } catch {
+      // canvas captureStream unavailable — audio-only acceptable
+    }
+
+    const audioStream = opts.getAudioStream();
+    if (!audioStream) {
+      void postSignal("remote", { type: "phone-unavailable", listenerId, reason: "No audio stream" });
+      lpc.close();
+      listenerPeers.delete(listenerId);
+      return;
+    }
+    for (const track of audioStream.getAudioTracks()) {
+      lpc.addTrack(track, audioStream);
+    }
+
+    lpc.onicecandidate = (ev) => {
+      if (listenerPeers.get(listenerId) !== lp) return;
+      if (ev.candidate) {
+        void postSignal("remote", { type: "phone-ice", listenerId, candidate: ev.candidate });
+      }
+    };
+
+    lpc.onconnectionstatechange = () => {
+      if (lpc.connectionState === "failed" || lpc.connectionState === "closed") {
+        // Guard: only close if this peer is still the active one for this id,
+        // so a stale "closed" event from an old peer doesn't kill a reconnected peer.
+        if (listenerPeers.get(listenerId) === lp) closeListener(listenerId);
+      }
+    };
+
+    const offer = await lpc.createOffer();
+    const boostedOffer: RTCSessionDescriptionInit = {
+      type: offer.type,
+      sdp: offer.sdp ? boostOpusStereoSdp(offer.sdp) : offer.sdp,
+    };
+    await lpc.setLocalDescription(boostedOffer);
+    await waitForIceGathering(lpc);
+
+    if (listenerPeers.get(listenerId) !== lp) return;
+    void postSignal("remote", { type: "phone-offer", listenerId, sdp: lpc.localDescription });
   }
 
   function waitForIceGathering(peer: RTCPeerConnection): Promise<void> {
@@ -691,6 +777,7 @@ export function createTvBroadcaster(opts: {
           countInBars?: number;
           sdp?: RTCSessionDescriptionInit;
           candidate?: RTCIceCandidateInit;
+          listenerId?: string;
         };
         if (msg.type === "tv-ready") {
           void createOfferForTv();
@@ -721,6 +808,32 @@ export function createTvBroadcaster(opts: {
           } else {
             pendingTvIce.push(msg.candidate);
           }
+        } else if (msg.type === "phone-listen" && msg.listenerId) {
+          void createOfferForListener(msg.listenerId);
+        } else if (msg.type === "phone-answer" && msg.listenerId && msg.sdp) {
+          const lp = listenerPeers.get(msg.listenerId);
+          if (lp) {
+            void lp.pc
+              .setRemoteDescription(new RTCSessionDescription(msg.sdp))
+              .then(async () => {
+                const candidates = lp.pendingIce.splice(0);
+                for (const c of candidates) {
+                  await lp.pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {});
+                }
+              })
+              .catch(() => {});
+          }
+        } else if (msg.type === "phone-ice" && msg.listenerId && msg.candidate) {
+          const lp = listenerPeers.get(msg.listenerId);
+          if (lp) {
+            if (lp.pc.remoteDescription) {
+              void lp.pc.addIceCandidate(new RTCIceCandidate(msg.candidate)).catch(() => {});
+            } else {
+              lp.pendingIce.push(msg.candidate);
+            }
+          }
+        } else if (msg.type === "phone-stop" && msg.listenerId) {
+          closeListener(msg.listenerId);
         }
       } catch {
         // ignore malformed signaling packets
@@ -730,26 +843,27 @@ export function createTvBroadcaster(opts: {
   }
 
   function stop(): void {
-    active = false;
-    cancelAnimationFrame(rafId);
+    // Close only the TV WebRTC peer; keep SSE, RAF, and listener peers running so
+    // the phone remote and phone-listen stay connected.
     if (statsTimer !== null) {
       window.clearInterval(statsTimer);
       statsTimer = null;
     }
-    sse?.close();
-    sse = null;
     pc?.close();
     pc = null;
     opts.onStatus?.("TV Broadcast stopped.");
   }
 
   function replaceAudioStream(stream: MediaStream): void {
-    if (!pc) return;
     const nextTrack = stream.getAudioTracks()[0];
     if (!nextTrack) return;
-    const sender = pc.getSenders().find((s) => s.track?.kind === "audio");
-    if (sender) {
-      void sender.replaceTrack(nextTrack).catch(() => {});
+    if (pc) {
+      const sender = pc.getSenders().find((s) => s.track?.kind === "audio");
+      if (sender) void sender.replaceTrack(nextTrack).catch(() => {});
+    }
+    for (const lp of listenerPeers.values()) {
+      const sender = lp.pc.getSenders().find((s) => s.track?.kind === "audio");
+      if (sender) void sender.replaceTrack(nextTrack).catch(() => {});
     }
   }
 
@@ -780,7 +894,18 @@ export function createTvBroadcaster(opts: {
     },
     broadcastRemoteState,
     dispose() {
-      stop();
+      active = false;
+      cancelAnimationFrame(rafId);
+      if (statsTimer !== null) {
+        window.clearInterval(statsTimer);
+        statsTimer = null;
+      }
+      sse?.close();
+      sse = null;
+      pc?.close();
+      pc = null;
+      listenerPeers.forEach((lp) => lp.pc.close());
+      listenerPeers.clear();
     },
   };
 }

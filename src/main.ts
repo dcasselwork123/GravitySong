@@ -378,6 +378,7 @@ audio.onBroadcastAudioStreamChange((nextStream) => {
 
 stage.mount(canvas, state.visuals);
 tvBroadcaster.setSession(state);
+tvBroadcaster.start(); // connect signaling whenever the studio page is open
 
 async function applyResponse(
   response: GeminiLiveCodeResponse,
@@ -1083,6 +1084,10 @@ function handleExportProject(): void {
   hud.setStatus(`Exported editable Strudel arrangement: ${base}.strudel.js`);
 }
 
+// Tracks whether the user has explicitly armed the TV beam via the button toggle.
+// Signaling (SSE) is always active; this only guards whether audio is armed for TV.
+let tvManuallyStarted = false;
+
 hud.mount(hudRoot, settings, {
   onArmAudio: () => {
     void audio.init().then(async () => {
@@ -1094,12 +1099,14 @@ hud.mount(hudRoot, settings, {
     });
   },
   onToggleTvBroadcast: () => {
-    if (tvBroadcaster.isStreaming()) {
-      tvBroadcaster.stop();
+    if (tvManuallyStarted) {
+      tvBroadcaster.stop(); // closes TV peer only; signaling (SSE) stays alive
+      tvManuallyStarted = false;
       hud.setTvBroadcastState(false);
     } else {
       void audio.init().then(() => {
-        tvBroadcaster.start();
+        tvBroadcaster.start(); // idempotent — signaling already running
+        tvManuallyStarted = true;
         hud.setTvBroadcastState(true);
       });
     }
@@ -1312,8 +1319,9 @@ void checkClaudeCli().then((health) => {
 const autoBeam = new URLSearchParams(window.location.search).get("autobeam") === "1";
 if (autoBeam) {
   void audio.init().then(() => {
-    tvBroadcaster.start();
+    tvManuallyStarted = true;
     hud.setTvBroadcastState(true);
+    // tvBroadcaster.start() was already called at load; just arm audio here.
   });
 }
 
