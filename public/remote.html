@@ -374,10 +374,7 @@
           listenAudio.srcObject = new MediaStream();
           try {
             var primingPromise = listenAudio.play();
-            if (primingPromise) primingPromise.catch(function() {
-              // Priming rejection expected on empty stream; reset element to clean state
-              listenAudio.pause();
-            });
+            if (primingPromise) primingPromise.catch(function() {});
           } catch(e) {}
         }
 
