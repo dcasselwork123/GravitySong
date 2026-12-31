@@ -99,6 +99,7 @@ export function createTvBroadcaster(opts: {
   let rafId = 0;
   let lastDrawMs = 0;
   let statsTimer: number | null = null;
+  let hiddenFrameTimer: number | null = null;
   let sse: EventSource | null = null;
   let pc: RTCPeerConnection | null = null;
   let pendingTvIce: RTCIceCandidateInit[] = [];
@@ -450,6 +451,26 @@ export function createTvBroadcaster(opts: {
     ctx.restore();
   }
 
+  function stopHiddenTimer(): void {
+    if (hiddenFrameTimer !== null) {
+      window.clearInterval(hiddenFrameTimer);
+      hiddenFrameTimer = null;
+    }
+  }
+
+  function startHiddenTimer(): void {
+    if (hiddenFrameTimer !== null || !active) return;
+    hiddenFrameTimer = window.setInterval(renderCompositeFrame, FRAME_INTERVAL_MS);
+  }
+
+  function onVisibilityChange(): void {
+    if (document.hidden) {
+      startHiddenTimer();
+    } else {
+      stopHiddenTimer();
+    }
+  }
+
   function renderCompositeFrame(nowMs = performance.now()): void {
     if (!active || !ctx2d) return;
     rafId = requestAnimationFrame(renderCompositeFrame);
@@ -764,6 +785,8 @@ export function createTvBroadcaster(opts: {
     if (active) return;
     active = true;
     rafId = requestAnimationFrame(renderCompositeFrame);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    if (document.hidden) startHiddenTimer();
 
     sse = new EventSource("/api/rtc/events?role=studio");
     sse.onmessage = (ev) => {
@@ -900,6 +923,8 @@ export function createTvBroadcaster(opts: {
         window.clearInterval(statsTimer);
         statsTimer = null;
       }
+      stopHiddenTimer();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       sse?.close();
       sse = null;
       pc?.close();

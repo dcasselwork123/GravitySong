@@ -231,9 +231,13 @@
         <button id="btn-listen" style="flex:1;min-height:52px;font-size:14px;font-weight:700;letter-spacing:0.06em;">🔊 LISTEN ON PHONE</button>
         <button id="btn-airplay" style="min-height:52px;padding:10px 12px;font-size:14px;" title="AirPlay to Apple TV">📺 AirPlay</button>
       </div>
-      <div id="listen-status" style="font-size:12px;color:rgba(248,245,255,0.60);min-height:14px;text-align:center;margin-bottom:6px;"></div>
-      <video id="listen-video" playsinline webkit-playsinline autoplay controls x-webkit-airplay="allow"
+      <div id="listen-status" style="font-size:12px;color:rgba(248,245,255,0.60);min-height:14px;text-align:center;margin-bottom:6px;cursor:pointer;" title="Tap to resume audio"></div>
+      <div id="phone-mute-banner" style="display:none;font-size:11px;color:#fbbf24;text-align:center;padding:2px 0;margin-bottom:4px;">📱 PC muted — music playing here</div>
+      <!-- video: visual preview + AirPlay carrier (muted locally; unmuted on AirPlay target) -->
+      <video id="listen-video" playsinline webkit-playsinline muted autoplay controls x-webkit-airplay="allow"
         style="display:none;width:100%;aspect-ratio:16/9;border-radius:10px;background:#000;margin-bottom:8px;max-height:220px;object-fit:contain;"></video>
+      <!-- audio: dedicated element for local phone playback (iOS plays this even when studio tab is backgrounded) -->
+      <audio id="listen-audio" playsinline style="display:none;"></audio>
       <div class="mic-status" id="mic-status">Open the studio page on your PC, then tap to send a voice command.</div>
       <div class="mic-transcript" id="mic-transcript"></div>
     </div>
@@ -346,15 +350,39 @@
         var activeStream = null;
         var activeChunks = [];
         var listenActive = false;
-        var listenStream = null;
+        var listenStream = null;      // combined video+audio stream for video element (AirPlay)
+        var audioOnlyStream = null;   // audio-only stream for dedicated audio element
         var listenerId = null;
         var listenPc = null;
         var pendingListenIce = [];
         var listenAnswerTimeout = null;
+        var audioPlayBlocked = false;
         var listenVideo = document.getElementById("listen-video");
+        var listenAudio = document.getElementById("listen-audio");
         var listenStatus = document.getElementById("listen-status");
         var listenBtn = document.getElementById("btn-listen");
         var airplayBtn = document.getElementById("btn-airplay");
+        var phoneMuteBanner = document.getElementById("phone-mute-banner");
+
+        // Unlock the audio element and set iOS audio session during the user gesture.
+        function unlockAudioElement() {
+          if (navigator.audioSession) {
+            try { navigator.audioSession.type = "playback"; } catch(e) {}
+          }
+          if (!listenAudio) return;
+          listenAudio.muted = false;
+          listenAudio.srcObject = new MediaStream();
+          listenAudio.play().catch(function() {});
+        }
+
+        function resumeAudio() {
+          if (!listenAudio || listenAudio.srcObject === null) return;
+          listenAudio.muted = false;
+          listenAudio.play().then(function() {
+            audioPlayBlocked = false;
+            if (listenStatus && listenActive) listenStatus.textContent = "● Live";
+          }).catch(function() {});
+        }
 
         function flash(msg) {
           toastEl.textContent = msg;
@@ -391,8 +419,11 @@
             listenPc = null;
           }
           if (sendStop && listenerId) sendPhoneSignal("phone-stop", { listenerId: listenerId });
-          if (listenVideo) { listenVideo.pause(); listenVideo.srcObject = null; listenVideo.style.display = "none"; }
+          if (listenAudio) { listenAudio.pause(); listenAudio.srcObject = null; }
+          if (listenVideo) { listenVideo.pause(); listenVideo.srcObject = null; listenVideo.muted = true; listenVideo.style.display = "none"; }
           listenStream = null;
+          audioOnlyStream = null;
+          audioPlayBlocked = false;
           pendingListenIce = [];
           listenActive = false;
           listenerId = null;
@@ -417,26 +448,49 @@
           }
           if (listenAnswerTimeout) { clearTimeout(listenAnswerTimeout); listenAnswerTimeout = null; }
           pendingListenIce = [];
+          audioPlayBlocked = false;
           listenActive = true;
-          listenStream = new MediaStream();
+          listenStream = new MediaStream();      // video+audio for video element (AirPlay carrier)
+          audioOnlyStream = new MediaStream();   // audio-only for dedicated audio element
           listenerId = Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
           if (listenBtn) { listenBtn.textContent = "🔇 STOP LISTENING"; listenBtn.classList.add("active"); }
           if (listenStatus) listenStatus.textContent = "Connecting...";
           listenPc = new RTCPeerConnection({ iceServers: [] });
           var currentPc = listenPc;
           var currentId = listenerId;
-          var currentStream = listenStream;
+          var currentAudioStream = audioOnlyStream;
+          var currentListenStream = listenStream;
           listenPc.ontrack = function (evt) {
             if (currentPc !== listenPc) return;
-            // Always add to our single session stream — the studio sends video and audio
-            // in two separate MediaStreams, so evt.streams[0] differs per track.
-            currentStream.addTrack(evt.track);
-            listenVideo.srcObject = currentStream; // re-assign after each track helps browsers route audio
-            listenVideo.muted = false;
-            listenVideo.style.display = "block";
-            listenVideo.play().catch(function () {
-              if (listenStatus) listenStatus.textContent = "Tap the video to start sound";
-            });
+            var track = evt.track;
+            // Combined stream for the video element (needed for AirPlay to carry audio)
+            currentListenStream.addTrack(track);
+            if (track.kind === "audio") {
+              // Audio-only stream for dedicated audio element — plays locally even when studio tab is hidden
+              currentAudioStream.addTrack(track);
+              if (listenAudio) {
+                listenAudio.srcObject = currentAudioStream;
+                listenAudio.muted = false;
+                listenAudio.play().then(function() {
+                  audioPlayBlocked = false;
+                  // Only update status if no blocked message is already shown
+                  if (listenStatus && listenStatus.textContent !== "Tap here to hear audio") {
+                    listenStatus.textContent = "● Live";
+                  }
+                }).catch(function () {
+                  audioPlayBlocked = true;
+                  if (listenStatus) listenStatus.textContent = "Tap here to hear audio";
+                });
+              }
+            } else if (track.kind === "video") {
+              // Muted visual preview; AirPlay unmutes via event handler below
+              if (listenVideo) {
+                listenVideo.srcObject = currentListenStream;
+                listenVideo.muted = true;
+                listenVideo.style.display = "block";
+                listenVideo.play().catch(function() {});
+              }
+            }
           };
           listenPc.onicecandidate = function (evt) {
             if (currentPc !== listenPc || !currentId) return;
@@ -446,7 +500,8 @@
             if (currentPc !== listenPc) return;
             var state = listenPc.connectionState;
             if (state === "connected") {
-              if (listenStatus) listenStatus.textContent = "● Live";
+              // Only show "● Live" if audio isn't blocked; don't clobber a blocked warning
+              if (listenStatus && !audioPlayBlocked) listenStatus.textContent = "● Live";
             } else if (state === "failed") {
               if (listenStatus) listenStatus.textContent = "Connection failed — tap Listen to retry";
               stopListening(false);
@@ -509,6 +564,9 @@
                 vocalBtn.textContent = msg.vocalRecording ? "■ Save Vocal" : "🎤 Rec Vocal";
               }
               if (msg.overlayMode) updateOverlayButtons(msg.overlayMode);
+              if (phoneMuteBanner) {
+                phoneMuteBanner.style.display = msg.pcMuted ? "block" : "none";
+              }
             } else if (msg.type === "phone-offer" && msg.listenerId === listenerId && listenPc && msg.sdp) {
               if (listenAnswerTimeout) { clearTimeout(listenAnswerTimeout); listenAnswerTimeout = null; }
               var offerPc = listenPc;
@@ -854,21 +912,33 @@
             if (listenActive) {
               stopListening(true);
             } else {
-              // iOS Safari: prime autoplay policy during the user gesture before ontrack fires
-              listenVideo.muted = false;
-              listenVideo.srcObject = new MediaStream();
-              listenVideo.play().catch(function () {});
+              // Synchronously unlock audio and set iOS audio session during the user gesture
+              unlockAudioElement();
               startListening();
             }
           });
         }
 
+        // Tap the status line to resume blocked playback
+        if (listenStatus) {
+          listenStatus.addEventListener("click", function () {
+            if (audioPlayBlocked && listenActive) resumeAudio();
+          });
+        }
+
+        // Video element click: also try resuming blocked audio
         if (listenVideo) {
           listenVideo.addEventListener("click", function () {
-            if (listenVideo.paused) {
-              listenVideo.muted = false;
-              listenVideo.play().catch(function () {});
-            }
+            if (audioPlayBlocked && listenActive) resumeAudio();
+          });
+        }
+
+        // AirPlay: when sent to wireless target, unmute video (it carries audio) and mute local audio element
+        if (listenVideo) {
+          listenVideo.addEventListener("webkitcurrentplaybacktargetiswirelesschanged", function () {
+            var isWireless = listenVideo.webkitCurrentPlaybackTargetIsWireless;
+            listenVideo.muted = !isWireless;
+            if (listenAudio) listenAudio.muted = !!isWireless;
           });
         }
 
