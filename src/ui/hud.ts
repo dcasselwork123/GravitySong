@@ -57,7 +57,7 @@ export interface HudController {
   setVocalRecordingState(recording: boolean, seconds?: number): void;
   setBeatIndex(beatIndex: number, isPlaying: boolean): void;
   pushEvent(event: StreamEvent): void;
-  renderUsage(stats: UsageStats, hasKey: boolean): void;
+  renderUsage(stats: UsageStats, hasKey: boolean, localLabel?: string): void;
   setMicState(opts: { couchActive: boolean; speaking: boolean; pttRecording: boolean }): void;
   setMicLevel(rms: number, threshold: number): void;
   setStatus(message: string, level?: "info" | "warn" | "error"): void;
@@ -491,10 +491,11 @@ export function createHudController(): HudController {
       }
     },
 
-    renderUsage(stats, hasKey) {
+    renderUsage(stats, hasKey, localLabel) {
       if (!usageEl) return;
       if (!hasKey) {
-        usageEl.innerHTML = `Local Mode (${stats.localRequests}) · <strong>$0.0000</strong>`;
+        const label = localLabel ?? `Local Mode (${stats.localRequests})`;
+        usageEl.innerHTML = `${escapeHtml(label)} · <strong>$0.0000</strong>`;
         return;
       }
       const totalTok = stats.inputTokens + stats.outputTokens + stats.thoughtsTokens;

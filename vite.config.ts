@@ -840,8 +840,236 @@ function yue2BridgePlugin(): Plugin {
   };
 }
 
+function resolveClaudeBinary(): string | null {
+  const candidates = [
+    process.env.CLAUDE_BIN,
+    process.env.APPDATA
+      ? resolve(process.env.APPDATA, "npm", "node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe")
+      : undefined,
+    "claude",
+  ].filter((v): v is string => Boolean(v));
+
+  for (const candidate of candidates) {
+    if (candidate === "claude" || existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+function extractJsonObject(raw: string): Record<string, unknown> | null {
+  const trimmed = raw.trim();
+  const unfenced = trimmed
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+  try {
+    const parsed = JSON.parse(unfenced);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // Fallback to outer brace extraction
+  }
+  const first = unfenced.indexOf("{");
+  const last = unfenced.lastIndexOf("}");
+  if (first >= 0 && last > first) {
+    try {
+      const parsed = JSON.parse(unfenced.slice(first, last + 1));
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+/**
+ * Local Claude Code CLI bridge (/api/claude/*) so users with a Claude Pro/Max
+ * subscription can generate live Strudel music + Three.js worlds with zero API key billing.
+ */
+function claudeCliBridgePlugin(): Plugin {
+  return {
+    name: "disco-claude-cli-bridge",
+    configureServer(server) {
+      server.middlewares.use("/api/claude/health", (_req: IncomingMessage, res: ServerResponse) => {
+        res.setHeader("Access-Control-Allow-Origin", "*");
+        res.setHeader("Content-Type", "application/json");
+        const binary = resolveClaudeBinary();
+        res.writeHead(200);
+        res.end(
+          JSON.stringify({
+            ok: Boolean(binary),
+            available: Boolean(binary),
+            binary: binary ? basename(binary) : null,
+          })
+        );
+      });
+
+      server.middlewares.use("/api/claude/prompt", (req: IncomingMessage, res: ServerResponse) => {
+        res.setHeader("Access-Control-Allow-Origin", "*");
+        res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+        res.setHeader("Access-Control-Allow-Methods", "POST,OPTIONS");
+        if (req.method === "OPTIONS") {
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+        if (req.method !== "POST") {
+          res.writeHead(405, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: false, error: "Method not allowed" }));
+          return;
+        }
+
+        const chunks: Buffer[] = [];
+        let total = 0;
+        req.on("data", (chunk: Buffer) => {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          total += buf.length;
+          if (total <= 256 * 1024) chunks.push(buf);
+        });
+        req.on("end", () => {
+          if (total > 256 * 1024) {
+            res.writeHead(413, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ ok: false, error: "Payload too large" }));
+            return;
+          }
+
+          let body: { prompt?: string; state?: unknown; systemPrompt?: string; model?: string };
+          try {
+            body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+          } catch {
+            res.writeHead(400, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ ok: false, error: "Invalid JSON body" }));
+            return;
+          }
+
+          const userPrompt = String(body.prompt ?? "").trim();
+          if (!userPrompt) {
+            res.writeHead(400, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ ok: false, error: "Empty prompt" }));
+            return;
+          }
+
+          const binary = resolveClaudeBinary();
+          if (!binary) {
+            res.writeHead(503, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ ok: false, error: "Claude CLI not found on PATH" }));
+            return;
+          }
+
+          const model =
+            body.model === "opus" || body.model === "haiku" || body.model === "sonnet"
+              ? body.model
+              : "sonnet";
+          const startedAt = Date.now();
+          const fullPrompt = [
+            body.systemPrompt ?? "",
+            "",
+            "IMPORTANT: Return ONLY a single valid JSON object (no markdown fences, no commentary before or after).",
+            "",
+            `CURRENT_SESSION_STATE_JSON:\n${JSON.stringify(body.state ?? {})}`,
+            "",
+            `USER_REQUEST: ${userPrompt}`,
+          ].join("\n");
+
+          const args = [
+            "-p",
+            "--output-format",
+            "json",
+            "--tools",
+            "",
+            "--no-session-persistence",
+            "--disable-slash-commands",
+            "--strict-mcp-config",
+            "--model",
+            model,
+            "--effort",
+            "low",
+          ];
+
+          const child = spawn(binary, args, {
+            shell: process.platform === "win32" && binary === "claude",
+            stdio: ["pipe", "pipe", "pipe"],
+          });
+
+          let stdout = "";
+          let stderr = "";
+          let settled = false;
+
+          const finish = (status: number, payload: Record<string, unknown>) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            res.writeHead(status, { "Content-Type": "application/json" });
+            res.end(JSON.stringify(payload));
+          };
+
+          const timer = setTimeout(() => {
+            try {
+              child.kill("SIGKILL");
+            } catch {
+              // ignore
+            }
+            finish(504, { ok: false, error: "Claude CLI timed out after 90s" });
+          }, 90_000);
+
+          child.stdout.on("data", (d: Buffer) => {
+            stdout += d.toString("utf8");
+          });
+          child.stderr.on("data", (d: Buffer) => {
+            stderr += d.toString("utf8");
+          });
+          child.on("error", (err) => {
+            finish(500, { ok: false, error: `Failed to spawn Claude CLI: ${err.message}` });
+          });
+          child.on("close", (code) => {
+            const latencyMs = Date.now() - startedAt;
+            let resultText = stdout;
+            try {
+              const envelope = JSON.parse(stdout) as { result?: unknown; is_error?: boolean };
+              if (envelope.is_error) {
+                finish(502, { ok: false, error: String(envelope.result ?? "Claude CLI error") });
+                return;
+              }
+              if (typeof envelope.result === "string") {
+                resultText = envelope.result;
+              }
+            } catch {
+              // Fallback to raw stdout parsing
+            }
+            if (code !== 0) {
+              finish(502, {
+                ok: false,
+                error: stderr.trim() || resultText.trim() || `Claude CLI exited with code ${code}`,
+              });
+              return;
+            }
+
+            const parsed = extractJsonObject(resultText);
+            if (!parsed || typeof parsed.strudelCode !== "string") {
+              finish(502, {
+                ok: false,
+                error: "Claude CLI did not return valid live-code JSON",
+                raw: resultText.slice(0, 600),
+              });
+              return;
+            }
+            finish(200, { ok: true, response: parsed, latencyMs, model });
+          });
+
+          child.stdin.write(fullPrompt, "utf8");
+          child.stdin.end();
+        });
+      });
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [tvSignalingPlugin(), yue2BridgePlugin()],
+  plugins: [tvSignalingPlugin(), yue2BridgePlugin(), claudeCliBridgePlugin()],
   server: {
     host: "0.0.0.0",
     port: 5173,

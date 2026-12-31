@@ -9,6 +9,12 @@ import {
   triggerFileDownload,
 } from "./export/dawExport";
 import { createLiveCoderClient } from "./gemini/client";
+import {
+  checkClaudeCli,
+  createSpeechTranscriber,
+  isSpeechRecognitionSupported,
+  promptClaudeCli,
+} from "./gemini/claudeBridge";
 import { GEMINI_DEFAULTS, USAGE_GUARDRAILS } from "./gemini/schema";
 import { LIVE_SCENE } from "./live/scene";
 import { parseCouchConductorCommand } from "./audio/yue2Superstudio";
@@ -353,7 +359,7 @@ async function applyResponse(
   syncHistoryHud();
   tvBroadcaster.setSession(state);
   hud.renderSession(state);
-  hud.renderUsage(client.getUsageStats(), client.hasApiKey());
+  refreshUsageHud();
 
   tvBroadcaster.showToast(
     `⚡ ${state.genre.toUpperCase()} · ${state.bpm} BPM`,
@@ -569,19 +575,78 @@ async function handleClip(clip: RecordedClip): Promise<void> {
   }
 }
 
-async function handleText(text: string): Promise<void> {
-  if (routeLocal(text, "text.prompt")) return;
+let claudeCliAvailable = false;
+let claudeRequestCount = 0;
+let lastClaudeLatencyMs = 0;
+const speechSupported = isSpeechRecognitionSupported();
+
+function currentLocalUsageLabel(): string | undefined {
+  if (!claudeCliAvailable) return undefined;
+  const lat = lastClaudeLatencyMs ? ` · ${lastClaudeLatencyMs}ms` : "";
+  return `Claude Max (${claudeRequestCount})${lat}`;
+}
+
+function refreshUsageHud(): void {
+  hud.renderUsage(client.getUsageStats(), client.hasApiKey(), currentLocalUsageLabel());
+}
+
+const speech = createSpeechTranscriber({
+  onInterim: (text) => {
+    hud.setStatus(`Heard: "${text}"`);
+  },
+  onFinal: (text) => {
+    hud.setStatus(`Voice: "${text}"`);
+    void handleText(text, "voice.prompt");
+  },
+  onActiveChange: (active) => {
+    if (speech.isContinuousActive()) {
+      hud.setMicState({ couchActive: true, speaking: false, pttRecording: false });
+    } else {
+      hud.setMicState({ couchActive: false, speaking: active, pttRecording: active });
+    }
+  },
+  onError: (message) => {
+    hud.setMicState({
+      couchActive: speech.isContinuousActive(),
+      speaking: false,
+      pttRecording: false,
+    });
+    hud.setStatus(`Mic error: ${message}`, "error");
+  },
+});
+
+async function handleText(
+  text: string,
+  event: "voice.prompt" | "text.prompt" = "text.prompt"
+): Promise<void> {
+  if (routeLocal(text, event)) return;
   if (busy) {
     hud.setStatus("Still cooking previous request...", "warn");
     return;
   }
   busy = true;
-  hud.setStatus(client.hasApiKey() ? "Helium is cooking..." : "Running Local Demo command...");
+  const useClaude = !client.hasApiKey() && claudeCliAvailable;
+  hud.setStatus(
+    client.hasApiKey()
+      ? "Helium is cooking..."
+      : useClaude
+      ? `Claude Max is cooking "${text.slice(0, 48)}"...`
+      : "Running Local Demo command..."
+  );
   try {
     const playback = transportVersion;
+    if (useClaude) {
+      const { response, latencyMs } = await promptClaudeCli(text, state);
+      if (playback !== transportVersion) return;
+      claudeRequestCount += 1;
+      lastClaudeLatencyMs = latencyMs;
+      await applyResponse(response, event, "local");
+      refreshUsageHud();
+      return;
+    }
     const response = await client.sendTextPrompt(text, state);
     if (playback !== transportVersion) return;
-    await applyResponse(response, "text.prompt");
+    await applyResponse(response, event);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     hud.setStatus(msg, "error");
@@ -659,7 +724,9 @@ window.addEventListener("keydown", e => {
   } else if (key === "h" || key === "b") {
     if (voice.isRecording() && !voice.isCouchModeActive()) return;
     const resume = voice.isCouchModeActive();
+    const resumeSpeech = speech.isContinuousActive();
     if (resume) voice.stopCouchMode();
+    if (resumeSpeech) speech.stopContinuous();
     midi.cancel();
     idleStart = performance.now();
     const playback = transportVersion;
@@ -669,6 +736,7 @@ window.addEventListener("keydown", e => {
     held = { key, finish: () => {
       finish();
       if (resume) void voice.startCouchMode();
+      if (resumeSpeech) speech.startContinuous();
     } };
   } else if (key.length === 1 && piano.includes(key)) midi.hit(60 + piano.indexOf(key));
 });
@@ -908,6 +976,23 @@ hud.mount(hudRoot, settings, {
   onExportMidi: handleExportMidi,
   onExportProject: handleExportProject,
   onToggleCouchMode: () => {
+    if (!client.hasApiKey() && speechSupported) {
+      if (speech.isContinuousActive()) {
+        speech.stopContinuous();
+        hud.setMicState({ couchActive: false, speaking: false, pttRecording: false });
+        hud.setStatus("Couch Mic turned OFF.");
+      } else {
+        void audio.init();
+        speech.startContinuous();
+        hud.setMicState({ couchActive: true, speaking: false, pttRecording: false });
+        hud.setStatus(
+          claudeCliAvailable
+            ? "Couch Mic LIVE (Chrome Speech → Claude Max, $0 API cost) — just talk!"
+            : "Couch Mic LIVE (Chrome Speech, $0 API cost) — say commands like '128 bpm' or 'mute bass'."
+        );
+      }
+      return;
+    }
     if (voice.isCouchModeActive()) {
       voice.stopCouchMode();
       audio.setDucked(false);
@@ -931,9 +1016,17 @@ hud.mount(hudRoot, settings, {
   onPushToTalkStart: () => {
     if (held) return;
     void audio.init();
+    if (!client.hasApiKey() && speechSupported) {
+      speech.startOnce();
+      return;
+    }
     void voice.startPushToTalk();
   },
   onPushToTalkEnd: () => {
+    if (!client.hasApiKey() && speechSupported) {
+      speech.stopOnce();
+      return;
+    }
     void voice.stopPushToTalk();
   },
   onStopAudio: () => {
@@ -954,10 +1047,12 @@ hud.mount(hudRoot, settings, {
       sessionCap: next.sessionCap,
     });
     voice.setSensitivity(next.sensitivity);
-    hud.renderUsage(client.getUsageStats(), client.hasApiKey());
+    refreshUsageHud();
     hud.setStatus(
       next.apiKey
         ? `Saved! Connected to ${next.model} (cap: ${next.sessionCap} req).`
+        : claudeCliAvailable
+        ? "Saved! Using your Claude subscription via local Claude CLI ($0 API cost)."
         : "Saved! Running in zero-key Antigravity HMR + Local Mode."
     );
   },
@@ -971,7 +1066,7 @@ if (LIVE_SCENE.strudelCode || LIVE_SCENE.visualCode) {
   state = applyLiveCodeResponse(state, LIVE_SCENE, false);
   tvBroadcaster.setSession(state);
   hud.renderSession(state);
-  hud.renderUsage(client.getUsageStats(), client.hasApiKey());
+  refreshUsageHud();
   stage.updateVisuals(state.visuals);
   stage.setLiveTypography({
     songTitle: state.songTitle,
@@ -995,7 +1090,7 @@ if (LIVE_SCENE.strudelCode || LIVE_SCENE.visualCode) {
   tvBroadcaster.pushEvent(initEv);
 } else {
   hud.renderSession(state);
-  hud.renderUsage(client.getUsageStats(), client.hasApiKey());
+  refreshUsageHud();
   hud.pushEvent({
     t: elapsedTimestamp(),
     event: "system.info",
@@ -1016,6 +1111,19 @@ if (import.meta.hot) {
     }
   });
 }
+
+// Detect local Claude Code CLI bridge (uses existing Claude Pro/Max subscription at $0 API cost)
+void checkClaudeCli().then((health) => {
+  claudeCliAvailable = health.available;
+  refreshUsageHud();
+  if (health.available && !client.hasApiKey()) {
+    hud.setStatus(
+      speechSupported
+        ? "Claude Max + Chrome Speech ready ($0 API cost) — talk or type anything!"
+        : "Claude Max ready ($0 API cost) — type any music or 3D world request!"
+    );
+  }
+});
 
 // Auto-arm & auto-beam when launched by TV Auto-Wake (?autobeam=1)
 const autoBeam = new URLSearchParams(window.location.search).get("autobeam") === "1";
