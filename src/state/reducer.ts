@@ -114,9 +114,9 @@ export function createBlankSessionState(): SessionState {
     visualCode: "",
     visuals: {
       archetype: "disco_ball",
-      palette: ["#ff3b9a", "#ffb84d", "#6a3dff"],
-      intensity: 0.75,
-      bloom: 0.85,
+      palette: ["#ff1e56", "#00d4ff", "#7b2dff"],
+      intensity: 0.85,
+      bloom: 0.9,
       cameraSpeed: 0.45,
       fogDensity: 0.022,
     },

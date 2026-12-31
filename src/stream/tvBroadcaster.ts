@@ -81,6 +81,7 @@ export function createTvBroadcaster(opts: {
   onRemoteCommand?: (command: RemoteCommand) => void;
   onStatus?: (status: string) => void;
   onPhoneListenerChange?: (connectedCount: number) => void;
+  onBroadcastStateChange?: (streaming: boolean) => void;
 }): TvBroadcaster {
   const compCanvas = document.createElement("canvas");
   compCanvas.width = STREAM_W;
@@ -180,6 +181,15 @@ export function createTvBroadcaster(opts: {
     });
   }
 
+  let lastNotifiedBroadcast = false;
+  function notifyBroadcastState(): void {
+    const live = pc?.connectionState === "connected" || connectedListeners.size > 0;
+    if (live !== lastNotifiedBroadcast) {
+      lastNotifiedBroadcast = live;
+      opts.onBroadcastStateChange?.(live);
+    }
+  }
+
   function closeTvPeer(): void {
     if (statsTimer !== null) {
       window.clearInterval(statsTimer);
@@ -191,6 +201,7 @@ export function createTvBroadcaster(opts: {
       pc.close();
       pc = null;
     }
+    notifyBroadcastState();
   }
 
   function closeListener(listenerId: string): void {
@@ -208,6 +219,7 @@ export function createTvBroadcaster(opts: {
     }
     if (connectedListeners.delete(listenerId)) {
       opts.onPhoneListenerChange?.(connectedListeners.size);
+      notifyBroadcastState();
     }
   }
 
@@ -276,6 +288,7 @@ export function createTvBroadcaster(opts: {
         if (!connectedListeners.has(listenerId)) {
           connectedListeners.add(listenerId);
           opts.onPhoneListenerChange?.(connectedListeners.size);
+          notifyBroadcastState();
         }
       } else if (state === "disconnected") {
         // Grace period: restore PC audio if still disconnected after 5s
@@ -830,9 +843,11 @@ export function createTvBroadcaster(opts: {
         opts.onConnected?.();
         startStatsMonitor(peer);
         broadcastRemoteState();
+        notifyBroadcastState();
       } else if (peer.connectionState === "disconnected" || peer.connectionState === "failed") {
         opts.onStatus?.("TV disconnected — waiting for Samsung TV app...");
         broadcastRemoteState();
+        notifyBroadcastState();
       }
     };
 
