@@ -531,7 +531,17 @@ export function createLiveAudioEngine(): LiveAudioEngine {
       if (!playing) origin = 0;
       else if (resetBarClock) origin = Math.floor(position());
       scheduler?.setCps(currentBpm / 240);
-      if (!await strudel.evaluate(trimmed)) throw new Error("Invalid Strudel code");
+      let strudelError: string | undefined;
+      const prevErr = console.error;
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      console.error = (...a: any[]) => { if (!strudelError) strudelError = a.map(String).join(" "); prevErr(...a); };
+      let evalOk: unknown;
+      try {
+        evalOk = await strudel.evaluate(trimmed);
+      } finally {
+        console.error = prevErr;
+      }
+      if (!evalOk) throw new Error(strudelError ? `Invalid Strudel code: ${strudelError}` : "Invalid Strudel code");
       if (ticket !== generation && !playing) {
         strudel.hush();
         return { ok: false, rolledBack: false, error: "Superseded" };
