@@ -156,6 +156,18 @@ let favorites = loadFavorites();
 // Goal (a): StudioRig maintained alongside SessionState
 let currentRig: StudioRig = defaultRig();
 
+function syncRigToCustomCode(nextState: SessionState): void {
+  currentRig = {
+    style: nextState.genre,
+    key: nextState.key,
+    bpm: nextState.bpm,
+    chords: currentRig.chords,
+    archetype: nextState.visuals.archetype,
+    tracks: {},
+    customCode: nextState.strudelCode,
+  };
+}
+
 // Goal (c): FIFO command queue
 interface QueuedCommand {
   text: string;
@@ -399,10 +411,13 @@ async function applyResponse(
   eventType: "voice.prompt" | "text.prompt" | "audio.swap",
   sourceOverride?: "gemini" | "local" | "system",
   target = applyLiveCodeResponse(state, response),
-  scheduled = false
-): Promise<void> {
+  scheduled = false,
+  prevRigSnapshot: StudioRig = currentRig
+): Promise<boolean> {
   if (!scheduled && state.queuedScene && !target.queuedScene) audio.cancelScene();
   const playback = transportVersion;
+  const prevState = state;
+  const prevRig = prevRigSnapshot;
   const prevRevision = state.revision;
   const prevVisualRevision = state.visualRevision;
   state = target;
@@ -410,6 +425,26 @@ async function applyResponse(
   tvBroadcaster.setSession(state);
   hud.renderSession(state);
   refreshUsageHud();
+
+  const rollbackToPrev = (error?: string, rolledBack?: boolean): false => {
+    state = prevState;
+    currentRig = prevRig;
+    syncHistoryHud();
+    tvBroadcaster.setSession(state);
+    hud.renderSession(state);
+    refreshUsageHud();
+    hud.pushEvent({
+      t: elapsedTimestamp(),
+      event: "system.info",
+      source: "system",
+      transcript: rolledBack
+        ? "Audio syntax hiccup — smoothly kept previous groove playing."
+        : "Could not evaluate generated Strudel pattern.",
+      note: error,
+    });
+    hud.setStatus(`Audio eval error (auto-protected): ${error ?? "unknown"}`, "warn");
+    return false;
+  };
 
   tvBroadcaster.showToast(
     `⚡ ${state.genre.toUpperCase()} · ${state.bpm} BPM`,
@@ -458,7 +493,7 @@ async function applyResponse(
   if (!scheduled && (state.revision !== prevRevision || response.intent.action === "compose.clear")) {
     if (state.sampleUrls.length > 0) {
       await audio.loadSampleUrls(state.sampleUrls);
-      if (playback !== transportVersion || state.revision !== target.revision) return;
+      if (playback !== transportVersion || state.revision !== target.revision) return true;
     }
     const resetClock = state.sections.length > 0 && response.sections !== undefined;
 
@@ -483,17 +518,8 @@ async function applyResponse(
         if (evalResult.ok) {
           stage.triggerTransitionPulse(1.0);
           hud.setStatus(`Live: ${state.genre} @ ${state.bpm} BPM (${state.key})`);
-        } else {
-          hud.pushEvent({
-            t: elapsedTimestamp(),
-            event: "system.info",
-            source: "system",
-            transcript: evalResult.rolledBack
-              ? "Audio syntax hiccup — smoothly kept previous groove playing."
-              : "Could not evaluate generated Strudel pattern.",
-            note: evalResult.error,
-          });
-          hud.setStatus(`Audio eval error (auto-protected): ${evalResult.error ?? "unknown"}`, "warn");
+        } else if (evalResult.error !== "Superseded") {
+          return rollbackToPrev(evalResult.error, evalResult.rolledBack);
         }
       }
     } else {
@@ -506,20 +532,12 @@ async function applyResponse(
             ? `Live: ${state.genre} @ ${state.bpm} BPM (${state.key})`
             : "Blank canvas — ready for your next idea."
         );
-      } else {
-        hud.pushEvent({
-          t: elapsedTimestamp(),
-          event: "system.info",
-          source: "system",
-          transcript: evalResult.rolledBack
-            ? "Audio syntax hiccup — smoothly kept previous groove playing."
-            : "Could not evaluate generated Strudel pattern.",
-          note: evalResult.error,
-        });
-        hud.setStatus(`Audio eval error (auto-protected): ${evalResult.error ?? "unknown"}`, "warn");
+      } else if (evalResult.error !== "Superseded") {
+        return rollbackToPrev(evalResult.error, evalResult.rolledBack);
       }
     }
   }
+  return true;
 }
 
 let transportVersion = 0;
@@ -535,8 +553,10 @@ function hush() {
 
 function routeLocal(text: string, event: "voice.prompt" | "text.prompt"): boolean {
   const action = parseCouchConductorCommand(text, state.bpm);
-  const edit = (strudelCode: string, bpm = state.bpm) => {
-    void applyResponse({ transcript: text, intent: { action: action.type }, strudelCode, bpm }, event, "local");
+  const edit = (strudelCode: string, bpm = state.bpm, syncCustom = false) => {
+    void applyResponse({ transcript: text, intent: { action: action.type }, strudelCode, bpm }, event, "local").then((ok) => {
+      if (ok && syncCustom) syncRigToCustomCode(state);
+    });
   };
   switch (action.type) {
     case "undo": void handleUndo(); break;
@@ -573,7 +593,7 @@ function routeLocal(text: string, event: "voice.prompt" | "text.prompt"): boolea
         chords: "/chord|piano|pad|keys/i.test(v.s) || v.chord != null",
       }[action.layer];
       const until = action.bars ? `Number(h.part.begin) >= ${Math.ceil(audio.position()) + action.bars} || ` : "";
-      edit(`all(p => p.filterHaps(h => { const v = h.value; return ${until}!(${test}); }))\n${state.strudelCode}`);
+      edit(`all(p => p.filterHaps(h => { const v = h.value; return ${until}!(${test}); }))\n${state.strudelCode}`, state.bpm, true);
       break;
     }
     case "record_vocals": void handleTimedVocalRecord(Math.min(32, Math.max(1, action.bars)), 1); break;
@@ -593,7 +613,9 @@ async function launch(next: SessionState, restart: boolean) {
     if (state.queuedScene !== queued) return;
     const target = commitScene(state);
     void applyResponse({ transcript: queued.name, intent: { action: "scene" }, strudelCode: scene.strudelCode },
-      "audio.swap", "local", target, scheduled);
+      "audio.swap", "local", target, scheduled).then((ok) => {
+      if (ok) syncRigToCustomCode(state);
+    });
   };
   if (!audio.isPlaying()) return publish(false);
   try {
@@ -741,33 +763,36 @@ async function processCommand(
         agyFailed = true;
       } else {
         try {
-          // Goals (b/c): try fast action path first
-          try {
-            const actResult = await promptAntigravityActions(text, state, currentRig);
-            if (playback !== transportVersion) return;
+          // Goals (b/c): try fast action path first (skip when editing customCode)
+          if (!currentRig.customCode) {
+            try {
+              const actResult = await promptAntigravityActions(text, state, currentRig);
+              if (playback !== transportVersion) return;
 
-            if (!actResult.hasFallback) {
-              const composed = applyComposerActions(
-                // eslint-disable-next-line @typescript-eslint/no-explicit-any
-                actResult.actions as any,
-                state,
-                currentRig
-              );
-              if (!composed.needsFullCode) {
-                currentRig = composed.newRig;
-                agyRequestCount += 1;
-                lastAgyLatencyMs = actResult.latencyMs;
-                await applyResponse(composed.response, event, "local");
-                refreshUsageHud();
-                return;
+              if (!actResult.hasFallback) {
+                const composed = applyComposerActions(
+                  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+                  actResult.actions as any,
+                  state,
+                  currentRig
+                );
+                if (!composed.needsFullCode) {
+                  const prevRig = currentRig;
+                  currentRig = composed.newRig;
+                  agyRequestCount += 1;
+                  lastAgyLatencyMs = actResult.latencyMs;
+                  await applyResponse(composed.response, event, "local", undefined, false, prevRig);
+                  refreshUsageHud();
+                  return;
+                }
               }
+            } catch (actErr) {
+              const actCode = (actErr as { errorCode?: string }).errorCode;
+              if (actCode === "quota" || actCode === "not_signed_in" || actCode === "timeout" || actCode === "not_installed") {
+                throw actErr; // propagate to outer catch — same failure class, skip full-code attempt
+              }
+              // bad_output or unexpected: fall through to full code
             }
-          } catch (actErr) {
-            const actCode = (actErr as { errorCode?: string }).errorCode;
-            if (actCode === "quota" || actCode === "not_signed_in" || actCode === "timeout" || actCode === "not_installed") {
-              throw actErr; // propagate to outer catch — same failure class, skip full-code attempt
-            }
-            // bad_output or unexpected: fall through to full code
           }
 
           if (playback !== transportVersion) return;
@@ -776,7 +801,8 @@ async function processCommand(
           if (playback !== transportVersion) return;
           agyRequestCount += 1;
           lastAgyLatencyMs = latencyMs;
-          await applyResponse(response, event, "local");
+          const ok = await applyResponse(response, event, "local");
+          if (ok) syncRigToCustomCode(state);
           refreshUsageHud();
           return;
         } catch (err) {
@@ -808,6 +834,52 @@ async function processCommand(
 
       // Antigravity failed — fall back to Claude if available
       if (agyFailed && claudeCliAvailable) {
+        if (!currentRig.customCode) {
+          try {
+            const actResult = await promptClaudeActions(text, state, currentRig);
+            if (playback !== transportVersion) return;
+
+            if (!actResult.hasFallback) {
+              const composed = applyComposerActions(
+                // eslint-disable-next-line @typescript-eslint/no-explicit-any
+                actResult.actions as any,
+                state,
+                currentRig
+              );
+              if (!composed.needsFullCode) {
+                const prevRig = currentRig;
+                currentRig = composed.newRig;
+                claudeRequestCount += 1;
+                lastClaudeLatencyMs = actResult.latencyMs;
+                await applyResponse(composed.response, event, "local", undefined, false, prevRig);
+                refreshUsageHud();
+                return;
+              }
+            }
+          } catch {
+            // Claude action path also failed — fall through to full code
+          }
+        }
+
+        if (playback !== transportVersion) return;
+
+        const { response, latencyMs } = await promptClaudeCli(text, state);
+        if (playback !== transportVersion) return;
+        claudeRequestCount += 1;
+        lastClaudeLatencyMs = latencyMs;
+        const ok = await applyResponse(response, event, "local");
+        if (ok) syncRigToCustomCode(state);
+        refreshUsageHud();
+        return;
+      }
+
+      // If agyFailed and no Claude, fall through to Gemini/demo below
+    }
+
+    // ── Claude path (primary when aiBackend === "claude") ─────────────────────
+    if (!payGemini && claudeCliAvailable && aiBackend === "claude") {
+      // Goals (b/c): try fast action path first (skip when editing customCode)
+      if (!currentRig.customCode) {
         try {
           const actResult = await promptClaudeActions(text, state, currentRig);
           if (playback !== transportVersion) return;
@@ -820,57 +892,18 @@ async function processCommand(
               currentRig
             );
             if (!composed.needsFullCode) {
+              const prevRig = currentRig;
               currentRig = composed.newRig;
               claudeRequestCount += 1;
               lastClaudeLatencyMs = actResult.latencyMs;
-              await applyResponse(composed.response, event, "local");
+              await applyResponse(composed.response, event, "local", undefined, false, prevRig);
               refreshUsageHud();
               return;
             }
           }
         } catch {
-          // Claude action path also failed — fall through to full code
+          // Action path failed — fall through to full code
         }
-
-        if (playback !== transportVersion) return;
-
-        const { response, latencyMs } = await promptClaudeCli(text, state);
-        if (playback !== transportVersion) return;
-        claudeRequestCount += 1;
-        lastClaudeLatencyMs = latencyMs;
-        await applyResponse(response, event, "local");
-        refreshUsageHud();
-        return;
-      }
-
-      // If agyFailed and no Claude, fall through to Gemini/demo below
-    }
-
-    // ── Claude path (primary when aiBackend === "claude") ─────────────────────
-    if (!payGemini && claudeCliAvailable && aiBackend === "claude") {
-      // Goals (b/c): try fast action path first
-      try {
-        const actResult = await promptClaudeActions(text, state, currentRig);
-        if (playback !== transportVersion) return;
-
-        if (!actResult.hasFallback) {
-          const composed = applyComposerActions(
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            actResult.actions as any,
-            state,
-            currentRig
-          );
-          if (!composed.needsFullCode) {
-            currentRig = composed.newRig;
-            claudeRequestCount += 1;
-            lastClaudeLatencyMs = actResult.latencyMs;
-            await applyResponse(composed.response, event, "local");
-            refreshUsageHud();
-            return;
-          }
-        }
-      } catch {
-        // Action path failed — fall through to full code
       }
 
       if (playback !== transportVersion) return;
@@ -880,7 +913,8 @@ async function processCommand(
       if (playback !== transportVersion) return;
       claudeRequestCount += 1;
       lastClaudeLatencyMs = latencyMs;
-      await applyResponse(response, event, "local");
+      const ok = await applyResponse(response, event, "local");
+      if (ok) syncRigToCustomCode(state);
       refreshUsageHud();
       return;
     }
@@ -888,7 +922,8 @@ async function processCommand(
     // ── Gemini API path ───────────────────────────────────────────────────────
     const response = await client.sendTextPrompt(text, state);
     if (playback !== transportVersion) return;
-    await applyResponse(response, event);
+    const ok = await applyResponse(response, event);
+    if (ok) syncRigToCustomCode(state);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     hud.setStatus(msg, "error");
@@ -914,8 +949,9 @@ async function handleText(
   // Goal (a): tryLocalFastCommand BEFORE any model call
   const fastResult = tryLocalFastCommand(text, state, currentRig);
   if (fastResult) {
+    const prevRig = currentRig;
     currentRig = fastResult.newRig;
-    await applyResponse(fastResult.response, event, "local");
+    await applyResponse(fastResult.response, event, "local", undefined, false, prevRig);
     return;
   }
 
@@ -1000,8 +1036,9 @@ voice.setSensitivity(settings.sensitivity);
 async function historyEdit(direction: "undo" | "redo") {
   const target = travelHistory(state, direction);
   if (target === state) return hud.setStatus("Nothing to " + direction, "warn");
-  await applyResponse({ transcript: direction, intent: { action: direction }, strudelCode: target.strudelCode },
+  const ok = await applyResponse({ transcript: direction, intent: { action: direction }, strudelCode: target.strudelCode },
     "audio.swap", "local", target);
+  if (ok) syncRigToCustomCode(state);
   tvBroadcaster.showToast(direction.toUpperCase(), target.genre, "#fbbf24");
 }
 const handleUndo = () => historyEdit("undo");
