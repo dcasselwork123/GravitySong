@@ -227,6 +227,13 @@
         <span style="font-size:30px">🎤</span>
         OPEN MIC
       </button>
+      <div style="display:flex;gap:8px;margin-bottom:8px;">
+        <button id="btn-listen" style="flex:1;min-height:52px;font-size:14px;font-weight:700;letter-spacing:0.06em;">🔊 LISTEN ON PHONE</button>
+        <button id="btn-airplay" style="min-height:52px;padding:10px 12px;font-size:14px;" title="AirPlay to Apple TV">📺 AirPlay</button>
+      </div>
+      <div id="listen-status" style="font-size:12px;color:rgba(248,245,255,0.60);min-height:14px;text-align:center;margin-bottom:6px;"></div>
+      <video id="listen-video" playsinline webkit-playsinline autoplay controls x-webkit-airplay="allow"
+        style="display:none;width:100%;aspect-ratio:16/9;border-radius:10px;background:#000;margin-bottom:8px;max-height:220px;object-fit:contain;"></video>
       <div class="mic-status" id="mic-status">Open the studio page on your PC, then tap to send a voice command.</div>
       <div class="mic-transcript" id="mic-transcript"></div>
     </div>
@@ -338,6 +345,16 @@
         var activeRecorder = null;
         var activeStream = null;
         var activeChunks = [];
+        var listenActive = false;
+        var listenStream = null;
+        var listenerId = null;
+        var listenPc = null;
+        var pendingListenIce = [];
+        var listenAnswerTimeout = null;
+        var listenVideo = document.getElementById("listen-video");
+        var listenStatus = document.getElementById("listen-status");
+        var listenBtn = document.getElementById("btn-listen");
+        var airplayBtn = document.getElementById("btn-airplay");
 
         function flash(msg) {
           toastEl.textContent = msg;
@@ -354,6 +371,96 @@
           }).catch(function () {});
         }
 
+        function sendPhoneSignal(type, extra) {
+          var body = { to: "studio", type: type };
+          if (extra) { for (var k in extra) { body[k] = extra[k]; } }
+          fetch("/api/rtc/send", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(body),
+          }).catch(function () {});
+        }
+
+        function stopListening(sendStop, finalMsg) {
+          if (listenAnswerTimeout) { clearTimeout(listenAnswerTimeout); listenAnswerTimeout = null; }
+          if (listenPc) {
+            listenPc.ontrack = null;
+            listenPc.onicecandidate = null;
+            listenPc.onconnectionstatechange = null;
+            listenPc.close();
+            listenPc = null;
+          }
+          if (sendStop && listenerId) sendPhoneSignal("phone-stop", { listenerId: listenerId });
+          if (listenVideo) { listenVideo.pause(); listenVideo.srcObject = null; listenVideo.style.display = "none"; }
+          listenStream = null;
+          pendingListenIce = [];
+          listenActive = false;
+          listenerId = null;
+          if (listenBtn) { listenBtn.textContent = "🔊 LISTEN ON PHONE"; listenBtn.classList.remove("active"); }
+          if (listenStatus) {
+            if (finalMsg !== undefined) {
+              listenStatus.textContent = finalMsg;
+            } else if (sendStop) {
+              listenStatus.textContent = "";
+            }
+            // else: preserve the message set by the failure/timeout/unavailable caller
+          }
+        }
+
+        function startListening() {
+          if (listenPc) {
+            listenPc.ontrack = null;
+            listenPc.onicecandidate = null;
+            listenPc.onconnectionstatechange = null;
+            listenPc.close();
+            listenPc = null;
+          }
+          if (listenAnswerTimeout) { clearTimeout(listenAnswerTimeout); listenAnswerTimeout = null; }
+          pendingListenIce = [];
+          listenActive = true;
+          listenStream = new MediaStream();
+          listenerId = Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
+          if (listenBtn) { listenBtn.textContent = "🔇 STOP LISTENING"; listenBtn.classList.add("active"); }
+          if (listenStatus) listenStatus.textContent = "Connecting...";
+          listenPc = new RTCPeerConnection({ iceServers: [] });
+          var currentPc = listenPc;
+          var currentId = listenerId;
+          var currentStream = listenStream;
+          listenPc.ontrack = function (evt) {
+            if (currentPc !== listenPc) return;
+            // Always add to our single session stream — the studio sends video and audio
+            // in two separate MediaStreams, so evt.streams[0] differs per track.
+            currentStream.addTrack(evt.track);
+            listenVideo.srcObject = currentStream; // re-assign after each track helps browsers route audio
+            listenVideo.muted = false;
+            listenVideo.style.display = "block";
+            listenVideo.play().catch(function () {
+              if (listenStatus) listenStatus.textContent = "Tap the video to start sound";
+            });
+          };
+          listenPc.onicecandidate = function (evt) {
+            if (currentPc !== listenPc || !currentId) return;
+            if (evt.candidate) sendPhoneSignal("phone-ice", { listenerId: currentId, candidate: evt.candidate });
+          };
+          listenPc.onconnectionstatechange = function () {
+            if (currentPc !== listenPc) return;
+            var state = listenPc.connectionState;
+            if (state === "connected") {
+              if (listenStatus) listenStatus.textContent = "● Live";
+            } else if (state === "failed") {
+              if (listenStatus) listenStatus.textContent = "Connection failed — tap Listen to retry";
+              stopListening(false);
+            }
+          };
+          listenAnswerTimeout = setTimeout(function () {
+            if (currentPc === listenPc && listenActive) {
+              if (listenStatus) listenStatus.textContent = "No answer from studio — is the studio page open on the PC?";
+              stopListening(false);
+            }
+          }, 8000);
+          sendPhoneSignal("phone-listen", { listenerId: currentId });
+        }
+
         function updateOverlayButtons(mode) {
           document.querySelectorAll(".ov-btn").forEach(function (btn) {
             btn.classList.toggle("active", btn.getAttribute("data-ov") === mode);
@@ -364,6 +471,7 @@
         sse.onopen = function () {
           connPill.textContent = "LINKED";
           connPill.classList.add("live");
+          if (listenActive) startListening();
         };
         sse.onerror = function () {
           connPill.textContent = "RECONNECTING";
@@ -401,6 +509,30 @@
                 vocalBtn.textContent = msg.vocalRecording ? "■ Save Vocal" : "🎤 Rec Vocal";
               }
               if (msg.overlayMode) updateOverlayButtons(msg.overlayMode);
+            } else if (msg.type === "phone-offer" && msg.listenerId === listenerId && listenPc && msg.sdp) {
+              if (listenAnswerTimeout) { clearTimeout(listenAnswerTimeout); listenAnswerTimeout = null; }
+              var offerPc = listenPc;
+              var offerId = msg.listenerId;
+              var offerSdp = msg.sdp;
+              listenPc.setRemoteDescription(new RTCSessionDescription(offerSdp))
+                .then(function () { if (offerPc !== listenPc) return null; return listenPc.createAnswer(); })
+                .then(function (answer) { if (!answer || offerPc !== listenPc) return; return listenPc.setLocalDescription(answer); })
+                .then(function () {
+                  if (offerPc !== listenPc || !offerId) return;
+                  sendPhoneSignal("phone-answer", { listenerId: offerId, sdp: listenPc.localDescription });
+                  var ice = pendingListenIce.splice(0);
+                  ice.forEach(function (c) { if (listenPc) listenPc.addIceCandidate(new RTCIceCandidate(c)).catch(function () {}); });
+                })
+                .catch(function () { if (listenStatus) listenStatus.textContent = "WebRTC negotiation failed"; });
+            } else if (msg.type === "phone-ice" && msg.listenerId === listenerId && listenPc && msg.candidate) {
+              if (listenPc.remoteDescription) {
+                listenPc.addIceCandidate(new RTCIceCandidate(msg.candidate)).catch(function () {});
+              } else {
+                pendingListenIce.push(msg.candidate);
+              }
+            } else if (msg.type === "phone-unavailable" && msg.listenerId === listenerId) {
+              if (listenStatus) listenStatus.textContent = msg.reason || "Studio audio not ready — try again in a moment";
+              stopListening(false);
             }
           } catch (e) {}
         };
@@ -715,6 +847,50 @@
           input.value = "";
           sendCmd("vibe", text);
           flash("Sent: " + text);
+        });
+
+        if (listenBtn) {
+          listenBtn.addEventListener("click", function () {
+            if (listenActive) {
+              stopListening(true);
+            } else {
+              // iOS Safari: prime autoplay policy during the user gesture before ontrack fires
+              listenVideo.muted = false;
+              listenVideo.srcObject = new MediaStream();
+              listenVideo.play().catch(function () {});
+              startListening();
+            }
+          });
+        }
+
+        if (listenVideo) {
+          listenVideo.addEventListener("click", function () {
+            if (listenVideo.paused) {
+              listenVideo.muted = false;
+              listenVideo.play().catch(function () {});
+            }
+          });
+        }
+
+        if (airplayBtn) {
+          airplayBtn.addEventListener("click", function () {
+            if (!listenActive) {
+              flash("Tap Listen on phone first");
+            } else if (listenVideo && typeof listenVideo.webkitShowPlaybackTargetPicker === "function") {
+              listenVideo.webkitShowPlaybackTargetPicker();
+            } else {
+              flash("AirPlay requires Safari on iPhone/iPad");
+            }
+          });
+        }
+
+        window.addEventListener("pagehide", function () {
+          if (listenerId) {
+            var body = JSON.stringify({ to: "studio", type: "phone-stop", listenerId: listenerId });
+            if (navigator.sendBeacon) {
+              navigator.sendBeacon("/api/rtc/send", new Blob([body], { type: "application/json" }));
+            }
+          }
         });
       })();
     </script>
