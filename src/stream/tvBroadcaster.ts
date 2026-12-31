@@ -21,6 +21,7 @@ export interface TvBroadcaster {
   showToast(title: string, subtitle?: string, accent?: string): void;
   pushEvent(ev: StreamEvent): void;
   broadcastRemoteState(extra?: Record<string, unknown>): void;
+  setPcMuted(muted: boolean): void;
   dispose(): void;
 }
 
@@ -77,6 +78,7 @@ export function createTvBroadcaster(opts: {
   onConnected?: () => void;
   onRemoteCommand?: (command: RemoteCommand) => void;
   onStatus?: (status: string) => void;
+  onPhoneListenerChange?: (connectedCount: number) => void;
 }): TvBroadcaster {
   const compCanvas = document.createElement("canvas");
   compCanvas.width = STREAM_W;
@@ -106,6 +108,9 @@ export function createTvBroadcaster(opts: {
   type ListenerPeer = { pc: RTCPeerConnection; pendingIce: RTCIceCandidateInit[] };
   const MAX_LISTENERS = 4;
   const listenerPeers = new Map<string, ListenerPeer>();
+  const connectedListeners = new Set<string>();
+  const listenerGraceTimers = new Map<string, number>();
+  let pcMuted = false;
   let currentSession: SessionState | null = null;
   let overlayMode: TvOverlayMode = "stream";
   let lastStatsSummary = "Ready";
@@ -166,6 +171,7 @@ export function createTvBroadcaster(opts: {
       tvConnected: pc?.connectionState === "connected",
       stats: lastStatsSummary,
       transcript: currentSession.lastSummary,
+      pcMuted,
       ...extra,
     });
   }
@@ -175,6 +181,14 @@ export function createTvBroadcaster(opts: {
     if (lp) {
       lp.pc.close();
       listenerPeers.delete(listenerId);
+    }
+    const grace = listenerGraceTimers.get(listenerId);
+    if (grace !== undefined) {
+      window.clearTimeout(grace);
+      listenerGraceTimers.delete(listenerId);
+    }
+    if (connectedListeners.delete(listenerId)) {
+      opts.onPhoneListenerChange?.(connectedListeners.size);
     }
   }
 
@@ -234,10 +248,28 @@ export function createTvBroadcaster(opts: {
     };
 
     lpc.onconnectionstatechange = () => {
-      if (lpc.connectionState === "failed" || lpc.connectionState === "closed") {
-        // Guard: only close if this peer is still the active one for this id,
-        // so a stale "closed" event from an old peer doesn't kill a reconnected peer.
-        if (listenerPeers.get(listenerId) === lp) closeListener(listenerId);
+      if (listenerPeers.get(listenerId) !== lp) return;
+      const state = lpc.connectionState;
+      if (state === "connected") {
+        const grace = listenerGraceTimers.get(listenerId);
+        if (grace !== undefined) { window.clearTimeout(grace); listenerGraceTimers.delete(listenerId); }
+        if (!connectedListeners.has(listenerId)) {
+          connectedListeners.add(listenerId);
+          opts.onPhoneListenerChange?.(connectedListeners.size);
+        }
+      } else if (state === "disconnected") {
+        // Grace period: restore PC audio if still disconnected after 5s
+        if (!listenerGraceTimers.has(listenerId)) {
+          const timer = window.setTimeout(() => {
+            listenerGraceTimers.delete(listenerId);
+            if (connectedListeners.delete(listenerId)) {
+              opts.onPhoneListenerChange?.(connectedListeners.size);
+            }
+          }, 5000);
+          listenerGraceTimers.set(listenerId, timer);
+        }
+      } else if (state === "failed" || state === "closed") {
+        closeListener(listenerId);
       }
     };
 
@@ -916,6 +948,9 @@ export function createTvBroadcaster(opts: {
       if (recentEvents.length > 10) recentEvents.shift();
     },
     broadcastRemoteState,
+    setPcMuted(muted: boolean): void {
+      pcMuted = muted;
+    },
     dispose() {
       active = false;
       cancelAnimationFrame(rafId);
@@ -931,6 +966,9 @@ export function createTvBroadcaster(opts: {
       pc = null;
       listenerPeers.forEach((lp) => lp.pc.close());
       listenerPeers.clear();
+      listenerGraceTimers.forEach((id) => window.clearTimeout(id));
+      listenerGraceTimers.clear();
+      connectedListeners.clear();
     },
   };
 }

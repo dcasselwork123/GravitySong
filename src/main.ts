@@ -371,6 +371,13 @@ const tvBroadcaster = createTvBroadcaster({
   },
   onRemoteCommand: handleRemoteCommand,
   onStatus: (msg) => hud.setStatus(msg),
+  onPhoneListenerChange: (count) => {
+    const muted = count > 0;
+    audio.setLocalOutputMuted(muted);
+    hud.setPhoneMuteState(muted);
+    tvBroadcaster.setPcMuted(muted);
+    tvBroadcaster.broadcastRemoteState();
+  },
 });
 audio.onBroadcastAudioStreamChange((nextStream) => {
   tvBroadcaster.replaceAudioStream(nextStream);

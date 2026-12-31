@@ -52,6 +52,7 @@ export interface LiveAudioEngine {
   playStudioChime(): void;
   stop(): void;
   setDucked(ducked: boolean): void;
+  setLocalOutputMuted(muted: boolean): void;
   setMasterVolume(vol: number): void;
   getMasterVolume(): number;
   startRecording(): boolean;
@@ -69,6 +70,7 @@ interface MasterBus {
   input: GainNode;
   duckGain: GainNode;
   masterGain: GainNode;
+  localOutputGain: GainNode;
   analyser: AnalyserNode;
   streamDest: MediaStreamAudioDestinationNode;
   keepAliveOsc: OscillatorNode;
@@ -118,6 +120,10 @@ function createBusOnContext(ctx: AudioContext, orig: RawConnectFn): MasterBus | 
   analyser.fftSize = 512;
   analyser.smoothingTimeConstant = 0.78;
 
+  // Dedicated gain for local speaker output — muted when a phone listener is active
+  const localOutputGain = ctx.createGain();
+  localOutputGain.gain.value = 1.0;
+
   const streamDest = ctx.createMediaStreamDestination();
 
   // Sub-audible continuous keepalive so Chrome's WebRTC Opus encoder ALWAYS
@@ -135,6 +141,7 @@ function createBusOnContext(ctx: AudioContext, orig: RawConnectFn): MasterBus | 
     duckGain,
     masterGain,
     analyser,
+    localOutputGain,
     streamDest,
     keepAliveOsc,
     keepAliveGain,
@@ -147,7 +154,10 @@ function createBusOnContext(ctx: AudioContext, orig: RawConnectFn): MasterBus | 
   orig.call(limiter, duckGain);
   orig.call(duckGain, masterGain);
   orig.call(masterGain, analyser);
-  orig.call(analyser, ctx.destination);
+  // localOutputGain sits between analyser and speakers — mutable for phone-listen muting
+  orig.call(analyser, localOutputGain);
+  orig.call(localOutputGain, ctx.destination);
+  // Broadcast path is tapped directly from analyser, unaffected by localOutputGain
   orig.call(analyser, streamDest);
 
   orig.call(keepAliveOsc, keepAliveGain);
@@ -159,6 +169,7 @@ function createBusOnContext(ctx: AudioContext, orig: RawConnectFn): MasterBus | 
     input,
     duckGain,
     masterGain,
+    localOutputGain,
     analyser,
     streamDest,
     keepAliveOsc,
@@ -562,6 +573,13 @@ export function createLiveAudioEngine(): LiveAudioEngine {
     activeBus.duckGain.gain.setTargetAtTime(ducked ? 0.32 : 1.0, now, 0.08);
   }
 
+  function setLocalOutputMuted(muted: boolean): void {
+    if (!activeBus) return;
+    const now = activeBus.ctx.currentTime;
+    activeBus.localOutputGain.gain.cancelScheduledValues(now);
+    activeBus.localOutputGain.gain.setTargetAtTime(muted ? 0.0 : 1.0, now, 0.08);
+  }
+
   function setMasterVolume(vol: number): void {
     masterVol = Math.min(1, Math.max(0, vol));
     if (!activeBus) return;
@@ -664,6 +682,7 @@ export function createLiveAudioEngine(): LiveAudioEngine {
     playStudioChime,
     stop,
     setDucked,
+    setLocalOutputMuted,
     setMasterVolume,
     getMasterVolume: () => masterVol,
     startRecording,

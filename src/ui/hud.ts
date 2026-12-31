@@ -63,6 +63,7 @@ export interface HudController {
   setMicState(opts: { couchActive: boolean; speaking: boolean; pttRecording: boolean }): void;
   setMicLevel(rms: number, threshold: number): void;
   setStatus(message: string, level?: "info" | "warn" | "error"): void;
+  setPhoneMuteState(muted: boolean): void;
 }
 
 function escapeHtml(text: string): string {
@@ -141,6 +142,7 @@ export function createHudController(): HudController {
   let vocalBtnEl: HTMLButtonElement | null = null;
   let favContainerEl: HTMLElement | null = null;
   let beatDotEls: HTMLElement[] = [];
+  let phoneMuteBannerEl: HTMLElement | null = null;
   let rootRef: HTMLElement | null = null;
   let onLoadFavoriteCb: ((id: string) => void) | null = null;
 
@@ -282,6 +284,7 @@ export function createHudController(): HudController {
               <button type="submit" class="btn">Send</button>
             </form>
           </div>
+          <div id="hud-phone-mute" style="display:none;font-size:11px;color:#fbbf24;text-align:center;padding:2px 0 1px;">📱 PC muted — playing on phone</div>
           <div class="status-line" id="hud-status"></div>
         </div>
       `;
@@ -305,6 +308,7 @@ export function createHudController(): HudController {
       vocalBtnEl = root.querySelector("#btn-rec-vocal");
       favContainerEl = root.querySelector("#hud-favorites");
       beatDotEls = Array.from(root.querySelectorAll<HTMLElement>(".beat-dot"));
+      phoneMuteBannerEl = root.querySelector("#hud-phone-mute");
       rootRef = root;
       onLoadFavoriteCb = callbacks.onLoadFavorite;
 
@@ -544,6 +548,11 @@ export function createHudController(): HudController {
       if (!statusEl) return;
       statusEl.textContent = message;
       statusEl.className = `status-line ${level === "info" ? "" : level}`;
+    },
+
+    setPhoneMuteState(muted) {
+      if (!phoneMuteBannerEl) return;
+      phoneMuteBannerEl.style.display = muted ? "block" : "none";
     },
   };
 }
