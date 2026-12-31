@@ -858,6 +858,16 @@ function resolveClaudeBinary(): string | null {
   return null;
 }
 
+function resolveAgyBinary(): string | null {
+  if (process.env.AGY_BIN && existsSync(process.env.AGY_BIN)) return process.env.AGY_BIN;
+  const localAppData = process.env.LOCALAPPDATA ?? "";
+  if (localAppData) {
+    const specific = resolve(localAppData, "agy", "bin", "agy.exe");
+    if (existsSync(specific)) return specific;
+  }
+  return null; // PATH fallback verified in health endpoint via spawnSync
+}
+
 function extractJsonObject(raw: string): Record<string, unknown> | null {
   const trimmed = raw.trim();
   const unfenced = trimmed
@@ -1312,10 +1322,421 @@ function claudeCliBridgePlugin(): Plugin {
   };
 }
 
+function classifyAgyOutput(stdout: string, stderr: string): "not_signed_in" | "quota" | "bad_output" {
+  const combined = stdout + "\n" + stderr;
+  if (
+    /not (signed|logged) in|please (sign|log) in|authentication (required|failed)|token (expired|invalid)|credentials|login required/i.test(
+      combined
+    )
+  )
+    return "not_signed_in";
+  if (
+    /quota|weekly limit|limit (exceeded|reached)|rate.?limit|too many requests|usage limit/i.test(
+      combined
+    )
+  )
+    return "quota";
+  return "bad_output";
+}
+
+function parseAgyQuotaServer(output: string): number | undefined {
+  const m1 = /weekly\s+limit\s+remaining\s+(\d{1,3})%/i.exec(output);
+  if (m1) return Number(m1[1]);
+  const m2 = /remaining[:\s]+(\d{1,3})%/i.exec(output);
+  if (m2) return Number(m2[1]);
+  return undefined;
+}
+
+function parseGeminiWeeklyRemaining(output: string): number | undefined {
+  for (const line of output.split(/\r?\n/)) {
+    if (/gemini/i.test(line) && /weekly/i.test(line)) {
+      const m = /(\d{1,3})%/.exec(line);
+      if (m) return Number(m[1]);
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Local bridge to David's Antigravity (agy) CLI, authenticated via his OAuth plan quota.
+ * NEVER sets or reads GEMINI_API_KEY / GOOGLE_API_KEY / GOOGLE_GENAI_API_KEY.
+ * Runs agy in a temp directory outside the project so it cannot edit the repo.
+ */
+function antigravityBridgePlugin(): Plugin {
+  let cachedQuotaPct: number | undefined;
+  let cachedQuotaFetchMs = 0;
+  let quotaFetchInFlight = false;
+
+  function getAgyTempDir(): string {
+    const dir = resolve(tmpdir(), "disco-agy");
+    mkdirSync(dir, { recursive: true });
+    return dir;
+  }
+
+  function buildFilteredEnv(): NodeJS.ProcessEnv {
+    const env: NodeJS.ProcessEnv = { ...process.env };
+    // Hard rule: never leak API key env vars to the agy process
+    delete env.GEMINI_API_KEY;
+    delete env.GOOGLE_API_KEY;
+    delete env.GOOGLE_GENAI_API_KEY;
+    delete env.GOOGLE_APPLICATION_CREDENTIALS;
+    delete env.VERTEX_API_KEY;
+    delete env.GOOGLE_CLOUD_PROJECT;
+    return env;
+  }
+
+  function maybeRefreshQuota(binary: string): void {
+    if (quotaFetchInFlight || Date.now() - cachedQuotaFetchMs < 60_000) return;
+    quotaFetchInFlight = true;
+    cachedQuotaFetchMs = Date.now();
+    const child = spawn(binary, ["usage"], {
+      cwd: getAgyTempDir(),
+      env: buildFilteredEnv(),
+      shell: false,
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+    });
+    child.stdin?.end();
+    let stdout = "";
+    let stderr = "";
+    child.stdout?.on("data", (d: Buffer) => { stdout += d.toString("utf8"); });
+    child.stderr?.on("data", (d: Buffer) => { stderr += d.toString("utf8"); });
+    const timer = setTimeout(() => {
+      try { child.kill("SIGKILL"); } catch { /* ignore */ }
+      quotaFetchInFlight = false;
+    }, 10_000);
+    child.on("close", () => {
+      clearTimeout(timer);
+      quotaFetchInFlight = false;
+      const q = parseGeminiWeeklyRemaining(stdout + "\n" + stderr);
+      if (q !== undefined) cachedQuotaPct = q;
+    });
+    child.on("error", () => {
+      clearTimeout(timer);
+      quotaFetchInFlight = false;
+    });
+  }
+
+  function runAgy(
+    binary: string,
+    promptText: string,
+    timeoutMs: number
+  ): Promise<{ text: string; stderr: string; latencyMs: number }> {
+    return new Promise((resolve2, reject) => {
+      let stdout = "";
+      let stderr = "";
+      let settled = false;
+      const startedAt = Date.now();
+      const printTimeoutSec = Math.max(10, Math.floor(timeoutMs / 1000) - 5);
+
+      const done = (
+        err: Error | null,
+        value?: { text: string; stderr: string; latencyMs: number }
+      ) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(hardTimer);
+        if (err) reject(err);
+        else resolve2(value!);
+      };
+
+      const hardTimer = setTimeout(() => {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // ignore
+        }
+        done(Object.assign(new Error("Antigravity timed out"), { code: "timeout" }));
+      }, timeoutMs);
+
+      const child = spawn(
+        binary,
+        [
+          "-p", promptText,
+          "--model", "gemini-helium-medium",
+          "--output-format", "text",
+          "--disable-slash-commands",
+          "--no-server",
+          "--print-timeout", String(printTimeoutSec),
+        ],
+        {
+          cwd: getAgyTempDir(),
+          env: buildFilteredEnv(),
+          shell: false,
+          stdio: ["pipe", "pipe", "pipe"],
+          windowsHide: true,
+        }
+      );
+      child.stdin?.end();
+
+      child.stdout?.on("data", (d: Buffer) => {
+        stdout += d.toString("utf8");
+      });
+      child.stderr?.on("data", (d: Buffer) => {
+        stderr += d.toString("utf8");
+      });
+      child.on("error", (err) =>
+        done(new Error("Failed to spawn agy: " + err.message))
+      );
+      child.on("close", (code) => {
+        if (code !== 0) {
+          const classification = classifyAgyOutput(stdout, stderr);
+          const detail = (stderr || stdout).trim().slice(0, 200);
+          done(
+            Object.assign(
+              new Error(
+                classification === "not_signed_in"
+                  ? "Antigravity: not signed in — run `agy` and log in first"
+                  : classification === "quota"
+                  ? "Antigravity quota exhausted for this week"
+                  : `Antigravity exited with code ${String(code)}: ${detail}`
+              ),
+              { code: classification }
+            )
+          );
+          return;
+        }
+        done(null, { text: stdout, stderr, latencyMs: Date.now() - startedAt });
+      });
+    });
+  }
+
+  return {
+    name: "disco-antigravity-bridge",
+    configureServer(server) {
+      server.middlewares.use(
+        "/api/antigravity/health",
+        (req: IncomingMessage, res: ServerResponse) => {
+          if (!checkClaudeOrigin(req, res)) return;
+          res.setHeader("Access-Control-Allow-Methods", "GET,OPTIONS");
+          if (req.method === "OPTIONS") {
+            res.writeHead(204);
+            res.end();
+            return;
+          }
+          res.setHeader("Content-Type", "application/json");
+
+          let binary = resolveAgyBinary();
+          let available = Boolean(binary);
+
+          if (!binary) {
+            // Try PATH
+            const r = spawnSync("agy", ["--version"], {
+              timeout: 2000,
+              windowsHide: true,
+              encoding: "utf8",
+            });
+            if (!r.error) {
+              binary = "agy";
+              available = true;
+            }
+          }
+
+          if (available && binary) maybeRefreshQuota(binary);
+
+          res.writeHead(200);
+          res.end(
+            JSON.stringify({
+              ok: true,
+              available,
+              binary: binary ? basename(binary) : null,
+              quotaPct: cachedQuotaPct,
+            })
+          );
+        }
+      );
+
+      server.middlewares.use(
+        "/api/antigravity/prompt",
+        (req: IncomingMessage, res: ServerResponse) => {
+          if (!checkClaudeOrigin(req, res)) return;
+          res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+          res.setHeader("Access-Control-Allow-Methods", "POST,OPTIONS");
+          if (req.method === "OPTIONS") {
+            res.writeHead(204);
+            res.end();
+            return;
+          }
+          if (req.method !== "POST") {
+            res.writeHead(405, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ ok: false, error: "Method not allowed" }));
+            return;
+          }
+
+          const chunks: Buffer[] = [];
+          let total = 0;
+          req.on("data", (chunk: Buffer) => {
+            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+            total += buf.length;
+            if (total <= 256 * 1024) chunks.push(buf);
+          });
+          req.on("end", async () => {
+            if (total > 256 * 1024) {
+              res.writeHead(413, { "Content-Type": "application/json" });
+              res.end(JSON.stringify({ ok: false, error: "Payload too large" }));
+              return;
+            }
+
+            let body: {
+              prompt?: string;
+              state?: unknown;
+              systemPrompt?: string;
+              mode?: "action" | "full";
+            };
+            try {
+              body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+            } catch {
+              res.writeHead(400, { "Content-Type": "application/json" });
+              res.end(JSON.stringify({ ok: false, error: "Invalid JSON body" }));
+              return;
+            }
+
+            const userPrompt = String(body.prompt ?? "").trim();
+            if (!userPrompt) {
+              res.writeHead(400, { "Content-Type": "application/json" });
+              res.end(JSON.stringify({ ok: false, error: "Empty prompt" }));
+              return;
+            }
+
+            let binary = resolveAgyBinary();
+            if (!binary) {
+              const r = spawnSync("agy", ["--version"], {
+                timeout: 2000,
+                windowsHide: true,
+                encoding: "utf8",
+              });
+              if (!r.error) binary = "agy";
+            }
+            if (!binary) {
+              res.writeHead(503, { "Content-Type": "application/json" });
+              res.end(
+                JSON.stringify({
+                  ok: false,
+                  error: "Antigravity CLI (agy) not found — install from antigravity.sh",
+                  errorCode: "not_installed",
+                })
+              );
+              return;
+            }
+
+            const mode = body.mode === "action" ? "action" : "full";
+
+            // Build the full prompt text: system prompt prepended, same contract as Claude bridge
+            let fullPromptText: string;
+            if (mode === "action") {
+              const sysPrompt = String(
+                body.systemPrompt ?? 'Return ONLY valid JSON: {"actions":[],"summary":""}'
+              );
+              fullPromptText =
+                sysPrompt +
+                "\n\nSTATE: " +
+                JSON.stringify(body.state ?? {}) +
+                "\nUSER: " +
+                userPrompt;
+            } else {
+              fullPromptText = [
+                body.systemPrompt ?? "",
+                "",
+                "IMPORTANT: Return ONLY a single valid JSON object (no markdown fences, no commentary before or after).",
+                "",
+                "CURRENT_SESSION_STATE_JSON:\n" + JSON.stringify(body.state ?? {}),
+                "",
+                "USER_REQUEST: " + userPrompt,
+              ].join("\n");
+            }
+
+            const timeoutMs = mode === "action" ? 30_000 : 95_000;
+
+            try {
+              const out = await runAgy(binary, fullPromptText, timeoutMs);
+
+              // Cache quota from this run's output
+              const quota = parseAgyQuotaServer(out.text + "\n" + out.stderr);
+              if (quota !== undefined) cachedQuotaPct = quota;
+
+              const parsed = extractJsonObject(out.text);
+
+              if (mode === "action") {
+                if (!parsed || !Array.isArray(parsed.actions)) {
+                  res.writeHead(502, { "Content-Type": "application/json" });
+                  res.end(
+                    JSON.stringify({
+                      ok: false,
+                      error: "Antigravity action response missing actions array",
+                      errorCode: "bad_output",
+                      raw: out.text.slice(0, 400),
+                    })
+                  );
+                  return;
+                }
+                res.writeHead(200, { "Content-Type": "application/json" });
+                res.end(
+                  JSON.stringify({
+                    ok: true,
+                    response: parsed,
+                    latencyMs: out.latencyMs,
+                    model: "gemini-helium-medium",
+                    mode,
+                    quotaPct: cachedQuotaPct,
+                  })
+                );
+                return;
+              }
+
+              if (!parsed || typeof parsed.strudelCode !== "string") {
+                res.writeHead(502, { "Content-Type": "application/json" });
+                res.end(
+                  JSON.stringify({
+                    ok: false,
+                    error: "Antigravity did not return valid live-code JSON",
+                    errorCode: "bad_output",
+                    raw: out.text.slice(0, 600),
+                  })
+                );
+                return;
+              }
+              res.writeHead(200, { "Content-Type": "application/json" });
+              res.end(
+                JSON.stringify({
+                  ok: true,
+                  response: parsed,
+                  latencyMs: out.latencyMs,
+                  model: "gemini-helium-medium",
+                  mode,
+                  quotaPct: cachedQuotaPct,
+                })
+              );
+            } catch (err) {
+              const isTimeout = (err as { code?: string }).code === "timeout";
+              const isAuth = (err as { code?: string }).code === "not_signed_in";
+              const isQuota = (err as { code?: string }).code === "quota";
+              const errorCode = isTimeout
+                ? "timeout"
+                : isAuth
+                ? "not_signed_in"
+                : isQuota
+                ? "quota"
+                : "bad_output";
+              res.writeHead(502, { "Content-Type": "application/json" });
+              res.end(
+                JSON.stringify({
+                  ok: false,
+                  error: err instanceof Error ? err.message : String(err),
+                  errorCode,
+                })
+              );
+            }
+          });
+        }
+      );
+    },
+  };
+}
+
 const lanMode = isLanModeEnabled();
 
 export default defineConfig({
-  plugins: [tvSignalingPlugin(), yue2BridgePlugin(), claudeCliBridgePlugin()],
+  plugins: [tvSignalingPlugin(), yue2BridgePlugin(), claudeCliBridgePlugin(), antigravityBridgePlugin()],
   server: {
     host: lanMode ? "0.0.0.0" : "127.0.0.1",
     port: 5173,
