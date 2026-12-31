@@ -27,6 +27,7 @@ import { GEMINI_DEFAULTS, USAGE_GUARDRAILS } from "./gemini/schema";
 import { LIVE_SCENE } from "./live/scene";
 import { parseCouchConductorCommand } from "./audio/yue2Superstudio";
 import { beginCapture } from "./audio/performCapture";
+import { isValidPerformClip } from "./audio/clipValidator";
 import { createMidiInput } from "./audio/midiInput";
 import {
   applyLiveCodeResponse,
@@ -327,8 +328,7 @@ function handleRemoteCommand(command: RemoteCommand): void {
       const clip = typeof payload?.clip === "string" ? payload.clip : (typeof command.value === "string" ? command.value : "");
       const mode = typeof payload?.mode === "string" ? payload.mode : "perform";
       const summary = typeof payload?.summary === "string" ? payload.summary : clip.slice(0, 42);
-      if (clip) {
-        mergeClip(clip);
+      if (clip && mergeClip(clip)) {
         const icon = mode === "beatbox" ? "🥁" : "🎤";
         const label = mode === "beatbox" ? "PHONE BEATBOX QUEUED" : "PHONE HUM QUEUED";
         tvBroadcaster.showToast(`${icon} ${label}`, `${summary} (lands next bar)`, "#34d399");
@@ -629,14 +629,19 @@ async function launch(next: SessionState, restart: boolean) {
   }
 }
 
-function mergeClip(clip: string) {
-  if (!clip) { hud.setStatus("No notes or hits detected"); return; }
+function mergeClip(clip: string): boolean {
+  if (!clip) { hud.setStatus("No notes or hits detected"); return false; }
+  if (!isValidPerformClip(clip)) {
+    hud.setStatus("Rejected invalid clip format.", "warn");
+    return false;
+  }
   const base = state.queuedScene?.snapshot ?? snapshot(state);
   const strudelCode = base.strudelCode
     ? `all(p => stack(p, ${clip}))\n${base.strudelCode}`
     : `setcpm(${base.bpm}/4)\n${clip}`;
   const queuedScene = { name: "Live take", snapshot: { ...base, strudelCode } };
   void launch({ ...state, queuedScene }, !!state.queuedScene && state.queuedScene.name !== "Live take");
+  return true;
 }
 
 async function transcribeLocally(clip: RecordedClip): Promise<string> {
@@ -1169,6 +1174,7 @@ async function handleToggleRecordVocal(): Promise<void> {
   if (vocalRecorder.isRecording()) {
     audio.setDucked(false);
     hud.setVocalRecordingState(false);
+    let lastVocal: string | undefined;
     try {
       const saved = await vocalRecorder.stopAndSave();
       if (!saved) {
@@ -1177,6 +1183,7 @@ async function handleToggleRecordVocal(): Promise<void> {
       }
       await audio.loadSampleUrls([saved.manifestUrl], true);
       const token = `vocal:${saved.index}`;
+      lastVocal = token;
       const ev = {
         t: elapsedTimestamp(),
         event: "voice.prompt" as const,
@@ -1194,11 +1201,14 @@ async function handleToggleRecordVocal(): Promise<void> {
         `Tell your agent: "chop ${token} into the drop!"`,
         "#f472b6"
       );
-      tvBroadcaster.broadcastRemoteState({ vocalRecording: false, lastVocal: token });
       hud.setStatus(`Saved ${saved.filename} as s("${token}") — ready for Helium!`);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       hud.setStatus(`Vocal save error: ${msg}`, "error");
+    } finally {
+      tvBroadcaster.broadcastRemoteState(
+        lastVocal ? { vocalRecording: false, lastVocal } : { vocalRecording: false }
+      );
     }
     return;
   }
@@ -1418,8 +1428,9 @@ hud.mount(hudRoot, settings, {
         pttGraceTimer = null;
         pttInProgress = false;
         if (!pttSpeechFired && pttHumClip) {
-          mergeClip(pttHumClip);
-          hud.setStatus("Hummed melody layered on next bar!");
+          if (mergeClip(pttHumClip)) {
+            hud.setStatus("Hummed melody layered on next bar!");
+          }
         }
         pttHumClip = null;
         pttSpeechFired = false;
