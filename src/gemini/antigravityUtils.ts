@@ -15,7 +15,7 @@ export function classifyAgyError(
   if (timedOut) return "timeout";
   const combined = stdout + "\n" + stderr;
   if (
-    /not (signed|logged) in|please (sign|log) in|authentication (required|failed)|token (expired|invalid)|credentials|login required/i.test(
+    /not (signed|logged) in|please (sign|log) in|authentication (required|failed)|token (expired|invalid)|(invalid|missing|no|expired) credentials|credentials (expired|invalid|missing)|login required/i.test(
       combined
     )
   )

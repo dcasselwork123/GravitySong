@@ -21,6 +21,10 @@ describe("classifyAgyError", () => {
     expect(classifyAgyError("too many requests", "", false)).toBe("quota");
   });
 
+  it("does not treat the agy help text (mentions 'clear saved credentials') as a sign-in failure", () => {
+    expect(classifyAgyError("", "invalid value for flag -print-timeout\n  logout  Sign out and clear saved credentials", false)).toBe("bad_output");
+  });
+
   it("returns 'bad_output' as default", () => {
     expect(classifyAgyError("unexpected garbage", "some stderr", false)).toBe("bad_output");
     expect(classifyAgyError("", "", false)).toBe("bad_output");
