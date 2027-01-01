@@ -1,0 +1,207 @@
+import type { InstrumentDefinition } from "./types";
+
+const SAMPLE_MAP_URL = "/samples/lib/strings/strudel.json";
+
+export const STRINGS_INSTRUMENTS: InstrumentDefinition[] = [
+  {
+    id: "strings_ensemble",
+    name: "String Ensemble",
+    family: "strings",
+    sampleMapUrl: SAMPLE_MAP_URL,
+    synonyms: [
+      "strings", "string", "string ensemble", "string section", "string orchestra", "orchestral strings",
+      "orchestra strings", "orchestra", "symphonic strings", "lush strings", "warm strings", "bowed strings",
+      "real strings", "live strings", "legato strings", "sustained strings", "long strings", "disco strings",
+      "soul strings", "philly strings", "cinematic strings", "film strings", "epic strings", "string pad",
+      "string chords", "violins", "violin section", "violas", "viola section", "cellos", "celli", "cello section",
+      "string quartet", "chamber strings", "arco strings",
+    ],
+    midiRange: [28, 88],
+    defaults: {
+      gain: 0.55, attack: 0.04, release: 0.45, room: 0.4, roomsize: 5, lpf: 9000, hpf: 40, clip: 1,
+      humanizeVelocity: 0.06, humanizeTiming: 0.008,
+    },
+    articulations: {
+      sustain: {},
+      legato: { attack: 0.07, release: 0.6, clip: 1.08 },
+      swell: { attack: 0.6, release: 0.9 },
+      pad: { attack: 0.35, release: 1.2, lpf: 5000, room: 0.6 },
+      staccato: { bankId: "strings_spiccato", attack: 0.001, release: 0.15 },
+      spiccato: { bankId: "strings_spiccato", attack: 0.001, release: 0.15 },
+      pizzicato: { bankId: "strings_pizzicato", attack: 0.001, release: 0.25 },
+      tremolo: { bankId: "strings_tremolo", attack: 0.05, release: 0.4 },
+    },
+    description: "Full bowed section: basses and cellos below, violas and violins layered above. The default for \"strings\".",
+  },
+  {
+    id: "strings_pizzicato",
+    name: "Pizzicato Strings",
+    family: "strings",
+    sampleMapUrl: SAMPLE_MAP_URL,
+    synonyms: [
+      "pizzicato", "pizz", "pizzicato strings", "pizz strings", "strings pizzicato", "plucked strings",
+      "plucked string section", "plucked violins", "plucked violin", "pizzicato violin", "violin pizzicato",
+      "plucked cello", "pizzicato cello", "cello pizzicato", "plucky strings", "playful strings", "sneaky strings",
+    ],
+    midiRange: [28, 88],
+    defaults: {
+      gain: 0.65, attack: 0.001, release: 0.25, room: 0.3, roomsize: 3, lpf: 12000, hpf: 40,
+      humanizeVelocity: 0.1, humanizeTiming: 0.008,
+    },
+    description: "Orchestral string sections plucked with the finger; short, woody and rhythmic.",
+  },
+  {
+    id: "strings_tremolo",
+    name: "Tremolo Strings",
+    family: "strings",
+    sampleMapUrl: SAMPLE_MAP_URL,
+    synonyms: [
+      "tremolo", "tremolo strings", "strings tremolo", "trem strings", "trembling strings", "shimmering strings",
+      "shaking strings", "nervous strings", "suspense strings", "tension strings", "tense strings", "horror strings",
+      "scary strings", "thriller strings", "tremolo violins", "tremolo violin", "tremolo cello",
+    ],
+    midiRange: [28, 88],
+    defaults: {
+      gain: 0.5, attack: 0.05, release: 0.4, room: 0.45, roomsize: 6, lpf: 9000, hpf: 40, clip: 1,
+      humanizeVelocity: 0.05, humanizeTiming: 0.008,
+    },
+    articulations: {
+      swell: { attack: 1.2, release: 0.8 },
+      dark: { lpf: 2800, room: 0.6 },
+    },
+    description: "Sections playing rapid unmeasured bow strokes for suspense, risers and cinematic tension.",
+  },
+  {
+    id: "strings_spiccato",
+    name: "Spiccato Strings",
+    family: "strings",
+    sampleMapUrl: SAMPLE_MAP_URL,
+    synonyms: [
+      "spiccato", "spiccato strings", "strings spiccato", "staccato strings", "strings staccato", "short strings",
+      "string stabs", "string stab", "string hits", "choppy strings", "bouncing strings", "driving strings",
+      "rhythmic strings", "string ostinato", "marcato strings", "staccato violins", "staccato cellos",
+    ],
+    midiRange: [28, 88],
+    defaults: {
+      gain: 0.65, attack: 0.001, release: 0.15, room: 0.3, roomsize: 3, lpf: 12000, hpf: 40,
+      humanizeVelocity: 0.1, humanizeTiming: 0.006,
+    },
+    description: "Sections playing short bounced bow strokes; ideal for ostinatos, stabs and disco runs.",
+  },
+  {
+    id: "violin",
+    name: "Solo Violin",
+    family: "strings",
+    sampleMapUrl: SAMPLE_MAP_URL,
+    synonyms: [
+      "violin", "solo violin", "violin solo", "fiddle", "expressive violin", "classical violin", "bowed violin",
+      "lead violin", "first violin", "concert violin", "vibrato violin", "sad violin", "romantic violin",
+      "country fiddle", "folk fiddle", "violon", "violino",
+    ],
+    midiRange: [55, 100],
+    defaults: {
+      gain: 0.5, attack: 0.02, release: 0.25, room: 0.35, roomsize: 4, lpf: 11000, hpf: 160, clip: 1,
+      humanizeVelocity: 0.08, humanizeTiming: 0.01,
+    },
+    articulations: {
+      legato: { attack: 0.05, release: 0.35, clip: 1.06 },
+      soft: { gain: 0.38, attack: 0.08, lpf: 5000 },
+      pizzicato: { bankId: "strings_pizzicato", attack: 0.001, release: 0.25 },
+      staccato: { bankId: "strings_spiccato", attack: 0.001, release: 0.15 },
+      tremolo: { bankId: "strings_tremolo", attack: 0.05, release: 0.4 },
+    },
+    description: "Expressive solo violin bowed with natural vibrato.",
+  },
+  {
+    id: "viola",
+    name: "Solo Viola",
+    family: "strings",
+    sampleMapUrl: SAMPLE_MAP_URL,
+    synonyms: [
+      "viola", "solo viola", "viola solo", "bowed viola", "warm viola", "alto violin", "classical viola",
+      "mellow viola", "dark violin", "bratsche",
+    ],
+    midiRange: [48, 91],
+    defaults: {
+      gain: 0.5, attack: 0.03, release: 0.3, room: 0.35, roomsize: 4, lpf: 8000, hpf: 110, clip: 1,
+      humanizeVelocity: 0.07, humanizeTiming: 0.01,
+    },
+    articulations: {
+      legato: { attack: 0.06, release: 0.4, clip: 1.06 },
+      soft: { gain: 0.38, attack: 0.1, lpf: 4000 },
+      pizzicato: { bankId: "strings_pizzicato", attack: 0.001, release: 0.25 },
+      staccato: { bankId: "strings_spiccato", attack: 0.001, release: 0.15 },
+      tremolo: { bankId: "strings_tremolo", attack: 0.05, release: 0.4 },
+    },
+    description: "Warm, slightly husky solo viola for mid-range melodies and inner lines.",
+  },
+  {
+    id: "cello",
+    name: "Solo Cello",
+    family: "strings",
+    sampleMapUrl: SAMPLE_MAP_URL,
+    synonyms: [
+      "cello", "solo cello", "cello solo", "violoncello", "bowed cello", "soulful cello", "rich cello",
+      "deep cello", "warm cello", "classical cello", "sad cello", "emotional cello", "melancholy cello",
+      "cinematic cello", "'cello",
+    ],
+    midiRange: [36, 83],
+    defaults: {
+      gain: 0.55, attack: 0.02, release: 0.35, room: 0.35, roomsize: 4, lpf: 7500, hpf: 55, clip: 1,
+      humanizeVelocity: 0.07, humanizeTiming: 0.01,
+    },
+    articulations: {
+      legato: { attack: 0.06, release: 0.45, clip: 1.06 },
+      soft: { gain: 0.42, attack: 0.1, lpf: 3500 },
+      pizzicato: { bankId: "strings_pizzicato", attack: 0.001, release: 0.25 },
+      staccato: { bankId: "strings_spiccato", attack: 0.001, release: 0.15 },
+      tremolo: { bankId: "strings_tremolo", attack: 0.05, release: 0.4 },
+    },
+    description: "Rich solo cello, from a resonant open C string up to a singing tenor register.",
+  },
+  {
+    id: "contrabass",
+    name: "Bowed Contrabass",
+    family: "strings",
+    sampleMapUrl: SAMPLE_MAP_URL,
+    synonyms: [
+      "contrabass", "contra bass", "bowed contrabass", "bowed double bass", "bowed bass", "bowed upright bass",
+      "arco bass", "arco double bass", "orchestral bass", "orchestral double bass", "string bass", "low strings",
+      "deep strings", "bass strings section", "contrabasso", "kontrabass", "bass violin",
+    ],
+    midiRange: [28, 62],
+    defaults: {
+      gain: 0.65, attack: 0.03, release: 0.35, room: 0.25, roomsize: 4, lpf: 5000, hpf: 30, clip: 1,
+      humanizeVelocity: 0.05, humanizeTiming: 0.008,
+    },
+    articulations: {
+      legato: { attack: 0.06, release: 0.5, clip: 1.06 },
+      drone: { attack: 0.5, release: 1.2, lpf: 2500, room: 0.45 },
+      pizzicato: { bankId: "strings_pizzicato", attack: 0.001, release: 0.3 },
+      staccato: { bankId: "strings_spiccato", attack: 0.001, release: 0.2 },
+      tremolo: { bankId: "strings_tremolo", attack: 0.05, release: 0.4 },
+    },
+    description: "Solo double bass played with the bow; dark orchestral low end and drones.",
+  },
+  {
+    id: "harp",
+    name: "Concert Harp",
+    family: "strings",
+    sampleMapUrl: SAMPLE_MAP_URL,
+    synonyms: [
+      "harp", "concert harp", "orchestral harp", "pedal harp", "classical harp", "plucked harp", "warm harp",
+      "angelic harp", "heavenly harp", "dreamy harp", "harp arpeggio", "harp arpeggios", "harp glissando",
+      "harp gliss", "celtic harp", "lyre", "arpa",
+    ],
+    midiRange: [24, 103],
+    defaults: {
+      gain: 0.65, attack: 0.001, release: 0.8, room: 0.35, roomsize: 4, lpf: 12000, hpf: 30, clip: 4,
+      humanizeVelocity: 0.1, humanizeTiming: 0.01,
+    },
+    articulations: {
+      ring: { clip: 8, release: 1.5 },
+      muted: { clip: 0.8, release: 0.08, room: 0.2 },
+    },
+    description: "Full-range concert harp with long natural string decay.",
+  },
+];
