@@ -28,6 +28,14 @@ import {
   type AntigravityHealthStatus,
 } from "./gemini/antigravityBridge";
 import { loadBackend, saveBackend, type AiBackend } from "./state/backendSelection";
+import { loadAiMode, saveAiMode, type AiMode } from "./state/aiMode";
+import {
+  ensureLiteralIntent,
+  fixLiteralMiniNotation,
+  literalGuard,
+  sanitizeLiteralActions,
+  stripUnrequestedLiteralVisuals,
+} from "./composer/literalMode";
 import { GEMINI_DEFAULTS, USAGE_GUARDRAILS } from "./gemini/schema";
 import { LIVE_SCENE } from "./live/scene";
 import { parseCouchConductorCommand } from "./audio/yue2Superstudio";
@@ -902,6 +910,7 @@ let claudeCliAvailable = false;
 let claudeRequestCount = 0;
 let lastClaudeLatencyMs = 0;
 let aiBackend: AiBackend = loadBackend();
+let aiMode: AiMode = loadAiMode();
 let agyCli: AntigravityHealthStatus = { available: false, binary: null };
 let agyRequestCount = 0;
 let lastAgyLatencyMs = 0;
@@ -921,6 +930,40 @@ function currentLocalUsageLabel(): string | undefined {
 function refreshUsageHud(): void {
   // Goal (f): pass hasKey only for paid Gemini mode
   hud.renderUsage(client.getUsageStats(), isUsingPaidGemini(), currentLocalUsageLabel());
+}
+
+function sanitizeLiteralFullResponse(
+  response: GeminiLiveCodeResponse,
+  userText: string
+): GeminiLiveCodeResponse {
+  if (aiMode !== "literal") return response;
+  const withIntent = ensureLiteralIntent(response, aiMode);
+  const withoutUnrequestedVisuals = stripUnrequestedLiteralVisuals(withIntent, userText, aiMode);
+  const fixedCode = fixLiteralMiniNotation(withoutUnrequestedVisuals.strudelCode);
+  return fixedCode === withoutUnrequestedVisuals.strudelCode
+    ? withoutUnrequestedVisuals
+    : { ...withoutUnrequestedVisuals, strudelCode: fixedCode };
+}
+
+function blockedByLiteralGuard(
+  prevCode: string,
+  response: GeminiLiveCodeResponse,
+  userText: string
+): boolean {
+  if (aiMode !== "literal") return false;
+  const check = literalGuard(prevCode, response.strudelCode, userText);
+  if (check.ok) return false;
+  const msg =
+    "Literal mode: the AI tried to rewrite layers you didn't mention — kept your song unchanged";
+  hud.setStatus(msg, "warn");
+  hud.pushEvent({
+    t: elapsedTimestamp(),
+    event: "system.info",
+    source: "system",
+    transcript: msg,
+    note: check.reason,
+  });
+  return true;
 }
 
 // Goal (c): drain command queue in FIFO order
@@ -981,9 +1024,10 @@ async function processCommand(
               if (playback !== transportVersion) return;
 
               if (!actResult.hasFallback) {
+                const safeActions = sanitizeLiteralActions(actResult.actions, aiMode);
                 const composed = applyComposerActions(
                   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-                  actResult.actions as any,
+                  safeActions as any,
                   state,
                   currentRig
                 );
@@ -1010,9 +1054,14 @@ async function processCommand(
 
           const { response: rawResponse, latencyMs } = await promptAntigravityCli(text, state);
           if (playback !== transportVersion) return;
-          const response = preserveRecordedTracksInResponse(state.strudelCode, currentRig, rawResponse, text);
+          const sanitized = sanitizeLiteralFullResponse(rawResponse, text);
+          const response = preserveRecordedTracksInResponse(state.strudelCode, currentRig, sanitized, text);
           agyRequestCount += 1;
           lastAgyLatencyMs = latencyMs;
+          if (blockedByLiteralGuard(state.strudelCode, response, text)) {
+            refreshUsageHud();
+            return;
+          }
           const ok = await applyResponse(response, event, "local");
           if (ok) syncRigToCustomCode(state);
           refreshUsageHud();
@@ -1052,9 +1101,10 @@ async function processCommand(
             if (playback !== transportVersion) return;
 
             if (!actResult.hasFallback) {
+              const safeActions = sanitizeLiteralActions(actResult.actions, aiMode);
               const composed = applyComposerActions(
                 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-                actResult.actions as any,
+                safeActions as any,
                 state,
                 currentRig
               );
@@ -1077,9 +1127,14 @@ async function processCommand(
 
         const { response: rawResponse, latencyMs } = await promptClaudeCli(text, state);
         if (playback !== transportVersion) return;
-        const response = preserveRecordedTracksInResponse(state.strudelCode, currentRig, rawResponse, text);
+        const sanitized = sanitizeLiteralFullResponse(rawResponse, text);
+        const response = preserveRecordedTracksInResponse(state.strudelCode, currentRig, sanitized, text);
         claudeRequestCount += 1;
         lastClaudeLatencyMs = latencyMs;
+        if (blockedByLiteralGuard(state.strudelCode, response, text)) {
+          refreshUsageHud();
+          return;
+        }
         const ok = await applyResponse(response, event, "local");
         if (ok) syncRigToCustomCode(state);
         refreshUsageHud();
@@ -1098,9 +1153,10 @@ async function processCommand(
           if (playback !== transportVersion) return;
 
           if (!actResult.hasFallback) {
+            const safeActions = sanitizeLiteralActions(actResult.actions, aiMode);
             const composed = applyComposerActions(
               // eslint-disable-next-line @typescript-eslint/no-explicit-any
-              actResult.actions as any,
+              safeActions as any,
               state,
               currentRig
             );
@@ -1124,9 +1180,14 @@ async function processCommand(
       // Fall back to full Sonnet code generation
       const { response: rawResponse, latencyMs } = await promptClaudeCli(text, state);
       if (playback !== transportVersion) return;
-      const response = preserveRecordedTracksInResponse(state.strudelCode, currentRig, rawResponse, text);
+      const sanitized = sanitizeLiteralFullResponse(rawResponse, text);
+      const response = preserveRecordedTracksInResponse(state.strudelCode, currentRig, sanitized, text);
       claudeRequestCount += 1;
       lastClaudeLatencyMs = latencyMs;
+      if (blockedByLiteralGuard(state.strudelCode, response, text)) {
+        refreshUsageHud();
+        return;
+      }
       const ok = await applyResponse(response, event, "local");
       if (ok) syncRigToCustomCode(state);
       refreshUsageHud();
@@ -1744,11 +1805,13 @@ hud.mount(hudRoot, settings, {
       aiBackend = "antigravity";
       saveBackend(aiBackend);
       hud.setBackendState(aiBackend, agyCli);
+hud.setAiModeState(aiMode);
       hud.setStatus(`Switched to Antigravity (gemini-helium-medium, $0 quota cost)`);
     } else {
       aiBackend = "claude";
       saveBackend(aiBackend);
       hud.setBackendState(aiBackend, agyCli);
+hud.setAiModeState(aiMode);
       hud.setStatus(
         claudeCliAvailable
           ? "Switched to Claude Code ($0 API cost)"
@@ -1756,6 +1819,16 @@ hud.mount(hudRoot, settings, {
       );
     }
     refreshUsageHud();
+  },
+  onToggleAiMode: () => {
+    aiMode = aiMode === "creative" ? "literal" : "creative";
+    saveAiMode(aiMode);
+    hud.setAiModeState(aiMode);
+    hud.setStatus(
+      aiMode === "literal"
+        ? "AI Mode: Literal — changes only what you ask, keeps existing layers untouched."
+        : "AI Mode: Creative — full producer & 3D world mode."
+    );
   },
   onCycleVisualQuality: () => {
     const current = stage.getQualityStats().mode;
@@ -1888,6 +1961,7 @@ hud.mount(hudRoot, settings, {
 });
 
 hud.setBackendState(aiBackend, agyCli);
+hud.setAiModeState(aiMode);
 {
   const initialGfx = stage.getQualityStats();
   hud.setVisualQualityState(initialGfx.mode, initialGfx.activeTier, initialGfx.fps);
@@ -1965,6 +2039,7 @@ void checkClaudeCli().then((health) => {
 void checkAntigravityCli().then((health) => {
   agyCli = health;
   hud.setBackendState(aiBackend, agyCli);
+hud.setAiModeState(aiMode);
   refreshUsageHud();
   if (health.available && !isUsingPaidGemini() && aiBackend === "antigravity") {
     const quota = health.quotaPct != null ? ` · ${health.quotaPct}% quota left` : "";

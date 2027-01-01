@@ -354,6 +354,19 @@ body,
   font-size: 12px;
 }
 
+.btn-ai-mode {
+  border-color: rgba(167, 139, 250, 0.45);
+  background: rgba(30, 20, 60, 0.65);
+  color: #ddd6fe;
+}
+
+.btn-ai-mode.literal {
+  border-color: rgba(56, 189, 248, 0.72);
+  background: rgba(12, 42, 66, 0.82);
+  color: #e0f2fe;
+  font-weight: 600;
+}
+
 .btn-couch.listening {
   border-color: #34d399;
   box-shadow: 0 0 14px rgba(52, 211, 153, 0.35);

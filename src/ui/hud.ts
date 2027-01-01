@@ -1,4 +1,5 @@
 import type { RecordedInstrument } from "../composer/recordedTracks";
+import type { AiMode } from "../state/aiMode";
 import type { TvOverlayMode } from "../stream/tvBroadcaster";
 import type { SessionState, StreamEvent, UsageStats } from "../types/session";
 import {
@@ -41,6 +42,7 @@ export interface HudCallbacks {
   onStopAudio: () => void;
   onSubmitText: (text: string) => void;
   onToggleBackend: () => void;
+  onToggleAiMode: () => void;
   onCycleVisualQuality: () => void;
   onSaveSettings: (settings: {
     apiKey: string;
@@ -84,6 +86,7 @@ export interface HudController {
     backend: "claude" | "antigravity",
     agy?: { available: boolean; quotaPct?: number }
   ): void;
+  setAiModeState(mode: AiMode): void;
   setVisualQualityState(
     mode: VisualQualityMode,
     activeTier: QualityTier,
@@ -161,6 +164,7 @@ export function createHudController(): HudController {
   let couchBtnEl: HTMLButtonElement | null = null;
   let pttBtnEl: HTMLButtonElement | null = null;
   let backendBtnEl: HTMLButtonElement | null = null;
+  let aiModeBtnEl: HTMLButtonElement | null = null;
   let qualityBtnEl: HTMLButtonElement | null = null;
   let collapseBtnEl: HTMLButtonElement | null = null;
   let micFillEl: HTMLElement | null = null;
@@ -349,6 +353,7 @@ export function createHudController(): HudController {
             <button class="btn" id="btn-arm" style="border-color:#fbbf24;background:rgba(70,48,12,0.75);">Arm TV Audio</button>
             <button class="btn" id="btn-tv-cast" style="border-color:#60a5fa;background:rgba(16,36,68,0.75);">Beam to TV (RTX 5070)</button>
             <button class="btn" id="btn-backend" title="Toggle AI backend between Claude Code and Antigravity (agy)" style="border-color:#a78bfa;background:rgba(30,20,60,0.75);">AI: Claude</button>
+            <button class="btn btn-ai-mode" id="btn-ai-mode" title="Toggle AI prompt mode between Creative (full producer) and Literal (only change what you asked)">Mode: Creative</button>
             <button class="btn btn-couch" id="btn-couch">Couch Mic: OFF</button>
             <div class="mic-meter" title="Live Mic RMS"><div class="mic-meter-fill" id="mic-fill"></div></div>
             <button class="btn btn-ptt" id="btn-ptt">Hold Space / Talk</button>
@@ -380,6 +385,7 @@ export function createHudController(): HudController {
       couchBtnEl = root.querySelector("#btn-couch");
       pttBtnEl = root.querySelector("#btn-ptt");
       backendBtnEl = root.querySelector("#btn-backend");
+      aiModeBtnEl = root.querySelector("#btn-ai-mode");
       qualityBtnEl = root.querySelector("#btn-visual-quality");
       collapseBtnEl = root.querySelector("#btn-hud-collapse");
       micFillEl = root.querySelector("#mic-fill");
@@ -486,8 +492,9 @@ export function createHudController(): HudController {
         });
       });
 
-      // Backend toggle
+      // Backend toggle & AI mode toggle
       backendBtnEl?.addEventListener("click", () => callbacks.onToggleBackend());
+      aiModeBtnEl?.addEventListener("click", () => callbacks.onToggleAiMode());
 
       // Couch mode toggle, arm audio & stop
       const armBtn = root.querySelector<HTMLButtonElement>("#btn-arm");
@@ -719,6 +726,16 @@ export function createHudController(): HudController {
         backendBtnEl.title =
           "AI backend: Claude Code ($0 API cost). Click to switch to Antigravity.";
       }
+    },
+
+    setAiModeState(mode) {
+      if (!aiModeBtnEl) return;
+      const isLiteral = mode === "literal";
+      aiModeBtnEl.textContent = isLiteral ? "Mode: Literal" : "Mode: Creative";
+      aiModeBtnEl.classList.toggle("literal", isLiteral);
+      aiModeBtnEl.title = isLiteral
+        ? "AI mode: Literal (minimal edits only — keeps existing layers untouched). Click to switch to Creative."
+        : "AI mode: Creative (full producer & 3D director). Click to switch to Literal.";
     },
 
     setVisualQualityState(mode, activeTier, fps) {
