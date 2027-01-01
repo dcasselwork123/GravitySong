@@ -63,12 +63,6 @@ if (-not (Test-Path $ModelPath) -or (Get-Item $ModelPath).Length -lt 2000000000)
   Assert-LastExit 'Download'
 }
 
-Write-Host "[singer setup] Copying default reference voices..."
-Copy-Item -Force (Join-Path $RepoDir "example\audio\en_prompt.mp3") (Join-Path $VoicesDir "female.mp3")
-Copy-Item -Force (Join-Path $RepoDir "example\audio\en_prompt.json") (Join-Path $VoicesDir "female.json")
-Copy-Item -Force (Join-Path $RepoDir "example\audio\zh_target.mp3") (Join-Path $VoicesDir "male.mp3")
-Copy-Item -Force (Join-Path $RepoDir "example\audio\zh_target.json") (Join-Path $VoicesDir "male.json")
-
 Write-Host "[singer setup] Downloading NLTK data for g2p_en..."
 $CorporaDir = Join-Path $NltkDir "corpora"
 $TaggersDir = Join-Path $NltkDir "taggers"
@@ -89,6 +83,13 @@ foreach ($tagger in @("averaged_perceptron_tagger", "averaged_perceptron_tagger_
     Remove-Item $z -Force
   }
 }
+
+Write-Host "[singer setup] Preparing default English reference voices (female + male)..."
+Copy-Item -Force (Join-Path $RepoDir "example\audio\en_prompt.mp3") (Join-Path $VoicesDir "female.mp3")
+Copy-Item -Force (Join-Path $RepoDir "example\audio\en_prompt.json") (Join-Path $VoicesDir "female.json")
+$PrepareVoicesPy = Join-Path $SingerDir "prepare_voices.py"
+& $PyExe $PrepareVoicesPy --voices-dir $VoicesDir --cache-dir (Join-Path $CacheDir "voices") --soulx-dir $RepoDir --force --verify
+Assert-LastExit 'Preparing English male reference voice'
 
 Write-Host "[singer setup] Verifying PyTorch + CUDA + Whisper base cache..."
 & $PyExe -c "import torch, torchaudio; print('torch:', torch.__version__, 'cuda:', torch.cuda.is_available(), torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'cpu'); x = torch.randn(4,4, device='cuda' if torch.cuda.is_available() else 'cpu'); print('matmul ok:', (x @ x).shape); from transformers import WhisperFeatureExtractor, WhisperModel; WhisperFeatureExtractor.from_pretrained('openai/whisper-base'); WhisperModel.from_pretrained('openai/whisper-base'); print('whisper-base cached ok')"
