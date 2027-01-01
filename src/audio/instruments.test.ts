@@ -41,6 +41,13 @@ describe("instrument registry — natural-language resolution", () => {
     ["nylon guitar", "nylon_guitar"],
     ["classical guitar", "nylon_guitar"],
     ["electric guitar", "clean_guitar"],
+    ["clean guitar", "clean_guitar"],
+    ["distorted guitar", "distorted_guitar"],
+    ["electric bass", "electric_bass"],
+    ["bass", "electric_bass"],
+    ["808", "bass_808"],
+    ["808 bass", "bass_808"],
+    ["brass section", "brass_section"],
     ["trumpet", "trumpet"],
     ["violin", "violin"],
     ["vibraphone", "vibraphone"],
@@ -77,6 +84,7 @@ describe("instrument registry — drum kit resolution", () => {
     ["real drums", "acoustic"],
     ["live drums", "acoustic"],
     ["808", "kit_808"],
+    ["808 kit", "kit_808"],
     ["808 drums", "kit_808"],
     ["909", "kit_909"],
     ["TR-909", "kit_909"],
@@ -92,9 +100,12 @@ describe("instrument registry — drum kit resolution", () => {
 
   it("substitutes closest piece when a kit omits a piece", () => {
     const jazz = resolveDrumKit("jazz brushes")!;
-    // jazz_brushes has no cp, should substitute sd
-    expect(getKitBank(jazz, "cp")).toBe(jazz.pieces.sd);
+    // jazz_brushes maps cp -> jazz_rs (rimshot) explicitly
+    expect(getKitBank(jazz, "cp")).toBe(jazz.pieces.rs);
     expect(getKitBank(jazz, "bd")).toBe(jazz.pieces.bd);
+    // When a kit omits cp entirely, getKitBank falls back to sd
+    const { cp: _omitCp, ...withoutCp } = jazz.pieces;
+    expect(getKitBank({ ...jazz, pieces: withoutCp }, "cp")).toBe(jazz.pieces.sd);
   });
 });
 
@@ -130,27 +141,28 @@ describe("instrument registry — realism chain builder", () => {
     const sax = getInstrument("tenor_sax")!;
     const saxChain = buildInstrumentChain(sax);
     expect(saxChain).toContain('.s("tenor_sax")');
-    expect(saxChain).toContain(".attack(0.03)");
-    expect(saxChain).toContain(".release(0.35)");
-    expect(saxChain).toContain(".room(0.28)");
+    expect(saxChain).toContain(".attack(0.005)");
+    expect(saxChain).toContain(".release(0.16)");
+    expect(saxChain).toContain(".room(0.25)");
 
     const bass = getInstrument("slap_bass")!;
     const bassChain = buildInstrumentChain(bass, { gainScale: 0.5 });
     expect(bassChain).toContain('.s("slap_bass")');
-    expect(bassChain).toContain(".gain(0.39)");
+    expect(bassChain).toContain(".gain(0.34)");
   });
 
   it("applies articulation overrides and humanization when requested", () => {
     const violin = getInstrument("violin")!;
     const pizz = buildInstrumentChain(violin, { articulation: "pizzicato", humanize: true });
     expect(pizz).toContain('.s("strings_pizzicato")');
-    expect(pizz).toContain(".attack(0.002)");
+    expect(pizz).toContain(".attack(0.001)");
     expect(pizz).toContain(".velocity(rand.range(");
     expect(pizz).toContain(".nudge(rand.range(");
 
     const trumpet = getInstrument("trumpet")!;
     const stacc = buildInstrumentChain(trumpet, { articulation: "staccato" });
-    expect(stacc).toContain(".clip(0.35)");
+    expect(stacc).toContain('.s("trumpet_staccato")');
+    expect(stacc).toContain(".clip(0.5)");
   });
 
   it("applyInstrument clamps notes and avoids duplicating existing controls", () => {

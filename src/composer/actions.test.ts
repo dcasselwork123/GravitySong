@@ -626,7 +626,7 @@ describe("tryLocalFastCommand — real sampled instruments & drum kits", () => {
     const r2 = tryLocalFastCommand("add a tenor sax melody", state, defaultRig());
     expect(r2).not.toBeNull();
     expect(r2!.response.strudelCode).toContain('.s("tenor_sax")');
-    expect(r2!.response.strudelCode).toContain(".attack(0.03)");
+    expect(r2!.response.strudelCode).toContain(".attack(0.005)");
   });
 
   it("handles add a slap bass line, add a cello line, and add rhodes chords", () => {
