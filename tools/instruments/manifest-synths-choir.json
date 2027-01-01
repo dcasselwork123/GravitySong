@@ -1,0 +1,150 @@
+{
+  "family": "synths-choir",
+  "libraries": [
+    {
+      "name": "MuseScore_General SoundFont (FluidR3 choir recordings)",
+      "license": "MIT",
+      "sourceUrl": "https://ftp.osuosl.org/pub/musescore/soundfont/MuseScore_General/MuseScore_General.sf2",
+      "attribution": "Copyright (c) 2000-2002, 2008 Frank Wen; mono version copyright (c) 2014-17 Michael Cowgill; MuseScore_General adaptation copyright (c) 2018-19 S. Christian Collins",
+      "sizeBytes": 3136039,
+      "instruments": [
+        "choir_aahs",
+        "choir_oohs"
+      ]
+    },
+    {
+      "name": "FreePats synth-pad-choir",
+      "license": "CC0-1.0",
+      "sourceUrl": "https://github.com/freepats/synth-pad-choir",
+      "attribution": "FreePats project",
+      "sizeBytes": 1783370,
+      "instruments": [
+        "choir_synth"
+      ]
+    },
+    {
+      "name": "FreePats synth-strings-2",
+      "license": "CC0-1.0",
+      "sourceUrl": "https://github.com/freepats/synth-strings-2",
+      "attribution": "FreePats project",
+      "sizeBytes": 1295111,
+      "instruments": [
+        "synth_pad_warm"
+      ]
+    },
+    {
+      "name": "FreePats synth-pad-bowed",
+      "license": "CC0-1.0",
+      "sourceUrl": "https://github.com/freepats/synth-pad-bowed",
+      "attribution": "FreePats project",
+      "sizeBytes": 2460799,
+      "instruments": [
+        "synth_pad_glass"
+      ]
+    },
+    {
+      "name": "FreePats sweep-pad",
+      "license": "CC0-1.0",
+      "sourceUrl": "https://github.com/freepats/sweep-pad",
+      "attribution": "FreePats project",
+      "sizeBytes": 1102759,
+      "instruments": [
+        "synth_pad_sweep"
+      ]
+    },
+    {
+      "name": "FreePats synth-soundtrack",
+      "license": "CC0-1.0",
+      "sourceUrl": "https://github.com/freepats/synth-soundtrack",
+      "attribution": "FreePats project",
+      "sizeBytes": 2967365,
+      "instruments": [
+        "synth_pad_cinematic"
+      ]
+    },
+    {
+      "name": "FreePats synth-strings-1",
+      "license": "CC0-1.0",
+      "sourceUrl": "https://github.com/freepats/synth-strings-1",
+      "attribution": "FreePats project",
+      "sizeBytes": 1703433,
+      "instruments": [
+        "synth_strings",
+        "synth_arp"
+      ]
+    },
+    {
+      "name": "FreePats synth-square",
+      "license": "CC0-1.0",
+      "sourceUrl": "https://github.com/freepats/synth-square",
+      "attribution": "FreePats project",
+      "sizeBytes": 1205485,
+      "instruments": [
+        "synth_lead"
+      ]
+    },
+    {
+      "name": "FreePats synth-bass-lead",
+      "license": "CC0-1.0",
+      "sourceUrl": "https://github.com/freepats/synth-bass-lead",
+      "attribution": "FreePats project",
+      "sizeBytes": 1543461,
+      "instruments": [
+        "synth_lead_saw"
+      ]
+    },
+    {
+      "name": "FreePats synth-fifths",
+      "license": "CC0-1.0",
+      "sourceUrl": "https://github.com/freepats/synth-fifths",
+      "attribution": "FreePats project",
+      "sizeBytes": 1739402,
+      "instruments": [
+        "synth_lead_fifths"
+      ]
+    },
+    {
+      "name": "FreePats synth-calliope",
+      "license": "CC0-1.0",
+      "sourceUrl": "https://github.com/freepats/synth-calliope",
+      "attribution": "FreePats project",
+      "sizeBytes": 647220,
+      "instruments": [
+        "synth_calliope"
+      ]
+    },
+    {
+      "name": "FreePats new-age",
+      "license": "CC0-1.0",
+      "sourceUrl": "https://github.com/freepats/new-age",
+      "attribution": "FreePats project",
+      "sizeBytes": 1234693,
+      "instruments": [
+        "synth_fantasia"
+      ]
+    },
+    {
+      "name": "VCSL - Yamaha TX81Z Clavisynth",
+      "license": "CC0-1.0",
+      "sourceUrl": "https://github.com/sgossner/VCSL/tree/master/Electrophones/TX81Z/Clavisynth",
+      "attribution": "Versilian Studios",
+      "sizeBytes": 734339,
+      "instruments": [
+        "synth_pluck"
+      ]
+    },
+    {
+      "name": "FluidR3_GM fx_3_crystal (midi-js-soundfonts render)",
+      "license": "CC-BY-3.0",
+      "sourceUrl": "https://github.com/gleitz/midi-js-soundfonts/tree/gh-pages/FluidR3_GM/fx_3_crystal-mp3",
+      "attribution": "Frank Wen (FluidR3); rendered by Benjamin Gleitzman",
+      "sizeBytes": 548896,
+      "instruments": [
+        "synth_bell"
+      ]
+    }
+  ],
+  "totalSizeBytes": 22102372,
+  "sampleCount": 244,
+  "bankCount": 16
+}
