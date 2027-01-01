@@ -181,6 +181,10 @@ class SingerEngine:
         self.phoneset_path = phoneset_path
         self.voices_dir = voices_dir
         self.lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._busy: bool = False
+        self._render_started_monotonic: Optional[float] = None
+        self._queued: int = 0
 
         self.config = load_config(str(config_path))
         self.device: str = "cpu"
@@ -244,6 +248,27 @@ class SingerEngine:
 
     def list_voices(self) -> List[str]:
         return _discover_voices(self.voices_dir)
+
+    def get_health_status(self) -> Dict[str, Any]:
+        with self._state_lock:
+            busy = self._busy
+            started = self._render_started_monotonic
+            queued = self._queued
+        rendering_for_ms = (
+            int(round(max(0.0, (time.monotonic() - started) * 1000.0)))
+            if (busy and started is not None)
+            else 0
+        )
+        return {
+            "ok": True,
+            "device": self.device,
+            "gpuName": self.gpu_name,
+            "voices": self.list_voices(),
+            "modelLoaded": self.model is not None,
+            "busy": busy,
+            "renderingForMs": rendering_for_ms,
+            "queued": queued,
+        }
 
     def _get_prompt_data(self, voice: str) -> Dict[str, Any]:
         if not VOICE_NAME_RE.match(voice):
@@ -323,77 +348,112 @@ class SingerEngine:
             raise ValueError("syllables must be a non-empty list")
 
         t0 = time.perf_counter()
-        with self.lock:
-            assert self.model is not None and self.data_processor is not None
+        with self._state_lock:
+            self._queued += 1
+        dequeued = False
+        try:
+            with self.lock:
+                with self._state_lock:
+                    self._queued = max(0, self._queued - 1)
+                    dequeued = True
+                    self._busy = True
+                    self._render_started_monotonic = time.monotonic()
 
-            durations: List[str] = []
-            texts: List[str] = []
-            phonemes: List[str] = []
-            pitches: List[str] = []
-            note_types: List[str] = []
+                try:
+                    # Testing/debug hook (inert unless DISCO_SINGER_DEBUG_FREEZE_FILE is set):
+                    # When DISCO_SINGER_DEBUG_FREEZE_FILE points to an existing file on disk,
+                    # /synthesize marks the engine busy and blocks forever (simulating a GPU
+                    # driver freeze) while /health keeps answering from its own handler thread.
+                    freeze_file = os.environ.get("DISCO_SINGER_DEBUG_FREEZE_FILE", "").strip()
+                    if freeze_file and os.path.exists(freeze_file):
+                        print(
+                            f"[singer] DEBUG FREEZE triggered by {freeze_file}; blocking render indefinitely.",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        while True:
+                            time.sleep(60.0)
 
-            total_syl_dur = 0.0
-            for syl in syllables:
-                syl_text = str(syl.get("text", "")).strip() or "la"
-                pitch = int(round(float(syl.get("pitch", 69))))
-                pitch = max(36, min(88, pitch))
-                dur = float(syl.get("durationSec", 0.35))
-                dur = max(0.08, min(4.0, dur))
-                raw_ph = syl.get("phoneme")
-                if isinstance(raw_ph, str) and raw_ph.strip():
-                    ph = self._validate_en_phoneme(raw_ph)
-                else:
-                    ph = self.text_to_phoneme(syl_text)
+                    assert self.model is not None and self.data_processor is not None
 
-                durations.append(f"{dur:.4f}")
-                texts.append(re.sub(r"\s+", "_", syl_text))
-                phonemes.append(ph)
-                pitches.append(str(pitch))
-                note_types.append("2")
-                total_syl_dur += dur
+                    durations: List[str] = []
+                    texts: List[str] = []
+                    phonemes: List[str] = []
+                    pitches: List[str] = []
+                    note_types: List[str] = []
 
-            # No leading <SP>, short trailing <SP> (0.35s) for clean release
-            trailing_sp = 0.35
-            durations.append(f"{trailing_sp:.4f}")
-            texts.append("<SP>")
-            phonemes.append("<SP>")
-            pitches.append("0")
-            note_types.append("1")
+                    total_syl_dur = 0.0
+                    for syl in syllables:
+                        syl_text = str(syl.get("text", "")).strip() or "la"
+                        pitch = int(round(float(syl.get("pitch", 69))))
+                        pitch = max(36, min(88, pitch))
+                        dur = float(syl.get("durationSec", 0.35))
+                        dur = max(0.08, min(4.0, dur))
+                        raw_ph = syl.get("phoneme")
+                        if isinstance(raw_ph, str) and raw_ph.strip():
+                            ph = self._validate_en_phoneme(raw_ph)
+                        else:
+                            ph = self.text_to_phoneme(syl_text)
 
-            total_ms = int(round((total_syl_dur + trailing_sp) * 1000.0))
-            target_meta: Dict[str, Any] = {
-                "index": "sing_0",
-                "language": "English",
-                "time": [0, total_ms],
-                "duration": " ".join(durations),
-                "text": " ".join(texts),
-                "phoneme": " ".join(phonemes),
-                "note_pitch": " ".join(pitches),
-                "note_type": " ".join(note_types),
-            }
+                        durations.append(f"{dur:.4f}")
+                        texts.append(re.sub(r"\s+", "_", syl_text))
+                        phonemes.append(ph)
+                        pitches.append(str(pitch))
+                        note_types.append("2")
+                        total_syl_dur += dur
 
-            try:
-                generated_24k = self._run_infer(voice, target_meta)
-            except RuntimeError as exc:
-                if self.device == "cuda" and ("cuda" in str(exc).lower() or "out of memory" in str(exc).lower()):
-                    self._fallback_to_cpu()
-                    generated_24k = self._run_infer(voice, target_meta)
-                else:
-                    raise
+                    # No leading <SP>, short trailing <SP> (0.35s) for clean release
+                    trailing_sp = 0.35
+                    durations.append(f"{trailing_sp:.4f}")
+                    texts.append("<SP>")
+                    phonemes.append("<SP>")
+                    pitches.append("0")
+                    note_types.append("1")
 
-            bar_sec = (240.0 / max(40.0, min(240.0, float(bpm)))) * max(1, min(8, int(bars)))
-            audio_48k, sr_out = _post_process_audio(
-                generated_24k,
-                target_duration_sec=bar_sec,
-                add_reverb=add_reverb,
-            )
+                    total_ms = int(round((total_syl_dur + trailing_sp) * 1000.0))
+                    target_meta: Dict[str, Any] = {
+                        "index": "sing_0",
+                        "language": "English",
+                        "time": [0, total_ms],
+                        "duration": " ".join(durations),
+                        "text": " ".join(texts),
+                        "phoneme": " ".join(phonemes),
+                        "note_pitch": " ".join(pitches),
+                        "note_type": " ".join(note_types),
+                    }
 
-            buf = io.BytesIO()
-            sf.write(buf, audio_48k, sr_out, format="WAV", subtype="PCM_16")
-            wav_bytes = buf.getvalue()
-            duration_sec = float(audio_48k.size) / float(sr_out)
-            render_ms = (time.perf_counter() - t0) * 1000.0
-            return wav_bytes, render_ms, duration_sec, self.device
+                    try:
+                        generated_24k = self._run_infer(voice, target_meta)
+                    except RuntimeError as exc:
+                        if self.device == "cuda" and (
+                            "cuda" in str(exc).lower() or "out of memory" in str(exc).lower()
+                        ):
+                            self._fallback_to_cpu()
+                            generated_24k = self._run_infer(voice, target_meta)
+                        else:
+                            raise
+
+                    bar_sec = (240.0 / max(40.0, min(240.0, float(bpm)))) * max(1, min(8, int(bars)))
+                    audio_48k, sr_out = _post_process_audio(
+                        generated_24k,
+                        target_duration_sec=bar_sec,
+                        add_reverb=add_reverb,
+                    )
+
+                    buf = io.BytesIO()
+                    sf.write(buf, audio_48k, sr_out, format="WAV", subtype="PCM_16")
+                    wav_bytes = buf.getvalue()
+                    duration_sec = float(audio_48k.size) / float(sr_out)
+                    render_ms = (time.perf_counter() - t0) * 1000.0
+                    return wav_bytes, render_ms, duration_sec, self.device
+                finally:
+                    with self._state_lock:
+                        self._busy = False
+                        self._render_started_monotonic = None
+        finally:
+            if not dequeued:
+                with self._state_lock:
+                    self._queued = max(0, self._queued - 1)
 
     def _run_infer(self, voice: str, target_meta: Dict[str, Any]) -> np.ndarray:
         assert self.model is not None and self.data_processor is not None
@@ -436,16 +496,7 @@ def create_handler(engine: SingerEngine):
         def do_GET(self) -> None:
             path = self.path.split("?", 1)[0]
             if path == "/health":
-                self._send_json(
-                    200,
-                    {
-                        "ok": True,
-                        "device": engine.device,
-                        "gpuName": engine.gpu_name,
-                        "voices": engine.list_voices(),
-                        "modelLoaded": engine.model is not None,
-                    },
-                )
+                self._send_json(200, engine.get_health_status())
                 return
             self._send_json(404, {"ok": False, "error": "Not found"})
 
@@ -520,6 +571,46 @@ def create_handler(engine: SingerEngine):
     return SingerRequestHandler
 
 
+def _resolve_watchdog_hard_limit_ms(device: str) -> float:
+    raw = os.environ.get("DISCO_SINGER_WATCHDOG_HARD_LIMIT_SEC", "").strip()
+    if raw:
+        try:
+            sec = float(raw)
+            if sec > 0:
+                return sec * 1000.0
+        except ValueError:
+            pass
+    return 90_000.0 if device == "cuda" else 180_000.0
+
+
+def _start_watchdog(engine: SingerEngine) -> threading.Thread:
+    """
+    Background watchdog that hard-exits the process via os._exit(99) if a single
+    render stays stuck longer than the hard limit (e.g. GPU driver deadlock).
+    """
+
+    def _watch() -> None:
+        while True:
+            time.sleep(1.0)
+            status = engine.get_health_status()
+            if not status.get("busy"):
+                continue
+            rendering_for_ms = float(status.get("renderingForMs", 0))
+            hard_limit_ms = _resolve_watchdog_hard_limit_ms(str(status.get("device", "cpu")))
+            if rendering_for_ms > hard_limit_ms:
+                print(
+                    f"[singer] WATCHDOG: render stuck for {rendering_for_ms:.0f}ms "
+                    f"(hard limit {hard_limit_ms:.0f}ms); calling os._exit(99).",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                os._exit(99)
+
+    thread = threading.Thread(target=_watch, name="singer-watchdog", daemon=True)
+    thread.start()
+    return thread
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Persistent SoulX-Singer local HTTP server")
     parser.add_argument("--port", type=int, default=8799)
@@ -544,6 +635,7 @@ def main() -> None:
         voices_dir=Path(args.voices),
     )
 
+    _start_watchdog(engine)
     server = ThreadingHTTPServer(("127.0.0.1", args.port), create_handler(engine))
     print(f"[singer] Listening on http://127.0.0.1:{args.port} (voices: {engine.list_voices()})", flush=True)
     try:
