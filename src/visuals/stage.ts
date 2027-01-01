@@ -42,6 +42,7 @@ import {
   createVolumetricFogPlaneMaterial,
   createWaveShaderMaterial,
 } from "./shaders";
+import { TerrainRig } from "./terrainBuilder";
 import { WorldTypographyRig, type LiveTypographyInput } from "./worldTypography";
 
 export interface VisualEvalResult {
@@ -204,6 +205,7 @@ export function createStageController(): StageController {
 
   // Beat Saber shaders & arena objects
   let erosionMat: THREE.ShaderMaterial | null = null;
+  let terrainRig: TerrainRig | null = null;
   let waveMat: THREE.ShaderMaterial | null = null;
   let volumetricFogMesh: THREE.Mesh | null = null;
   let volumetricBeams: VolumetricBeamEntry[] = [];
@@ -333,10 +335,7 @@ export function createStageController(): StageController {
     }
 
     applyAtmosphereTier(atmosphere, cfg);
-
-    if (erosionMat?.uniforms.uOctaves) {
-      erosionMat.uniforms.uOctaves.value = cfg.fbmOctaves;
-    }
+    terrainRig?.applyTier(cfg.tier, cfg.fbmOctaves);
 
     if (volumetricFogMesh) {
       volumetricFogMesh.visible = cfg.useVolumetricFogLayer;
@@ -410,16 +409,14 @@ export function createStageController(): StageController {
       trackMat(createAtmosphericSkyMaterial(atmosphere))
     );
     skyDome.frustumCulled = false;
-    skyDome.renderOrder = 1000; // after other opaques, so hidden sky pixels are never shaded
+    // After the arena opaques for early-z, but before the ridges and terrain that blend over it
+    skyDome.renderOrder = 0.5;
     envRoot.add(skyDome);
 
     // B) EROSION-NOISE FLANKING CANYON / MOUNTAIN TERRAIN
-    const terrainGeo = trackGeo(new THREE.PlaneGeometry(132, 118, 92, 80));
-    terrainGeo.rotateX(-Math.PI / 2);
     erosionMat = trackMat(createErosionTerrainMaterial(c0, c1, c2, atmosphere));
-    const terrainMesh = new THREE.Mesh(terrainGeo, erosionMat);
-    terrainMesh.position.set(0, -3.65, -28);
-    envRoot.add(terrainMesh);
+    terrainRig = new TerrainRig(erosionMat);
+    envRoot.add(terrainRig.group);
 
     // C) REFLECTIVE NEON ENERGY WAVE SURFACE (Multi-directional waves + beat shockwaves)
     const waveGeo = trackGeo(new THREE.PlaneGeometry(88, 86, 68, 68));
@@ -1016,6 +1013,7 @@ export function createStageController(): StageController {
 
     // Update Erosion-Noise Canyon Terrain uniforms
     if (erosionMat) {
+      terrainRig?.update(t);
       erosionMat.uniforms.uTime!.value = t;
       (erosionMat.uniforms.uColorA!.value as THREE.Color).copy(c0);
       (erosionMat.uniforms.uColorB!.value as THREE.Color).copy(c1);
@@ -1385,6 +1383,8 @@ export function createStageController(): StageController {
       pmremGenerator = null;
       for (const b of instancedBatches) b.dispose();
       instancedBatches.length = 0;
+      terrainRig?.dispose();
+      terrainRig = null;
       for (const g of disposableGeos) g.dispose();
       for (const m of disposableMats) m.dispose();
       disposableGeos.length = 0;
