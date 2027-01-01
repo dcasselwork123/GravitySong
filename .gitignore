@@ -17,3 +17,16 @@ yue2-studio/
 
 __pycache__/
 *.pyc
+
+# Local SoulX-Singer engine (installed via tools/singer/setup.ps1)
+tools/singer/.venv/
+tools/singer/python/
+tools/singer/bin/
+tools/singer/.cache/
+tools/singer/models/
+tools/singer/SoulX-Singer/
+tools/singer/nltk_data/
+tools/singer/voices/*.mp3
+tools/singer/voices/*.wav
+tools/singer/voices/*.json
+tools/singer/__pycache__/
