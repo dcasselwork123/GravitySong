@@ -8,10 +8,12 @@
 param(
   [switch]$Force,
   [switch]$KeepCache,
-  [string]$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
+  [string]$RepoRoot
 )
 
 $ErrorActionPreference = "Stop"
+# Windows PowerShell 5.1 leaves $PSScriptRoot empty in param defaults with -File.
+if (-not $RepoRoot) { $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path }
 $Inv = [Globalization.CultureInfo]::InvariantCulture
 $OutDir = Join-Path $RepoRoot "public\samples\lib\brass"
 $Cache = Join-Path $RepoRoot "tools\instruments\.cache\brass"

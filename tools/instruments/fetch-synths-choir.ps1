@@ -5,11 +5,13 @@
   powershell -ExecutionPolicy Bypass -File tools\instruments\fetch-synths-choir.ps1 [-Force] [-KeepCache]
 #>
 param(
-  [string]$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path,
+  [string]$RepoRoot,
   [switch]$Force,
   [switch]$KeepCache
 )
 $ErrorActionPreference = "Stop"
+# Windows PowerShell 5.1 leaves $PSScriptRoot empty in param defaults with -File.
+if (-not $RepoRoot) { $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path }
 
 foreach ($tool in "python", "ffmpeg", "ffprobe") {
   if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) { throw "$tool is required on PATH" }

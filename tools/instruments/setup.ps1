@@ -23,6 +23,19 @@ Write-Host "Repo root : $repoRoot"
 Write-Host "Sample lib: $libRoot"
 Write-Host ""
 
+if (-not $ValidateOnly) {
+  $missingTools = @("git", "curl.exe", "ffmpeg", "ffprobe", "python") | Where-Object { -not (Get-Command $_ -ErrorAction SilentlyContinue) }
+  if ($missingTools) {
+    Write-Warning "Missing required tools on PATH: $($missingTools -join ', '). See AGENTS.md."
+    exit 1
+  }
+  & python -c "import numpy"
+  if ($LASTEXITCODE -ne 0) {
+    Write-Warning "Python package numpy is required: python -m pip install --user numpy"
+    exit 1
+  }
+}
+
 $failedScripts = @()
 
 if (-not $ValidateOnly) {
@@ -35,6 +48,7 @@ if (-not $ValidateOnly) {
       Write-Host ""
       Write-Host ">>> Running $($script.Name) ..." -ForegroundColor Cyan
       try {
+        $global:LASTEXITCODE = 0
         & $script.FullName
         if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {
           Write-Warning "$($script.Name) exited with code $LASTEXITCODE"
@@ -55,8 +69,7 @@ Write-Host "=== Disk Usage & strudel.json Validation ===" -ForegroundColor Cyan
 
 if (-not (Test-Path $libRoot)) {
   Write-Warning "Sample library directory does not exist yet: $libRoot"
-  if ($failedScripts.Count -gt 0) { exit 1 }
-  exit 0
+  exit 1
 }
 
 $allAudioFiles = Get-ChildItem -Path $libRoot -Recurse -File -Include *.ogg,*.wav,*.mp3,*.flac
@@ -93,6 +106,14 @@ function Collect-SamplePaths {
     }
   }
   return $paths
+}
+
+$missingFamilies = @()
+foreach ($fetch in (Get-ChildItem -Path $scriptDir -Filter "fetch-*.ps1" -File)) {
+  $family = $fetch.BaseName -replace '^fetch-', ''
+  if (-not (Test-Path (Join-Path (Join-Path $libRoot $family) "strudel.json"))) {
+    $missingFamilies += $family
+  }
 }
 
 foreach ($manifestFile in $manifests) {
@@ -145,7 +166,10 @@ if ($failedScripts.Count -gt 0) {
   Write-Host "ERROR: Failed fetch scripts: $($failedScripts -join ', ')" -ForegroundColor Red
 }
 
-if ($missingFiles.Count -gt 0 -or $smallFiles.Count -gt 0 -or $failedScripts.Count -gt 0) {
+if ($missingFamilies.Count -gt 0) {
+  Write-Host "ERROR: Missing instrument families: $($missingFamilies -join ', ')" -ForegroundColor Red
+}
+if ($missingFamilies.Count -gt 0 -or $missingFiles.Count -gt 0 -or $smallFiles.Count -gt 0 -or $failedScripts.Count -gt 0) {
   exit 1
 }
 
