@@ -1,4 +1,24 @@
+import {
+  applyInstrument,
+  buildInstrumentChain,
+  buildInstrumentPromptCatalog,
+  getKitBank,
+  resolveInstrument,
+  resolveInstrumentExact,
+  stripTone,
+} from "../audio/instruments";
+import type { DrumKitDefinition, InstrumentDefinition } from "../audio/instruments/types";
 import type { GeminiLiveCodeResponse, SceneArchetype, SessionState, VisualConfig } from "../types/session";
+import {
+  findKitInPatterns,
+  hasDrumSounds,
+  parseAddInstrument,
+  parseKitSwitch,
+  parseRemoveInstrument,
+  parseSwapInstrument,
+  swapKitSounds,
+  type InstrumentRole,
+} from "./instrumentCommands";
 import { isRecordedTrackName, tryRecordedTrackEdit } from "./recordedTracks";
 
 // ─── StudioRig ────────────────────────────────────────────────────────────────
@@ -330,24 +350,15 @@ function deleteTrackWithAliases(
   delete tracks[track];
 }
 
+const RAW_SYNTH_WAVEFORMS = new Set(["sawtooth", "triangle", "square", "sine", "supersaw"]);
+
 function resolvePatchSound(patch?: string): string {
   const p = (patch ?? "").trim().toLowerCase();
-  if (!p) return "triangle";
-  switch (p) {
-    case "rhodes":
-    case "rhodey":
-    case "piano":
-    case "organ":
-      return "triangle";
-    case "pad":
-      return "supersaw";
-    case "bass":
-      return "sawtooth";
-    case "guitar":
-      return "gtr";
-    default:
-      return p;
-  }
+  if (!p) return "grand_piano";
+  if (RAW_SYNTH_WAVEFORMS.has(p)) return p;
+  const inst = resolveInstrumentExact(p) ?? resolveInstrument(p);
+  if (inst) return inst.id;
+  return p;
 }
 
 function appendEffects(expr: string, effects: string[] | undefined): string {
@@ -419,12 +430,63 @@ function normalizeTrackPattern(
 
 function organPattern(chords: string[], octave = 3): string {
   const voicing = chordsToStrudelPattern(chords, octave);
-  return `${voicing}.s("triangle").struct("x ~ x ~").lpf(2200).lpq(2).room(0.6).delay(0.25).gain(0.42)`;
+  const inst = resolveInstrumentExact("hammond_organ");
+  if (inst) {
+    return `${voicing}.struct("x ~ x ~")${buildInstrumentChain(inst)}.lpq(2).delay(0.25)`;
+  }
+  return `${voicing}.s("hammond_organ").struct("x ~ x ~").lpf(2200).lpq(2).room(0.6).delay(0.25).gain(0.42)`;
 }
 
-function bassPattern(key: string): string {
-  const root = key.split(" ")[0]?.toLowerCase().replace("#", "#") ?? "c";
-  return `note("${root}2 ~ ${root}2 ~ ${root}2 ~ ${root}2 ~").s("sawtooth").lpf(500).lpq(3).decay(0.2).sustain(0.35).gain(0.65)`;
+function bassPattern(key: string, inst?: InstrumentDefinition | null): string {
+  const root = key.split(" ")[0]?.toLowerCase() ?? "c";
+  const resolved = inst ?? resolveInstrumentExact("electric_bass");
+  const raw = `note("${root}2 ~ ${root}2 ~ ${root}2 ~ ${root}2 ~")`;
+  if (resolved) {
+    return applyInstrument(raw, resolved);
+  }
+  return `${raw}.s("electric_bass").gain(0.75)`;
+}
+
+function melodyPatternFromChords(chords: string[], inst: InstrumentDefinition, octave = 4): string {
+  const chordNotes = chords.flatMap((c) => chordToNotes(c, octave)).slice(0, 8);
+  const noteStr = chordNotes.length > 0 ? chordNotes.join(" ") : "c4 ~ e4 g4 a4 ~ g4 e4";
+  return applyInstrument(`note("${noteStr}")`, inst);
+}
+
+function buildPatternForInstrument(
+  inst: InstrumentDefinition,
+  role: InstrumentRole,
+  rig: StudioRig
+): string {
+  if (inst.family === "basses") {
+    return bassPattern(rig.key, inst);
+  }
+  if (inst.id === "hammond_organ") {
+    return organPattern(rig.chords);
+  }
+  const melodicByDefault =
+    inst.family === "woodwinds" ||
+    (inst.family === "brass" && inst.id !== "brass_section") ||
+    inst.id === "violin" ||
+    inst.id === "viola" ||
+    inst.id === "cello" ||
+    inst.id === "contrabass" ||
+    inst.id === "synth_lead";
+  if (role === "melody" || (role === "auto" && melodicByDefault)) {
+    return melodyPatternFromChords(rig.chords, inst);
+  }
+  return applyInstrument(chordsToStrudelPattern(rig.chords), inst);
+}
+
+function buildFullKitTracks(kit: DrumKitDefinition): Record<string, string> {
+  const bd = getKitBank(kit, "bd") ?? "bd";
+  const sd = getKitBank(kit, "sd") ?? "sd";
+  const hh = getKitBank(kit, "hh") ?? "hh";
+  return {
+    drums: `s("${bd}*4").gain(0.88)`,
+    snare: `s("~ ${sd} ~ ${sd}").gain(0.75).room(0.18)`,
+    hats: `s("[~ ${hh}]*4").gain(0.5).swing(4)`,
+  };
 }
 
 function arpPattern(chords: string[], octave = 4): string {
@@ -481,6 +543,24 @@ export function tryLocalFastCommand(
   // ── When customCode is set, do NOT run rig-only layer or FX edits ──
   if (rig.customCode) return null;
 
+  // ── Drum kit switches (e.g. "switch to acoustic drums", "use jazz brushes") ──
+  const kitSwitch = parseKitSwitch(t);
+  if (kitSwitch) {
+    const newTracks = { ...rig.tracks };
+    let swappedAny = false;
+    for (const [k, pat] of Object.entries(newTracks)) {
+      if (pat && (isDrumTrack(k) || hasDrumSounds(pat))) {
+        newTracks[k] = swapKitSounds(pat, kitSwitch);
+        swappedAny = true;
+      }
+    }
+    if (!swappedAny) {
+      Object.assign(newTracks, buildFullKitTracks(kitSwitch));
+    }
+    const newRig: StudioRig = { ...rig, tracks: newTracks };
+    return mkLayerResponse(text, "drums", `Switched drums to ${kitSwitch.name}`, newRig);
+  }
+
   // ── Layer removes ──
   const removeTrack = matchRemoveTrack(t);
   if (removeTrack) {
@@ -498,9 +578,83 @@ export function tryLocalFastCommand(
     };
   }
 
+  const removeInst = parseRemoveInstrument(t);
+  if (removeInst) {
+    const newTracks = { ...rig.tracks };
+    const bankRe = new RegExp(`\\.(?:s|sound)\\(\\s*["'\`]${removeInst.inst.id}["'\`]\\s*\\)`);
+    let removed = false;
+    for (const [k, pat] of Object.entries(newTracks)) {
+      if (k === removeInst.inst.id || (pat && bankRe.test(pat))) {
+        delete newTracks[k];
+        removed = true;
+      }
+    }
+    if (removed) {
+      const newRig: StudioRig = { ...rig, tracks: newTracks };
+      return {
+        response: {
+          transcript: text,
+          intent: { action: "compose.remove_track", detail: `Removed ${removeInst.inst.name}` },
+          strudelCode: compileRigToStrudel(newRig),
+        },
+        newRig,
+      };
+    }
+  }
+
   // ── Layer adds / changes ──
   const addResult = matchAddLayer(t, rig);
   if (addResult) return addResult;
+
+  // ── Real instrument swap commands ("switch chords to rhodes", "use upright bass") ──
+  const swapInst = parseSwapInstrument(t);
+  if (swapInst) {
+    const newTracks = { ...rig.tracks };
+    let targetTrack: string | null = null;
+    if (swapInst.target) {
+      const canon = canonicalTrackName(swapInst.target);
+      if (newTracks[canon]) {
+        targetTrack = canon;
+      } else {
+        const targetInst = resolveInstrumentExact(swapInst.target);
+        if (targetInst) {
+          const bankRe = new RegExp(`\\.(?:s|sound)\\(\\s*["'\`]${targetInst.id}["'\`]\\s*\\)`);
+          targetTrack =
+            Object.entries(newTracks).find(([k, pat]) => k === targetInst.id || (pat && bankRe.test(pat)))?.[0] ??
+            null;
+        }
+      }
+    } else if (swapInst.inst.family === "basses" && newTracks.bass) {
+      targetTrack = "bass";
+    } else if (newTracks.chords && (swapInst.role === "chords" || swapInst.inst.family === "keys" || swapInst.inst.family === "guitars" || swapInst.inst.family === "strings")) {
+      targetTrack = "chords";
+    } else if (newTracks.melody || newTracks.lead || newTracks.topline) {
+      targetTrack = newTracks.melody ? "melody" : newTracks.lead ? "lead" : "topline";
+    }
+
+    if (targetTrack && newTracks[targetTrack]) {
+      newTracks[targetTrack] = applyInstrument(stripTone(newTracks[targetTrack]!), swapInst.inst);
+    } else {
+      const key = swapInst.inst.family === "basses" ? "bass" : swapInst.role === "chords" ? "chords" : swapInst.inst.id;
+      newTracks[key] = buildPatternForInstrument(swapInst.inst, swapInst.role, rig);
+    }
+    const newRig: StudioRig = { ...rig, tracks: newTracks };
+    return mkLayerResponse(text, targetTrack ?? swapInst.inst.id, `Switched to ${swapInst.inst.name}`, newRig);
+  }
+
+  // ── Real instrument add commands ("+sax", "add a tenor sax melody", "add a slap bass line", "add rhodes chords") ──
+  const addInst = parseAddInstrument(t);
+  if (addInst && !addInst.generic) {
+    const trackKey =
+      addInst.inst.family === "basses"
+        ? "bass"
+        : addInst.role === "chords" && !rig.tracks.chords
+          ? "chords"
+          : addInst.inst.id;
+    const pattern = buildPatternForInstrument(addInst.inst, addInst.role, rig);
+    const newRig: StudioRig = { ...rig, tracks: { ...rig.tracks, [trackKey]: pattern } };
+    return mkLayerResponse(text, trackKey, `Added ${addInst.inst.name}`, newRig);
+  }
 
   // ── Effects nudges ──
   if (/more reverb/i.test(t)) {
@@ -523,7 +677,7 @@ export function tryLocalFastCommand(
   return null;
 }
 
-const LAYER_NOUN_RE = /\b(?:drums?|beat|kick|snare|hi[- ]?hats?|hats?|hh|bass(?:line)?|melody|lead|chords?|pads?|organ|arp(?:eggiator)?|topline|synth|piano|rhodes|guitar|sax|vocals?|perc(?:ussion)?|tambourine)\b/;
+const LAYER_NOUN_RE = /\b(?:drums?|beat|kick|snare|hi[- ]?hats?|hats?|hh|bass(?:line)?|melody|lead|chords?|pads?|organ|arp(?:eggiator)?|topline|synth|piano|rhodes|wurlitzer|clavinet|guitar|sax(?:ophone)?|trumpet|trombone|horns?|brass|strings?|violin|viola|cello|flute|clarinet|oboe|marimba|vibraphone|harp|sitar|banjo|choir|brushes|kit|vocals?|perc(?:ussion)?|tambourine)\b/;
 const GENRE_SWITCH_VERB_RE = /\b(?:switch|change|turn|go|set|make|play|give\s+me|start|do|try|load|put\s+on|vibe)\b/;
 
 function extractExplicitBpm(t: string): number | undefined {
@@ -959,52 +1113,52 @@ function buildInstrumentPattern(
   rig: StudioRig
 ): string {
   if (isDrumTrack(track) || isDrumPatch(patch)) {
-    return buildDrumPattern(track, patch, effects);
+    const raw = buildDrumPattern(track, patch, effects);
+    const activeKit = findKitInPatterns(Object.values(rig.tracks).filter((p): p is string => Boolean(p)));
+    return activeKit ? swapKitSounds(raw, activeKit) : raw;
   }
 
   const fx = effects ?? [];
+  const lower = patch.trim().toLowerCase();
   let base: string;
 
-  switch (patch.toLowerCase()) {
-    case "tambourine":
-    case "shaker":
-      base = `s("perc*8").swing(4).gain(0.42)`;
-      break;
-    case "organ":
-      base = `${chordsToStrudelPattern(rig.chords)}.s("triangle").struct("x ~ x ~").lpf(2200).lpq(2)`;
-      break;
-    case "rhodes":
-      base = `${chordsToStrudelPattern(rig.chords)}.s("triangle").lpf(1800).room(0.45).gain(0.44)`;
-      break;
-    case "piano":
-      base = `${chordsToStrudelPattern(rig.chords)}.s("triangle").lpf(2400).room(0.35).gain(0.42)`;
-      break;
-    case "bass":
-      base = bassPattern(rig.key);
-      break;
-    case "pad":
-      base = `${chordsToStrudelPattern(rig.chords)}.s("supersaw").lpf(800).room(0.7).delay(0.4).gain(0.38)`;
-      break;
-    case "sax":
-      base = `${chordsToStrudelPattern(rig.chords)}.s("sax").room(0.5).gain(0.45)`;
-      break;
-    case "guitar":
-      base = `${chordsToStrudelPattern(rig.chords)}.s("gtr").lpf(2400).room(0.3).gain(0.42)`;
-      break;
-    default:
+  if (lower === "tambourine" || lower === "shaker") {
+    base = `s("perc*8").swing(4).gain(0.42)`;
+  } else if (RAW_SYNTH_WAVEFORMS.has(lower)) {
+    base = `${chordsToStrudelPattern(rig.chords)}.s("${lower}").lpf(2000).room(0.45).gain(0.42)`;
+  } else {
+    const inst = resolveInstrumentExact(lower) ?? resolveInstrument(lower);
+    if (inst && inst.family !== "drums") {
+      const role: InstrumentRole =
+        track === "chords" ? "chords" : track === "melody" || track === "lead" || track === "topline" ? "melody" : "auto";
+      base = buildPatternForInstrument(inst, role, rig);
+    } else {
       base = `${chordsToStrudelPattern(rig.chords)}.s("${patch}").lpf(2000).room(0.45).gain(0.42)`;
+    }
   }
 
   if (fx.includes("leslie") || fx.includes("phaser")) base += ".lpq(3).delay(0.12)";
-  if (fx.includes("reverb")) base += ".room(0.65)";
-  if (fx.includes("delay")) base += ".delay(0.3)";
-  if (fx.includes("lpf") || fx.includes("filter")) base += ".lpf(1200)";
-  if (fx.includes("swing")) base += ".swing(4)";
-  if (fx.includes("distortion")) base += ".distort(0.4)";
+  if (fx.includes("reverb") && !/\.room\(/.test(base)) base += ".room(0.65)";
+  if (fx.includes("delay") && !/\.delay\(/.test(base)) base += ".delay(0.3)";
+  if ((fx.includes("lpf") || fx.includes("filter")) && !/\.lpf\(/.test(base)) base += ".lpf(1200)";
+  if (fx.includes("swing") && !/\.swing\(/.test(base)) base += ".swing(4)";
+  if (fx.includes("distortion") && !/\.distort\(/.test(base)) base += ".distort(0.4)";
 
   return base;
 }
 
 // ─── COMPACT_ACTION_SYSTEM_PROMPT ─────────────────────────────────────────────
 
-export const COMPACT_ACTION_SYSTEM_PROMPT = "Live music studio JSON controller. Return ONLY: {\"actions\":[...],\"summary\":\"short\"}\nActions: set_style(style,bpm?,key?), set_progression(chords[],bars?), set_instrument(track,patch,effects?[]), add_track(track,patch?,pattern?,effects?[]), remove_track(track), set_tempo(bpm?,delta?), set_key(key), set_visuals(archetype?,palette?,intensity?,bloom?,cameraSpeed?), transcribe_hum(track?,notes[],patch?), sing(lyrics,voice?,bars?), section(op,name?), fallback_full_code(reason?)\nSection: op save|new|goto|rename|delete, name?.\nSing: sung English lyrics -> sing(lyrics,voice?,bars?), default \"female\".\nPatches: sawtooth triangle square sine supersaw organ rhodes piano guitar bass pad sax tambourine shaker\nEffects: leslie phaser reverb delay lpf swing distortion\nArchetypes: disco_ball neon_tunnel liquid_horizon cosmic_nebula wireframe_grid velvet_lounge\nUse fallback_full_code ONLY for custom 3D Three.js, multi-section songs, or syntax actions cannot express.\nDrums: s(\"bd*4\") kick, s(\"~ sd ~ sd\") snare, s(\"hh*8\") hats, s(\"~ cp ~ cp\") clap; 808oh not oh, rs not rim.\nMelodic: note(\"b4 d5 f#5\").s(\"sawtooth\") (never pitches in s()).\nEx: {\"actions\":[{\"action\":\"add_track\",\"track\":\"tambourine\",\"patch\":\"tambourine\",\"effects\":[\"swing\"]}],\"summary\":\"Added tambourine\"}";
+export const COMPACT_ACTION_SYSTEM_PROMPT = `Live music studio JSON controller. Return ONLY: {"actions":[...],"summary":"short"}
+Actions: set_style(style,bpm?,key?), set_progression(chords[],bars?), set_instrument(track,patch,effects?[]), add_track(track,patch?,pattern?,effects?[]), remove_track(track), set_tempo(bpm?,delta?), set_key(key), set_visuals(archetype?,palette?,intensity?,bloom?,cameraSpeed?), transcribe_hum(track?,notes[],patch?), sing(lyrics,voice?,bars?), section(op,name?), fallback_full_code(reason?)
+Section: op save|new|goto|rename|delete, name?.
+Sing: sung English lyrics -> sing(lyrics,voice?,bars?), default "female".
+USE REAL SAMPLED INSTRUMENTS BY DEFAULT! Only use raw synth waveforms (sawtooth triangle square sine supersaw) when the user specifically asks for a synth sound.
+Real instruments & drum kits:
+${buildInstrumentPromptCatalog()}
+Effects: leslie phaser reverb delay lpf swing distortion
+Archetypes: disco_ball neon_tunnel liquid_horizon cosmic_nebula wireframe_grid velvet_lounge
+Use fallback_full_code ONLY for custom 3D Three.js, multi-section songs, or syntax actions cannot express.
+Drums: prefer real kit banks (e.g. acoustic_bd, acoustic_sd, acoustic_hh, kit808_bd, jazz_sd) or dirt fallback (bd sd hh cp 808oh rs perc).
+Melodic: note("b4 d5 f#5").s("tenor_sax") (never pitches in s()).
+Ex: {"actions":[{"action":"add_track","track":"tenor_sax","patch":"tenor_sax","effects":["reverb"]}],"summary":"Added tenor sax"}`;

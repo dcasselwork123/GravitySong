@@ -338,11 +338,106 @@
         </div>
         <div class="take-inst-bar" style="display:none;">
           <span style="font-size:11px;color:rgba(248,245,255,0.6);">Instrument:</span>
-          <button class="inst-chip active" data-inst="synth">Synth</button>
-          <button class="inst-chip" data-inst="bass">Bass</button>
-          <button class="inst-chip" data-inst="sax">Sax</button>
-          <button class="inst-chip" data-inst="keys">Keys</button>
-          <button class="inst-chip" data-inst="gtr">Guitar</button>
+          <button class="inst-chip active" data-inst="grand_piano">Grand Piano</button>
+          <button class="inst-chip" data-inst="rhodes">Rhodes</button>
+          <button class="inst-chip" data-inst="tenor_sax">Tenor Sax</button>
+          <button class="inst-chip" data-inst="clean_guitar">Clean Guitar</button>
+          <button class="inst-chip" data-inst="nylon_guitar">Nylon Guitar</button>
+          <button class="inst-chip" data-inst="electric_bass">Electric Bass</button>
+          <button class="inst-chip" data-inst="trumpet">Trumpet</button>
+          <button class="inst-chip" data-inst="strings_ensemble">Strings</button>
+          <button class="inst-chip" data-inst="cello">Cello</button>
+          <button class="inst-chip" data-inst="flute">Flute</button>
+          <button class="inst-chip" data-inst="marimba">Marimba</button>
+          <button class="inst-chip" data-inst="synth_lead">Synth Lead</button>
+          <select id="phone-inst-select" aria-label="More instruments" style="width:100%;margin-top:4px;background:rgba(6,4,14,0.85);color:#f8f5ff;border:1px solid rgba(255,255,255,0.18);border-radius:10px;padding:8px 10px;font-family:inherit;font-size:12px;">
+            <optgroup label="Keys">
+              <option value="grand_piano" selected>Grand Piano</option>
+              <option value="upright_piano">Upright Piano</option>
+              <option value="rhodes">Rhodes Electric Piano</option>
+              <option value="wurlitzer">Wurlitzer</option>
+              <option value="hammond_organ">Hammond Organ</option>
+              <option value="pipe_organ">Pipe Organ</option>
+              <option value="clavinet">Clavinet</option>
+              <option value="harpsichord">Harpsichord</option>
+              <option value="celesta">Celesta</option>
+            </optgroup>
+            <optgroup label="Guitars">
+              <option value="nylon_guitar">Nylon Guitar</option>
+              <option value="acoustic_guitar">Acoustic Guitar</option>
+              <option value="clean_guitar">Clean Electric Guitar</option>
+              <option value="jazz_guitar">Jazz Guitar</option>
+              <option value="crunch_guitar">Crunch Guitar</option>
+              <option value="distorted_guitar">Distorted Guitar</option>
+              <option value="muted_guitar">Muted Guitar</option>
+              <option value="twelve_string_guitar">12-String Guitar</option>
+            </optgroup>
+            <optgroup label="Basses">
+              <option value="upright_bass">Upright Bass</option>
+              <option value="electric_bass">Electric Bass</option>
+              <option value="picked_bass">Picked Bass</option>
+              <option value="slap_bass">Slap Bass</option>
+              <option value="fretless_bass">Fretless Bass</option>
+              <option value="bass_808">808 Bass</option>
+              <option value="synth_bass">Synth Bass</option>
+              <option value="acid_bass">Acid Bass</option>
+            </optgroup>
+            <optgroup label="Woodwinds">
+              <option value="tenor_sax">Tenor Saxophone</option>
+              <option value="alto_sax">Alto Saxophone</option>
+              <option value="baritone_sax">Baritone Saxophone</option>
+              <option value="soprano_sax">Soprano Saxophone</option>
+              <option value="flute">Flute</option>
+              <option value="clarinet">Clarinet</option>
+              <option value="oboe">Oboe</option>
+              <option value="bassoon">Bassoon</option>
+              <option value="piccolo">Piccolo</option>
+              <option value="pan_flute">Pan Flute</option>
+            </optgroup>
+            <optgroup label="Brass">
+              <option value="trumpet">Trumpet</option>
+              <option value="muted_trumpet">Muted Trumpet</option>
+              <option value="trombone">Trombone</option>
+              <option value="french_horn">French Horn</option>
+              <option value="tuba">Tuba</option>
+              <option value="brass_section">Brass Section</option>
+              <option value="synth_brass">Synth Brass</option>
+            </optgroup>
+            <optgroup label="Strings">
+              <option value="violin">Violin</option>
+              <option value="viola">Viola</option>
+              <option value="cello">Cello</option>
+              <option value="contrabass">Contrabass</option>
+              <option value="strings_ensemble">String Ensemble</option>
+              <option value="strings_pizzicato">Pizzicato Strings</option>
+              <option value="strings_tremolo">Tremolo Strings</option>
+              <option value="harp">Harp</option>
+            </optgroup>
+            <optgroup label="Mallets &amp; World">
+              <option value="marimba">Marimba</option>
+              <option value="vibraphone">Vibraphone</option>
+              <option value="xylophone">Xylophone</option>
+              <option value="glockenspiel">Glockenspiel</option>
+              <option value="tubular_bells">Tubular Bells</option>
+              <option value="timpani">Timpani</option>
+              <option value="kalimba">Kalimba</option>
+              <option value="steel_drums">Steel Drums</option>
+              <option value="sitar">Sitar</option>
+              <option value="koto">Koto</option>
+              <option value="banjo">Banjo</option>
+              <option value="accordion">Accordion</option>
+            </optgroup>
+            <optgroup label="Synths &amp; Choir">
+              <option value="choir_aahs">Choir Aahs</option>
+              <option value="choir_oohs">Choir Oohs</option>
+              <option value="synth_pad_warm">Warm Synth Pad</option>
+              <option value="synth_pad_glass">Glass Synth Pad</option>
+              <option value="synth_lead">Synth Lead</option>
+              <option value="synth_pluck">Synth Pluck</option>
+              <option value="synth_bell">Synth Bell</option>
+              <option value="synth_arp">Synth Arp</option>
+            </optgroup>
+          </select>
         </div>
         <div style="font-size:11px;color:#94a3b8;text-align:center;">Instrument/Drums: use the studio for now</div>
         <button id="btn-choose-discard" style="color:#94a3b8;border-color:rgba(255,255,255,0.14);">Discard</button>
@@ -443,7 +538,7 @@
         var pendingTakeBlob = null;
         var pendingTakeDurationSec = 2;
         var takeRecordStartMs = 0;
-        var selectedPhoneInstrument = "synth";
+        var selectedPhoneInstrument = "grand_piano";
         var studioStateReceived = false;
         var activeRecorder = null;
         var activeStream = null;
@@ -1126,13 +1221,26 @@
         document.getElementById("btn-choose-instrument").addEventListener("click", function () { void applyPhoneTake("instrument"); });
         document.getElementById("btn-choose-drums").addEventListener("click", function () { void applyPhoneTake("drums"); });
         document.getElementById("btn-choose-discard").addEventListener("click", function () { void applyPhoneTake("discard"); });
+        var phoneInstSelect = document.getElementById("phone-inst-select");
+        function setPhoneInstrument(instId) {
+          selectedPhoneInstrument = instId || "grand_piano";
+          document.querySelectorAll(".inst-chip").forEach(function (c) {
+            c.classList.toggle("active", c.getAttribute("data-inst") === selectedPhoneInstrument);
+          });
+          if (phoneInstSelect && phoneInstSelect.value !== selectedPhoneInstrument) {
+            phoneInstSelect.value = selectedPhoneInstrument;
+          }
+        }
         document.querySelectorAll(".inst-chip").forEach(function (chip) {
           chip.addEventListener("click", function () {
-            selectedPhoneInstrument = chip.getAttribute("data-inst") || "synth";
-            document.querySelectorAll(".inst-chip").forEach(function (c) { c.classList.remove("active"); });
-            chip.classList.add("active");
+            setPhoneInstrument(chip.getAttribute("data-inst") || "grand_piano");
           });
         });
+        if (phoneInstSelect) {
+          phoneInstSelect.addEventListener("change", function () {
+            setPhoneInstrument(phoneInstSelect.value);
+          });
+        }
 
         document.querySelectorAll(".scene-btn").forEach(function (btn) {
           btn.addEventListener("click", function () {

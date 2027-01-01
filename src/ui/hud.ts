@@ -1,3 +1,4 @@
+import { getRecordPickerInstruments } from "../audio/instruments";
 import type { RecordedInstrument } from "../composer/recordedTracks";
 import type { AiMode } from "../state/aiMode";
 import type { SectionsStoreState } from "../state/sections";
@@ -184,7 +185,7 @@ export function createHudController(): HudController {
   let takeBtnEl: HTMLButtonElement | null = null;
   let takePickerEl: HTMLElement | null = null;
   let takePickerTitleEl: HTMLElement | null = null;
-  let selectedInstrument: RecordedInstrument = "synth";
+  let selectedInstrument: RecordedInstrument = "grand_piano";
   let favContainerEl: HTMLElement | null = null;
   let sectionsListEl: HTMLElement | null = null;
   let playAllBtnEl: HTMLButtonElement | null = null;
@@ -211,6 +212,28 @@ export function createHudController(): HudController {
   return {
     mount(root, initialSettings, callbacks) {
       const provSub = initialSettings.provider !== "gemini";
+      const pickerInstruments = getRecordPickerInstruments();
+      const popularPillsHtml = pickerInstruments.popular
+        .map(
+          (item) =>
+            `<button class="vibe-chip take-inst-pill${item.id === selectedInstrument ? " active" : ""}" data-inst="${escapeHtml(
+              item.id
+            )}">${escapeHtml(item.name)}</button>`
+        )
+        .join("");
+      const familyOptgroupsHtml = pickerInstruments.families
+        .map(
+          (group) =>
+            `<optgroup label="${escapeHtml(group.label)}">${group.instruments
+              .map(
+                (item) =>
+                  `<option value="${escapeHtml(item.id)}"${
+                    item.id === selectedInstrument ? " selected" : ""
+                  }>${escapeHtml(item.name)}</option>`
+              )
+              .join("")}</optgroup>`
+        )
+        .join("");
       root.innerHTML = `
         <div class="hud-topbar hud-interactive">
           <div class="session-ribbon" id="hud-ribbon">
@@ -336,11 +359,23 @@ export function createHudController(): HudController {
             <div class="take-inst-row">
               <span class="t-dim" style="font-size:11px;">Instrument sound:</span>
               <div class="take-inst-pills" id="take-inst-pills">
-                <button class="vibe-chip take-inst-pill active" data-inst="synth">Synth</button>
-                <button class="vibe-chip take-inst-pill" data-inst="bass">Bass</button>
-                <button class="vibe-chip take-inst-pill" data-inst="sax">Sax</button>
-                <button class="vibe-chip take-inst-pill" data-inst="keys">Keys</button>
-                <button class="vibe-chip take-inst-pill" data-inst="gtr">Guitar</button>
+                ${popularPillsHtml}
+              </div>
+              <div style="display:flex;gap:6px;width:100%;margin-top:4px;">
+                <input
+                  type="text"
+                  id="take-inst-search"
+                  placeholder="Search all instruments..."
+                  autocomplete="off"
+                  style="flex:1;min-width:120px;background:#111;color:#e2e8f0;border:1px solid #334155;padding:4px 8px;border-radius:6px;font-size:12px;"
+                />
+                <select
+                  id="take-inst-select"
+                  title="More sampled instruments by family"
+                  style="flex:1;min-width:150px;background:#111;color:#e2e8f0;border:1px solid #334155;padding:4px 8px;border-radius:6px;font-size:12px;"
+                >
+                  ${familyOptgroupsHtml}
+                </select>
               </div>
             </div>
             <div class="take-picker-footer">
@@ -470,14 +505,60 @@ export function createHudController(): HudController {
       root.querySelector("#btn-exp-proj")?.addEventListener("click", () => callbacks.onExportProject());
 
       // Take picker choices
+      const instSelectEl = root.querySelector<HTMLSelectElement>("#take-inst-select");
+      const instSearchEl = root.querySelector<HTMLInputElement>("#take-inst-search");
+      const syncSelectedInstrument = (inst: RecordedInstrument) => {
+        selectedInstrument = inst;
+        root.querySelectorAll<HTMLButtonElement>(".take-inst-pill").forEach((p) => {
+          p.classList.toggle("active", p.dataset.inst === inst);
+        });
+        if (instSelectEl && instSelectEl.value !== inst) {
+          instSelectEl.value = inst;
+        }
+      };
       root.querySelectorAll<HTMLButtonElement>(".take-inst-pill").forEach((pill) => {
         pill.addEventListener("click", () => {
           const inst = pill.dataset.inst as RecordedInstrument | undefined;
           if (!inst) return;
-          selectedInstrument = inst;
-          root.querySelectorAll(".take-inst-pill").forEach((p) => p.classList.remove("active"));
-          pill.classList.add("active");
+          syncSelectedInstrument(inst);
         });
+      });
+      instSelectEl?.addEventListener("change", () => {
+        if (instSelectEl.value) syncSelectedInstrument(instSelectEl.value);
+      });
+      instSearchEl?.addEventListener("input", () => {
+        if (!instSelectEl) return;
+        const q = instSearchEl.value.trim().toLowerCase();
+        const filteredGroups = pickerInstruments.families
+          .map((group) => ({
+            ...group,
+            instruments: q
+              ? group.instruments.filter(
+                  (item) =>
+                    item.name.toLowerCase().includes(q) ||
+                    item.id.toLowerCase().includes(q) ||
+                    group.label.toLowerCase().includes(q)
+                )
+              : group.instruments,
+          }))
+          .filter((group) => group.instruments.length > 0);
+        instSelectEl.innerHTML = filteredGroups
+          .map(
+            (group) =>
+              `<optgroup label="${escapeHtml(group.label)}">${group.instruments
+                .map(
+                  (item) =>
+                    `<option value="${escapeHtml(item.id)}"${
+                      item.id === selectedInstrument ? " selected" : ""
+                    }>${escapeHtml(item.name)}</option>`
+                )
+                .join("")}</optgroup>`
+          )
+          .join("");
+        const firstOpt = instSelectEl.querySelector("option");
+        if (q && firstOpt?.value) {
+          syncSelectedInstrument(firstOpt.value);
+        }
       });
       root.querySelector("#take-choice-vocal")?.addEventListener("click", () => {
         callbacks.onApplyRecordedTake({ kind: "vocal" });

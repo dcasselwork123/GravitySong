@@ -2798,6 +2798,7 @@ export default defineConfig({
       ignored: [
         "**/src/audio/fixtures/**",
         "**/public/samples/takes/**",
+        "**/public/samples/lib/**",
         "**/.swarm/**",
       ],
     },

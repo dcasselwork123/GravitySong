@@ -299,8 +299,14 @@ describe("applyComposerActions — drum track detection", () => {
 });
 
 describe("COMPACT_ACTION_SYSTEM_PROMPT", () => {
-  it("is under 1.3 KB", () => {
-    expect(COMPACT_ACTION_SYSTEM_PROMPT.length).toBeLessThan(1300);
+  it("stays compact while including real sampled instrument banks", () => {
+    expect(COMPACT_ACTION_SYSTEM_PROMPT.length).toBeLessThan(3500);
+    expect(COMPACT_ACTION_SYSTEM_PROMPT).toContain("USE REAL SAMPLED INSTRUMENTS BY DEFAULT");
+    expect(COMPACT_ACTION_SYSTEM_PROMPT).toContain("grand_piano");
+    expect(COMPACT_ACTION_SYSTEM_PROMPT).toContain("tenor_sax");
+    expect(COMPACT_ACTION_SYSTEM_PROMPT).toContain("slap_bass");
+    expect(COMPACT_ACTION_SYSTEM_PROMPT).toContain("strings_ensemble");
+    expect(COMPACT_ACTION_SYSTEM_PROMPT).toContain("acoustic=");
   });
 
   it("lists all required action names", () => {
@@ -358,7 +364,7 @@ describe("normalizeTrackPattern, aliases, and set_progression preservation", () 
     expect(newRig.tracks.melody).toBe(`note("b4 d5 f#5").s("supersaw").room(0.45).delay(0.25)`);
   });
 
-  it("wraps bare pitch tokens in note() and maps rhodes/piano/organ/guitar/pad/bass", () => {
+  it("wraps bare pitch tokens in note() and maps rhodes/guitar/pad to real sampled instruments", () => {
     const { newRig } = applyComposerActions(
       [
         { action: "add_track", track: "chords", patch: "rhodes", pattern: "b3 d4 f#4", effects: ["reverb"] },
@@ -368,9 +374,9 @@ describe("normalizeTrackPattern, aliases, and set_progression preservation", () 
       state,
       defaultRig()
     );
-    expect(newRig.tracks.chords).toBe(`note("b3 d4 f#4").s("triangle").room(0.45)`);
-    expect(newRig.tracks.lead).toBe(`note("b4 d5").s("gtr").lpq(3).delay(0.12)`);
-    expect(newRig.tracks.pad).toBe(`note("b2 f#3").s("supersaw").lpf(1200).delay(0.25)`);
+    expect(newRig.tracks.chords).toBe(`note("b3 d4 f#4").s("rhodes").room(0.45)`);
+    expect(newRig.tracks.lead).toBe(`note("b4 d5").s("clean_guitar").lpq(3).delay(0.12)`);
+    expect(newRig.tracks.pad).toBe(`note("b2 f#3").s("synth_pad_warm").lpf(1200).delay(0.25)`);
   });
 
   it("appends effects to drum patterns without duplicating existing fx", () => {
@@ -425,7 +431,7 @@ describe("normalizeTrackPattern, aliases, and set_progression preservation", () 
     expect(newRig.tracks.chords).not.toContain(`.s("triangle")`);
   });
 
-  it("buildInstrumentPattern uses gtr for guitar and triangle for rhodes/piano", () => {
+  it("buildInstrumentPattern uses real sampled banks for guitar, rhodes, and piano", () => {
     const { newRig } = applyComposerActions(
       [
         { action: "add_track", track: "gtr_track", patch: "guitar" },
@@ -435,9 +441,9 @@ describe("normalizeTrackPattern, aliases, and set_progression preservation", () 
       state,
       defaultRig()
     );
-    expect(newRig.tracks.gtr_track).toContain(`.s("gtr")`);
-    expect(newRig.tracks.rhodes_track).toContain(`.s("triangle")`);
-    expect(newRig.tracks.piano_track).toContain(`.s("triangle")`);
+    expect(newRig.tracks.gtr_track).toContain(`.s("clean_guitar")`);
+    expect(newRig.tracks.rhodes_track).toContain(`.s("rhodes")`);
+    expect(newRig.tracks.piano_track).toContain(`.s("grand_piano")`);
   });
 
   it("rewrites melodic s() pitch patterns to note().s(<patch>) and preserves trailing chain + effects", () => {
@@ -456,8 +462,8 @@ describe("normalizeTrackPattern, aliases, and set_progression preservation", () 
       state,
       defaultRig()
     );
-    expect(newRig.tracks.bass).toBe(`note('b1 e1 a0 d1').s("sawtooth")`);
-    expect(newRig.tracks.melody).toBe(`note('b4 d5 e5 a4').s("sax").room(0.45)`);
+    expect(newRig.tracks.bass).toBe(`note('b1 e1 a0 d1').s("electric_bass")`);
+    expect(newRig.tracks.melody).toBe(`note('b4 d5 e5 a4').s("tenor_sax").room(0.45)`);
     expect(newRig.tracks.drums).toBe(`s('bd*4')`);
   });
 });
@@ -550,7 +556,7 @@ describe("multi-step session replay", () => {
     rig = s2.newRig;
     expect(rig.key).toBe("B minor");
     expect(rig.tracks.drums).toBe(`s("bd*4")`);
-    expect(rig.tracks.bass).toBe(`note("b1 ~ b1 d2").s("sawtooth")`);
+    expect(rig.tracks.bass).toBe(`note("b1 ~ b1 d2").s("electric_bass")`);
 
     // 3. add melody with patch & effects
     const s3 = applyComposerActions(
@@ -608,6 +614,59 @@ describe("multi-step session replay", () => {
     expect(Number(afterLpf)).toBeLessThan(Number(beforeLpf));
     expect(s8!.response.strudelCode).toContain("setcpm(128/4)");
     expect(s8!.response.strudelCode).toContain("stack(");
+  });
+});
+
+describe("tryLocalFastCommand — real sampled instruments & drum kits", () => {
+  it("handles +sax and add a tenor sax melody", () => {
+    const r1 = tryLocalFastCommand("+sax", state, defaultRig());
+    expect(r1).not.toBeNull();
+    expect(r1!.response.strudelCode).toContain('.s("tenor_sax")');
+
+    const r2 = tryLocalFastCommand("add a tenor sax melody", state, defaultRig());
+    expect(r2).not.toBeNull();
+    expect(r2!.response.strudelCode).toContain('.s("tenor_sax")');
+    expect(r2!.response.strudelCode).toContain(".attack(0.03)");
+  });
+
+  it("handles add a slap bass line, add a cello line, and add rhodes chords", () => {
+    const slap = tryLocalFastCommand("add a slap bass line", state, defaultRig());
+    expect(slap).not.toBeNull();
+    expect(slap!.newRig.tracks.bass).toContain('.s("slap_bass")');
+
+    const cello = tryLocalFastCommand("add a cello line", state, defaultRig());
+    expect(cello).not.toBeNull();
+    expect(cello!.newRig.tracks.cello).toContain('.s("cello")');
+
+    const rhodes = tryLocalFastCommand("add rhodes chords", state, defaultRig());
+    expect(rhodes).not.toBeNull();
+    expect(rhodes!.response.strudelCode).toContain('.s("rhodes")');
+  });
+
+  it("switches drum kits on 'switch to acoustic drums' and 'use jazz brushes'", () => {
+    const rig = defaultRig();
+    rig.tracks.drums = `s("bd*4").gain(0.9)`;
+    rig.tracks.snare = `s("~ [sd,cp] ~ [sd,cp]").gain(0.75)`;
+    rig.tracks.hats = `s("[~ hh]*4").gain(0.5)`;
+
+    const acoustic = tryLocalFastCommand("switch to acoustic drums", state, rig);
+    expect(acoustic).not.toBeNull();
+    expect(acoustic!.newRig.tracks.drums).toContain("acoustic_bd");
+    expect(acoustic!.newRig.tracks.snare).toContain("acoustic_sd");
+    expect(acoustic!.newRig.tracks.hats).toContain("acoustic_hh");
+
+    const brushes = tryLocalFastCommand("use jazz brushes", state, acoustic!.newRig);
+    expect(brushes).not.toBeNull();
+    expect(brushes!.newRig.tracks.drums).toContain("jazz_bd");
+    expect(brushes!.newRig.tracks.snare).toContain("jazz_sd");
+    expect(brushes!.newRig.tracks.hats).toContain("jazz_hh");
+  });
+
+  it("removes named real instruments with 'remove tenor sax'", () => {
+    const added = tryLocalFastCommand("add a tenor sax melody", state, defaultRig())!;
+    const removed = tryLocalFastCommand("remove tenor sax", state, added.newRig);
+    expect(removed).not.toBeNull();
+    expect(removed!.newRig.tracks.tenor_sax).toBeUndefined();
   });
 });
 

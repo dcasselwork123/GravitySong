@@ -1,5 +1,6 @@
 import * as strudel from "@strudel/web";
 import { encodeStereoWav } from "../export/dawExport";
+import { aliasMissingBanks, registerInstrumentMaps, type InstrumentLoaderDeps } from "./instrumentLoader";
 
 export interface AudioMeterSnapshot {
   low: number; // 0..1 sub/kick energy
@@ -374,6 +375,14 @@ export function createLiveAudioEngine(): LiveAudioEngine {
             } catch (err) {
               console.warn("[AudioEngine] dirt-samples preload skipped:", err);
             }
+            const loader: InstrumentLoaderDeps = {
+              samples: strudel.samples,
+              hasSound: (name) => Boolean(strudel.getSound(name)),
+              soundAlias: strudel.soundAlias,
+            };
+            const loaded = await registerInstrumentMaps(loader);
+            for (const url of loaded) loadedSampleUrls.add(url);
+            aliasMissingBanks(loader);
           },
         };
         scheduler = (await strudel.initStrudel(options) as { scheduler: Scheduler }).scheduler;

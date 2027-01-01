@@ -44,15 +44,19 @@ describe("take -> track conversions", () => {
     expect(higher.pattern).toContain(".speed(1.18)");
   });
 
-  it("converts validated hum/MIDI clips to melody tracks with loaded sounds", () => {
+  it("converts validated hum/MIDI clips to melody tracks with real sampled instruments", () => {
     const studioClip = 'note("60 ~ ~ ~ 64 ~ ~ ~ 67 ~ ~ ~ ~ ~ ~ ~").s("sawtooth").gain(0.24)';
     const phoneClip = 'note("c4 ~ eb4 ~ g4 ~ ~ ~ bb4 ~ ~ ~ c5 ~ ~ ~").s("sawtooth").lpf(1800).room(0.28).gain(0.68)';
 
-    expect(buildInstrumentTrackPattern(studioClip, "synth")).toContain('.s("sawtooth")');
-    expect(buildInstrumentTrackPattern(studioClip, "bass")).toMatch(/\.s\("sawtooth"\)\.lpf\(550\)/);
-    expect(buildInstrumentTrackPattern(phoneClip, "sax")).toContain('.s("sax")');
-    expect(buildInstrumentTrackPattern(phoneClip, "keys")).toContain('.s("triangle")');
-    expect(buildInstrumentTrackPattern(phoneClip, "gtr")).toContain('.s("gtr")');
+    expect(buildInstrumentTrackPattern(studioClip, "synth")).toContain('.s("synth_lead")');
+    expect(buildInstrumentTrackPattern(studioClip, "bass")).toContain('.s("electric_bass")');
+    expect(buildInstrumentTrackPattern(phoneClip, "sax")).toContain('.s("tenor_sax")');
+    expect(buildInstrumentTrackPattern(phoneClip, "keys")).toContain('.s("grand_piano")');
+    expect(buildInstrumentTrackPattern(phoneClip, "gtr")).toContain('.s("clean_guitar")');
+    // Also supports any registry instrument directly
+    expect(buildInstrumentTrackPattern(phoneClip, "cello")).toContain('.s("cello")');
+    expect(buildInstrumentTrackPattern(phoneClip, "rhodes")).toContain('.s("rhodes")');
+    expect(buildInstrumentTrackPattern(phoneClip, "marimba")).toContain('.s("marimba")');
   });
 
   it("rejects invalid or injected instrument and beatbox clips", () => {
@@ -207,19 +211,23 @@ describe("follow-up local edits on recorded tracks (rig mode & customCode mode)"
       expect(parseFloat(roomMatch![1]!)).toBeGreaterThan(0.35);
     });
 
-    it(`handles "make the melody a sax" and "make it a sax" locally in ${label}`, () => {
+    it(`handles "make the melody a sax", "make it a sax", "make it a cello", and "change melody to guitar" locally in ${label}`, () => {
       const res1 = tryLocalFastCommand("make the melody a sax", state, rig);
       expect(res1).not.toBeNull();
-      expect(res1!.response.strudelCode).toContain('.s("sax")');
-      expect(res1!.newRig.tracks.melody).toContain('.s("sax")');
+      expect(res1!.response.strudelCode).toContain('.s("tenor_sax")');
+      expect(res1!.newRig.tracks.melody).toContain('.s("tenor_sax")');
 
       const res2 = tryLocalFastCommand("make it a sax", state, rig);
       expect(res2).not.toBeNull();
-      expect(res2!.response.strudelCode).toContain('.s("sax")');
+      expect(res2!.response.strudelCode).toContain('.s("tenor_sax")');
 
       const res3 = tryLocalFastCommand("change melody to guitar", state, rig);
       expect(res3).not.toBeNull();
-      expect(res3!.response.strudelCode).toContain('.s("gtr")');
+      expect(res3!.response.strudelCode).toContain('.s("clean_guitar")');
+
+      const res4 = tryLocalFastCommand("make it a cello", state, rig);
+      expect(res4).not.toBeNull();
+      expect(res4!.response.strudelCode).toContain('.s("cello")');
     });
 
     it(`handles "remove the beatbox" locally without deleting main drums in ${label}`, () => {

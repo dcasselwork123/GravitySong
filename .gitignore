@@ -15,6 +15,9 @@ public/samples/takes/
 public/samples/yue2/*.wav
 public/samples/yue2/*.mp3
 public/samples/yue2/strudel.json
+public/samples/lib/
+tools/instruments/bin/
+tools/instruments/.cache/
 yue2-studio/
 
 __pycache__/

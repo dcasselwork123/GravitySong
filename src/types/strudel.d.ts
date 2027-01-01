@@ -5,6 +5,8 @@ declare module "@strudel/web" {
   export function evaluate(code: string, autoplay?: boolean): Promise<unknown>;
   export function hush(): void;
   export function samples(source: string | Record<string, unknown>): Promise<unknown>;
+  export function getSound(name: string): unknown;
+  export function soundAlias(original: string, alias: string): void;
   export function initAudio(): Promise<void>;
   export function getAudioContext(): AudioContext;
 }

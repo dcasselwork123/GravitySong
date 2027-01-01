@@ -1,4 +1,14 @@
 import { isValidPerformClip } from "../audio/clipValidator";
+import {
+  applyInstrument,
+  buildInstrumentChain,
+  clampNotePatternToInstrument,
+  getInstrument,
+  resolveInstrument,
+  resolveInstrumentExact,
+  stripTone,
+} from "../audio/instruments";
+import type { InstrumentDefinition } from "../audio/instruments/types";
 import type { GeminiLiveCodeResponse } from "../types/session";
 import type { StudioRig } from "./actions";
 
@@ -13,11 +23,20 @@ export function isSungTrackName(name: string): name is SungTrackName {
 }
 
 export const RECORDED_INSTRUMENTS = ["synth", "bass", "sax", "keys", "gtr"] as const;
-export type RecordedInstrument = (typeof RECORDED_INSTRUMENTS)[number];
+export type ClassicRecordedInstrument = (typeof RECORDED_INSTRUMENTS)[number];
+export type RecordedInstrument = ClassicRecordedInstrument | (string & {});
 
 export type VocalPitchMode = "original" | "deeper" | "higher";
 
-export const RECORDED_INSTRUMENT_LABELS: Record<RecordedInstrument, string> = {
+export const CLASSIC_RECORDED_INSTRUMENT_MAP: Record<ClassicRecordedInstrument, string> = {
+  synth: "synth_lead",
+  bass: "electric_bass",
+  sax: "tenor_sax",
+  keys: "grand_piano",
+  gtr: "clean_guitar",
+};
+
+export const RECORDED_INSTRUMENT_LABELS: Record<ClassicRecordedInstrument, string> = {
   synth: "Synth",
   bass: "Bass",
   sax: "Sax",
@@ -29,8 +48,17 @@ export function isRecordedTrackName(name: string): name is RecordedTrackName {
   return (RECORDED_TRACK_NAMES as readonly string[]).includes(name) || isSungTrackName(name);
 }
 
+export function resolveRecordedInstrument(value: string): InstrumentDefinition | null {
+  const key = value.trim().toLowerCase();
+  if (!key) return null;
+  const mappedId = (CLASSIC_RECORDED_INSTRUMENT_MAP as Record<string, string | undefined>)[key];
+  if (mappedId) return getInstrument(mappedId);
+  const direct = getInstrument(key) ?? resolveInstrumentExact(key);
+  return direct && direct.family !== "drums" ? direct : null;
+}
+
 export function isRecordedInstrument(value: string): value is RecordedInstrument {
-  return (RECORDED_INSTRUMENTS as readonly string[]).includes(value);
+  return (RECORDED_INSTRUMENTS as readonly string[]).includes(value) || resolveRecordedInstrument(value) !== null;
 }
 
 /**
@@ -83,7 +111,7 @@ export function isBlankSongCanvas(code: string, trackCount = 0): boolean {
 }
 
 /**
- * Maps a validated hum/MIDI note clip to a named melody track using only preloaded sounds.
+ * Maps a validated hum/MIDI note clip to a named melody track using real sampled instruments.
  */
 export function buildInstrumentTrackPattern(
   clip: string,
@@ -96,19 +124,12 @@ export function buildInstrumentTrackPattern(
   const slowMatch = clip.match(/\.slow\(([1-8])\)$/);
   const slowBars = slowMatch ? Number(slowMatch[1]) : 1;
   const slowPart = slowBars > 1 ? `.slow(${slowBars})` : "";
-  switch (instrument) {
-    case "bass":
-      return `note("${notes}").s("sawtooth").lpf(550).lpq(3).decay(0.2).sustain(0.35).gain(0.7)${slowPart}`;
-    case "sax":
-      return `note("${notes}").s("sax").room(0.4).gain(0.62)${slowPart}`;
-    case "keys":
-      return `note("${notes}").s("triangle").lpf(2400).room(0.35).gain(0.58)${slowPart}`;
-    case "gtr":
-      return `note("${notes}").s("gtr").lpf(2600).room(0.3).gain(0.58)${slowPart}`;
-    case "synth":
-    default:
-      return `note("${notes}").s("sawtooth").lpf(2200).room(0.3).gain(0.62)${slowPart}`;
+  const inst = resolveRecordedInstrument(instrument) ?? getInstrument("synth_lead");
+  if (inst) {
+    const clamped = clampNotePatternToInstrument(notes, inst);
+    return `note("${clamped}")${buildInstrumentChain(inst)}${slowPart}`;
   }
+  return `note("${notes}").s("synth_lead").room(0.3).gain(0.62)${slowPart}`;
 }
 
 /**
@@ -371,46 +392,33 @@ function adjustPatternDelay(pattern: string, delta: number): string {
   return delta > 0 ? `${pattern}.delay(0.3)` : pattern;
 }
 
-const SOUND_ALIAS_MAP: Record<string, { sound: string; label: string; isBass?: boolean }> = {
-  synth: { sound: "sawtooth", label: "synth" },
-  sawtooth: { sound: "sawtooth", label: "sawtooth" },
-  saw: { sound: "sawtooth", label: "synth" },
-  lead: { sound: "sawtooth", label: "synth" },
-  bass: { sound: "sawtooth", label: "bass", isBass: true },
-  sax: { sound: "sax", label: "sax" },
-  saxophone: { sound: "sax", label: "sax" },
-  keys: { sound: "triangle", label: "keys" },
-  piano: { sound: "triangle", label: "keys" },
-  rhodes: { sound: "triangle", label: "keys" },
-  organ: { sound: "triangle", label: "keys" },
-  triangle: { sound: "triangle", label: "keys" },
-  gtr: { sound: "gtr", label: "guitar" },
-  guitar: { sound: "gtr", label: "guitar" },
-  square: { sound: "square", label: "square" },
-  sine: { sound: "sine", label: "sine" },
-  supersaw: { sound: "supersaw", label: "supersaw" },
-};
+const RAW_WAVEFORM_ALIASES = new Set(["sawtooth", "triangle", "square", "sine", "supersaw"]);
 
-function changePatternSound(pattern: string, targetKey: string): string {
-  const mapped = SOUND_ALIAS_MAP[targetKey];
-  if (!mapped) return pattern;
-  let next = /\.(?:s|sound)\(\s*(["'`])[^"'`]+\1\s*\)/.test(pattern)
-    ? pattern.replace(/\.(?:s|sound)\(\s*(["'`])[^"'`]+\1\s*\)/, `.s("${mapped.sound}")`)
-    : `${pattern}.s("${mapped.sound}")`;
-
-  if (mapped.isBass) {
-    if (/\.lpf\(\s*\d+\s*\)/.test(next)) {
-      next = next.replace(/\.lpf\(\s*\d+\s*\)/, ".lpf(550)");
-    } else {
-      next += ".lpf(550)";
-    }
-  } else if (mapped.sound === "sax") {
-    // Let sax breathe without a muffled bass lowpass
-    next = next.replace(/\.lpf\(\s*(\d+)\s*\)/, (_m, n: string) =>
-      parseInt(n, 10) < 1000 ? "" : `.lpf(${n})`
-    );
+function resolveMelodyTargetSound(targetKey: string): { inst?: InstrumentDefinition; rawWave?: string; label: string } | null {
+  const key = targetKey.trim().toLowerCase();
+  if (!key) return null;
+  if (key === "saw") return { rawWave: "sawtooth", label: "sawtooth" };
+  if (RAW_WAVEFORM_ALIASES.has(key)) return { rawWave: key, label: key };
+  const inst = resolveRecordedInstrument(key) ?? resolveInstrument(key);
+  if (inst && inst.family !== "drums") {
+    return { inst, label: inst.name };
   }
-  return next;
+  return null;
+}
+
+function changePatternSound(pattern: string, targetKey: string): { pattern: string; label: string } | null {
+  const target = resolveMelodyTargetSound(targetKey);
+  if (!target) return null;
+  if (target.inst) {
+    const slowMatch = pattern.match(/\.slow\(([1-8])\)/);
+    const withoutSlow = slowMatch ? pattern.replace(/\.slow\([1-8]\)/g, "") : pattern;
+    const base = applyInstrument(stripTone(withoutSlow), target.inst);
+    return { pattern: slowMatch ? `${base}${slowMatch[0]}` : base, label: target.label };
+  }
+  const next = /\.(?:s|sound)\(\s*(["'`])[^"'`]+\1\s*\)/.test(pattern)
+    ? pattern.replace(/\.(?:s|sound)\(\s*(["'`])[^"'`]+\1\s*\)/, `.s("${target.rawWave}")`)
+    : `${pattern}.s("${target.rawWave}")`;
+  return { pattern: next, label: target.label };
 }
 
 function findLatestSungTrack(
@@ -469,21 +477,20 @@ export function tryRecordedTrackEdit(
     };
   }
 
-  // 2. Change instrument sound on melody ("make it a sax", "make the melody a sax", "change melody to guitar")
+  // 2. Change instrument sound on melody ("make it a sax", "make the melody a cello", "change melody to guitar")
   if (active.melody) {
     const soundMatch = t.match(
-      /\b(?:make|change|switch|turn)\s+(?:it|that|the\s+melody|melody|the\s+hum|hum|the\s+instrument|instrument)\s+(?:to\s+|into\s+)?(?:a\s+|an\s+)?(synth|sawtooth|saw|lead|bass|sax(?:ophone)?|keys|piano|rhodes|organ|triangle|gtr|guitar|square|sine|supersaw)\b/
+      /\b(?:make|change|switch|turn)\s+(?:it|that|the\s+melody|melody|the\s+hum|hum|the\s+instrument|instrument)\s+(?:to\s+|into\s+)?(?:a\s+|an\s+)?([a-z0-9][a-z0-9\s-]{0,36})$/
     );
     if (soundMatch) {
-      const soundKey = soundMatch[1]!;
-      const mapped = SOUND_ALIAS_MAP[soundKey];
-      if (mapped) {
-        const updated = changePatternSound(active.melody, soundKey);
-        const newRig = addRecordedTrackToRig(rig, "melody", updated);
+      const soundKey = soundMatch[1]!.trim();
+      const changed = changePatternSound(active.melody, soundKey);
+      if (changed) {
+        const newRig = addRecordedTrackToRig(rig, "melody", changed.pattern);
         return {
           response: {
             transcript: text,
-            intent: { action: "compose.set_instrument", detail: `Changed melody to ${mapped.label}` },
+            intent: { action: "compose.set_instrument", detail: `Changed melody to ${changed.label}` },
             strudelCode: compileRig(newRig),
             bpm: newRig.bpm,
             key: newRig.key,
