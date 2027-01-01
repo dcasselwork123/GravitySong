@@ -6,6 +6,8 @@ import { RenderPass } from "three/examples/jsm/postprocessing/RenderPass.js";
 import { UnrealBloomPass } from "three/examples/jsm/postprocessing/UnrealBloomPass.js";
 import type { AudioMeterSnapshot } from "../audio/engine";
 import type { SceneArchetype, VisualConfig } from "../types/session";
+import { ArchetypeCenterpieces } from "./arenaCenterpieces";
+import { ArenaGeometryLibrary, BeatEnvelope, damp } from "./arenaGeometry";
 import {
   QualityController,
   loadVisualQualityMode,
@@ -180,22 +182,17 @@ export function createStageController(): StageController {
   let rightRailMat: THREE.MeshStandardMaterial | null = null;
   let runwayMat: THREE.MeshPhysicalMaterial | null = null;
 
-  // Archetype centerpiece objects
-  let discoGroup: THREE.Group | null = null;
-  let discoBall: THREE.Mesh | null = null;
-  let discoRings: THREE.Mesh[] = [];
+  // Tier-aware beveled geometry + archetype centerpieces (arenaGeometry.ts / arenaCenterpieces.ts)
+  let arenaGeo: ArenaGeometryLibrary | null = null;
+  let centerpieces: ArchetypeCenterpieces | null = null;
 
-  let tunnelGroup: THREE.Group | null = null;
-  let tunnelRings: THREE.Mesh[] = [];
-
-  let horizonGroup: THREE.Group | null = null;
-  let horizonSun: THREE.Mesh | null = null;
-
-  let gridGroup: THREE.Group | null = null;
-  let monoliths: THREE.Mesh[] = [];
-
-  let loungeGroup: THREE.Group | null = null;
-  let loungeOrbs: THREE.Mesh[] = [];
+  // Fast-attack / exponential-release followers for raw meter values
+  const kickEnv = new BeatEnvelope(55, 8);
+  const lowEnv = new BeatEnvelope(40, 7);
+  const midEnv = new BeatEnvelope(36, 7);
+  const highEnv = new BeatEnvelope(45, 10);
+  let lastAnimMs = 0;
+  let archTravel = 0;
 
   let particles: THREE.Points | null = null;
   let particleGeo: THREE.BufferGeometry | null = null;
@@ -289,6 +286,8 @@ export function createStageController(): StageController {
       erosionMat.uniforms.uOctaves.value = cfg.fbmOctaves;
     }
 
+    arenaGeo?.setTier(cfg.tier);
+
     if (volumetricFogMesh) {
       volumetricFogMesh.visible = cfg.useVolumetricFogLayer;
     }
@@ -309,16 +308,7 @@ export function createStageController(): StageController {
     if (archetypeRoot) archetypeRoot.visible = !usingCustom;
     if (activeCustom) activeCustom.group.visible = usingCustom;
 
-    if (!usingCustom) {
-      if (discoGroup) {
-        discoGroup.visible =
-          archetype === "disco_ball" || archetype === "cosmic_nebula";
-      }
-      if (tunnelGroup) tunnelGroup.visible = archetype === "neon_tunnel";
-      if (horizonGroup) horizonGroup.visible = archetype === "liquid_horizon";
-      if (gridGroup) gridGroup.visible = archetype === "wireframe_grid";
-      if (loungeGroup) loungeGroup.visible = archetype === "velvet_lounge";
-    }
+    if (!usingCustom) centerpieces?.setArchetype(archetype);
   }
 
   function buildScene(): void {
@@ -367,6 +357,9 @@ export function createStageController(): StageController {
     archetypeRoot = new THREE.Group();
     scene.add(archetypeRoot);
 
+    const arena = new ArenaGeometryLibrary(quality.getTierConfig().tier);
+    arenaGeo = arena;
+
     // A) ATMOSPHERIC SCATTERING SKY DOME (Rayleigh + Mie + Aurora + Stars)
     const skyGeo = trackGeo(new THREE.SphereGeometry(145, 32, 20));
     skyMat = trackMat(createAtmosphericSkyMaterial(c0, c1, c2));
@@ -390,7 +383,6 @@ export function createStageController(): StageController {
     envRoot.add(waveSurface);
 
     // D) PBR BEAT SABER STAGE ARCHITECTURE (Dark obsidian glossy runway, neon rails, arches, 24-band saber pillars)
-    const runwayGeo = trackGeo(new THREE.BoxGeometry(6.2, 0.24, 68));
     runwayMat = trackMat(
       new THREE.MeshPhysicalMaterial({
         color: 0x06060d,
@@ -403,12 +395,11 @@ export function createStageController(): StageController {
         emissiveIntensity: 0.04,
       })
     );
-    const runwayMesh = new THREE.Mesh(runwayGeo, runwayMat);
+    const runwayMesh = arena.mesh("runway", runwayMat);
     runwayMesh.position.set(0, -3.44, -22);
     envRoot.add(runwayMesh);
 
     // Flanking glowing Beat Saber neon rails (left red, right electric cyan)
-    const railGeo = trackGeo(new THREE.BoxGeometry(0.14, 0.18, 68));
     leftRailMat = trackMat(
       new THREE.MeshStandardMaterial({
         color: 0x12050d,
@@ -427,12 +418,12 @@ export function createStageController(): StageController {
         emissiveIntensity: 1.35,
       })
     );
-    const leftRail = new THREE.Mesh(railGeo, leftRailMat);
-    leftRail.position.set(-3.16, -3.28, -22);
+    const leftRail = arena.mesh("railNeon", leftRailMat);
+    leftRail.position.set(-3.16, -3.245, -22);
     envRoot.add(leftRail);
 
-    const rightRail = new THREE.Mesh(railGeo, rightRailMat);
-    rightRail.position.set(3.16, -3.28, -22);
+    const rightRail = arena.mesh("railNeon", rightRailMat);
+    rightRail.position.set(3.16, -3.245, -22);
     envRoot.add(rightRail);
 
     // Framing PBR Metallic Monolith Arches receding down the corridor
@@ -445,10 +436,21 @@ export function createStageController(): StageController {
         envMapIntensity: 0.42,
       })
     );
-    const archPillarGeo = trackGeo(new THREE.BoxGeometry(0.55, 8.6, 0.55));
-    const archBeamGeo = trackGeo(new THREE.BoxGeometry(11.6, 0.5, 0.55));
-    const archNeonSideGeo = trackGeo(new THREE.BoxGeometry(0.11, 8.2, 0.14));
-    const archNeonTopGeo = trackGeo(new THREE.BoxGeometry(10.8, 0.11, 0.14));
+    const trimMetalMat = trackMat(
+      new THREE.MeshStandardMaterial({
+        color: 0x777d94,
+        metalness: 0.95,
+        roughness: 0.24,
+        envMapIntensity: 0.6,
+      })
+    );
+
+    // Rail neon sits recessed in beveled metal housings
+    for (const x of [-3.16, 3.16]) {
+      const housing = arena.mesh("railHousing", trimMetalMat);
+      housing.position.set(x, -3.3, -22);
+      envRoot.add(housing);
+    }
 
     for (let i = 0; i < 5; i++) {
       const archGroup = new THREE.Group();
@@ -463,33 +465,11 @@ export function createStageController(): StageController {
         })
       );
 
-      const leftCol = new THREE.Mesh(archPillarGeo, archMetalMat);
-      leftCol.position.set(-5.6, 0.8, 0);
-      leftCol.rotation.z = -0.09;
-      archGroup.add(leftCol);
-
-      const rightCol = new THREE.Mesh(archPillarGeo, archMetalMat);
-      rightCol.position.set(5.6, 0.8, 0);
-      rightCol.rotation.z = 0.09;
-      archGroup.add(rightCol);
-
-      const topBeam = new THREE.Mesh(archBeamGeo, archMetalMat);
-      topBeam.position.set(0, 5.05, 0);
-      archGroup.add(topBeam);
-
-      const leftStrip = new THREE.Mesh(archNeonSideGeo, neonMat);
-      leftStrip.position.set(-5.25, 0.8, 0.28);
-      leftStrip.rotation.z = -0.09;
-      archGroup.add(leftStrip);
-
-      const rightStrip = new THREE.Mesh(archNeonSideGeo, neonMat);
-      rightStrip.position.set(5.25, 0.8, 0.28);
-      rightStrip.rotation.z = 0.09;
-      archGroup.add(rightStrip);
-
-      const topStrip = new THREE.Mesh(archNeonTopGeo, neonMat);
-      topStrip.position.set(0, 4.74, 0.28);
-      archGroup.add(topStrip);
+      archGroup.add(
+        arena.mesh("archFrame", archMetalMat),
+        arena.mesh("archTrim", trimMetalMat),
+        arena.mesh("archNeon", neonMat)
+      );
 
       archGroup.position.set(0, 0, zPos);
       envRoot.add(archGroup);
@@ -498,9 +478,10 @@ export function createStageController(): StageController {
 
     // 24 Beat Saber FFT Light-Bar Pillars flanking the corridor (12 left red, 12 right cyan)
     saberPillars = [];
-    const saberBaseGeo = trackGeo(new THREE.BoxGeometry(0.42, 0.28, 0.42));
-    const saberCoreGeo = trackGeo(new THREE.BoxGeometry(0.16, 1.0, 0.16));
-    saberCoreGeo.translate(0, 0.5, 0); // scale upward cleanly from base
+    const saberBases = arena.instanced("saberBase", archMetalMat, 24);
+    const saberCollars = arena.instanced("saberCollar", trimMetalMat, 24);
+    const saberMatrix = new THREE.Matrix4();
+    envRoot.add(saberBases, saberCollars);
 
     for (let i = 0; i < 24; i++) {
       const side: "left" | "right" = i % 2 === 0 ? "left" : "right";
@@ -508,9 +489,8 @@ export function createStageController(): StageController {
       const x = side === "left" ? -4.15 - (rank % 2) * 0.45 : 4.15 + (rank % 2) * 0.45;
       const z = 4.5 - rank * 3.8;
 
-      const baseMesh = new THREE.Mesh(saberBaseGeo, archMetalMat);
-      baseMesh.position.set(x, -3.32, z);
-      envRoot.add(baseMesh);
+      saberBases.setMatrixAt(i, saberMatrix.makeTranslation(x, -3.32, z));
+      saberCollars.setMatrixAt(i, saberMatrix.makeTranslation(x, -3.15, z));
 
       const coreMat = trackMat(
         new THREE.MeshStandardMaterial({
@@ -521,7 +501,7 @@ export function createStageController(): StageController {
           emissiveIntensity: 1.35,
         })
       );
-      const coreMesh = new THREE.Mesh(saberCoreGeo, coreMat);
+      const coreMesh = arena.mesh("saberCore", coreMat);
       coreMesh.position.set(x, -3.18, z);
       coreMesh.scale.y = 1.4;
       envRoot.add(coreMesh);
@@ -536,10 +516,6 @@ export function createStageController(): StageController {
 
     // E) VOLUMETRIC LIGHTING: Sleek Flanking Laser Beam Cones + Subtle Volumetric Fog Plane
     volumetricBeams = [];
-    const beamGeo = trackGeo(new THREE.ConeGeometry(1.15, 28, 20, 1, true));
-    // Shift cone so emitter apex sits at pivot origin and projects downward along flanks
-    beamGeo.translate(0, -14.0, 0);
-
     for (let i = 0; i < 12; i++) {
       const side: "left" | "right" = i % 2 === 0 ? "left" : "right";
       const pairIdx = Math.floor(i / 2);
@@ -550,7 +526,7 @@ export function createStageController(): StageController {
       pivot.position.set(x, y, z);
 
       const bMat = trackMat(createVolumetricBeamMaterial(side === "left" ? c0 : c1));
-      const cone = new THREE.Mesh(beamGeo, bMat);
+      const cone = arena.mesh("laserCone", bMat);
       pivot.add(cone);
 
       // Keep beams spaced along left & right flanks so they never pile up into a white center blob
@@ -580,138 +556,9 @@ export function createStageController(): StageController {
     volumetricFogMesh.position.set(0, 7.2, -56);
     envRoot.add(volumetricFogMesh);
 
-    // 1. DISCO BALL / NEBULA FOCAL CENTERPIECE (PBR chrome + neon orbital rings)
-    discoGroup = new THREE.Group();
-    const ballGeo = trackGeo(new THREE.IcosahedronGeometry(1.75, 3));
-    const ballMat = trackMat(
-      new THREE.MeshPhysicalMaterial({
-        color: 0x1c1c2e,
-        metalness: 0.96,
-        roughness: 0.08,
-        clearcoat: 1.0,
-        envMapIntensity: 0.5,
-        flatShading: true,
-        emissive: c2,
-        emissiveIntensity: 0.18,
-      })
-    );
-    discoBall = new THREE.Mesh(ballGeo, ballMat);
-    discoBall.position.set(0, 1.35, -3.5);
-    discoGroup.add(discoBall);
-
-    discoRings = [];
-    for (let i = 0; i < 3; i++) {
-      const rGeo = trackGeo(new THREE.TorusGeometry(2.65 + i * 0.78, 0.042, 12, 84));
-      const rMat = trackMat(
-        new THREE.MeshBasicMaterial({
-          color: i === 0 ? c0 : i === 1 ? c1 : c2,
-          transparent: true,
-          opacity: 0.75,
-          blending: THREE.AdditiveBlending,
-        })
-      );
-      const ring = new THREE.Mesh(rGeo, rMat);
-      ring.position.set(0, 1.35, -3.5);
-      ring.rotation.x = Math.PI * 0.35 + i * 0.4;
-      ring.rotation.y = i * 0.7;
-      discoGroup.add(ring);
-      discoRings.push(ring);
-    }
-    archetypeRoot.add(discoGroup);
-
-    // 2. NEON TUNNEL FOCAL RINGS
-    tunnelGroup = new THREE.Group();
-    tunnelRings = [];
-    const tRingGeo = trackGeo(new THREE.TorusGeometry(4.8, 0.075, 10, 48));
-    for (let i = 0; i < 16; i++) {
-      const mat = trackMat(
-        new THREE.MeshBasicMaterial({
-          color: i % 2 === 0 ? c0 : c1,
-          transparent: true,
-          opacity: 0.85,
-          blending: THREE.AdditiveBlending,
-        })
-      );
-      const ring = new THREE.Mesh(tRingGeo, mat);
-      ring.position.z = -i * 3.4 + 4;
-      ring.position.y = 1.0;
-      ring.rotation.z = i * 0.25;
-      tunnelGroup.add(ring);
-      tunnelRings.push(ring);
-    }
-    archetypeRoot.add(tunnelGroup);
-
-    // 3. LIQUID HORIZON SUN
-    horizonGroup = new THREE.Group();
-    const sunGeo = trackGeo(new THREE.SphereGeometry(4.4, 32, 32));
-    const sunMat = trackMat(
-      new THREE.MeshBasicMaterial({
-        color: c0,
-        transparent: true,
-        opacity: 0.9,
-      })
-    );
-    horizonSun = new THREE.Mesh(sunGeo, sunMat);
-    horizonSun.position.set(0, 3.6, -34);
-    horizonGroup.add(horizonSun);
-    archetypeRoot.add(horizonGroup);
-
-    // 4. WIREFRAME MONOLITHS
-    gridGroup = new THREE.Group();
-    monoliths = [];
-    const boxGeo = trackGeo(new THREE.BoxGeometry(0.95, 1, 0.95));
-    for (let i = 0; i < 16; i++) {
-      const mat = trackMat(
-        new THREE.MeshStandardMaterial({
-          color: 0x100820,
-          emissive: i % 2 === 0 ? c0 : c1,
-          emissiveIntensity: 1.05,
-          wireframe: i % 3 === 0,
-          metalness: 0.88,
-          roughness: 0.18,
-        })
-      );
-      const mesh = new THREE.Mesh(boxGeo, mat);
-      const angle = (i / 16) * Math.PI * 2;
-      const radius = 6.2 + (i % 2) * 2.2;
-      mesh.position.set(
-        Math.cos(angle) * radius,
-        -2.6,
-        Math.sin(angle) * radius - 6
-      );
-      gridGroup.add(mesh);
-      monoliths.push(mesh);
-    }
-    archetypeRoot.add(gridGroup);
-
-    // 5. VELVET LOUNGE ORBS
-    loungeGroup = new THREE.Group();
-    loungeOrbs = [];
-    const orbGeo = trackGeo(new THREE.SphereGeometry(0.85, 24, 24));
-    for (let i = 0; i < 10; i++) {
-      const mat = trackMat(
-        new THREE.MeshPhysicalMaterial({
-          color: i % 3 === 0 ? c0 : i % 3 === 1 ? c1 : c2,
-          emissive: i % 2 === 0 ? c0 : c1,
-          emissiveIntensity: 0.55,
-          roughness: 0.1,
-          metalness: 0.45,
-          clearcoat: 1.0,
-          transparent: true,
-          opacity: 0.88,
-        })
-      );
-      const orb = new THREE.Mesh(orbGeo, mat);
-      const angle = (i / 10) * Math.PI * 2;
-      orb.position.set(
-        Math.cos(angle) * 5.2,
-        1.2 + Math.sin(i * 1.3) * 1.8,
-        Math.sin(angle) * 4.5 - 4
-      );
-      loungeGroup.add(orb);
-      loungeOrbs.push(orb);
-    }
-    archetypeRoot.add(loungeGroup);
+    // ARCHETYPE CENTERPIECES (disco ball, speed gates, synth sun, equalizer pillars, glass orbs)
+    centerpieces = new ArchetypeCenterpieces(arena, [c0, c1, c2]);
+    archetypeRoot.add(centerpieces.group);
 
     // GLOBAL NEON SPARK PARTICLES (drawRange scaled by quality tier)
     particleGeo = trackGeo(new THREE.BufferGeometry());
@@ -878,11 +725,13 @@ export function createStageController(): StageController {
     }
 
     const t = nowMs * 0.001;
+    const dt = lastAnimMs > 0 ? Math.min(0.1, Math.max(0, (nowMs - lastAnimMs) / 1000)) : 0;
+    lastAnimMs = nowMs;
     const energy = meter.energy;
-    const kick = meter.kickPulse;
-    const low = meter.low;
-    const mid = meter.mid;
-    const high = meter.high;
+    const kick = kickEnv.update(meter.kickPulse, dt);
+    const low = lowEnv.update(meter.low, dt);
+    const mid = midEnv.update(meter.mid, dt);
+    const high = highEnv.update(meter.high, dt);
 
     // Continuously morph intensity, bloom, cameraSpeed, fog, and palette
     currentIntensity += (targetConfig.intensity - currentIntensity) * 0.05;
@@ -1009,7 +858,8 @@ export function createStageController(): StageController {
       );
     }
 
-    const archTravel = (t * (4.5 + (meter.bpm / 120) * 3.5)) % 10.5;
+    // Integrated so tempo changes never teleport the arches
+    archTravel = (archTravel + dt * (4.5 + (meter.bpm / 120) * 3.5)) % 10.5;
     stageArches.forEach((arch, idx) => {
       arch.group.position.z = arch.baseZ + archTravel;
       const isLeftCol = (idx + meter.beatIndex) % 2 === 0;
@@ -1029,7 +879,7 @@ export function createStageController(): StageController {
       const idleWave = 0.18 + 0.12 * Math.sin(t * 2.4 + i * 0.45);
       const val = Math.max(idleWave, bandVal);
       const targetH = 0.8 + val * (5.6 * intensity) + kick * 0.85;
-      p.core.scale.y += (targetH - p.core.scale.y) * 0.35;
+      p.core.scale.y = damp(p.core.scale.y, targetH, targetH > p.core.scale.y ? 30 : 9, dt);
       p.coreMat.emissive.copy(p.side === "left" ? c0 : c1);
       p.coreMat.emissiveIntensity = Math.min(
         1.8,
@@ -1117,71 +967,18 @@ export function createStageController(): StageController {
       camera.lookAt(Math.sin(t * 0.2) * 0.6, 0.75, -14);
     }
 
-    // Archetype focal animations
-    if (discoBall && discoGroup?.visible) {
-      const isNebula = targetConfig.archetype === "cosmic_nebula";
-      discoBall.rotation.y = t * (0.48 + energy * 0.95);
-      discoBall.rotation.x = Math.sin(t * 0.35) * 0.2;
-      const scale =
-        (isNebula ? 0.68 : 1) + kick * 0.16 * intensity + transitionPulse * 0.22;
-      discoBall.scale.setScalar(scale);
-      const bMat = discoBall.material as THREE.MeshPhysicalMaterial;
-      bMat.emissive.copy(c2);
-      bMat.emissiveIntensity = 0.18 + energy * 0.38 + transitionPulse * 0.4;
-
-      discoRings.forEach((ring, i) => {
-        ring.rotation.z = t * (0.28 + i * 0.14) * (i % 2 === 0 ? 1 : -1);
-        ring.rotation.x = Math.PI * 0.35 + Math.sin(t * 0.5 + i) * 0.4;
-        ring.scale.setScalar(1 + mid * 0.22 + kick * 0.1);
-        const rMat = ring.material as THREE.MeshBasicMaterial;
-        rMat.color.copy(i === 0 ? c0 : i === 1 ? c1 : c2);
-        rMat.opacity = 0.42 + energy * 0.52;
-      });
-    }
-
-    if (tunnelGroup?.visible) {
-      const speed = 0.28 + (meter.bpm / 120) * 0.25 + kick * 0.45;
-      tunnelRings.forEach((ring, i) => {
-        ring.position.z += speed;
-        if (ring.position.z > 8) ring.position.z -= 16 * 3.4;
-        ring.rotation.z += 0.008 * (i % 2 === 0 ? 1 : -1);
-        ring.scale.setScalar(1 + kick * 0.14);
-        (ring.material as THREE.MeshBasicMaterial).color.copy(i % 2 === 0 ? c0 : c1);
-      });
-    }
-
-    if (horizonGroup?.visible && horizonSun) {
-      horizonSun.scale.setScalar(1 + kick * 0.22 + combinedPulse * 0.12);
-      (horizonSun.material as THREE.MeshBasicMaterial).color.copy(c0);
-    }
-
-    if (gridGroup?.visible) {
-      monoliths.forEach((mesh, i) => {
-        const band = i % 3 === 0 ? low : i % 3 === 1 ? mid : high;
-        const h = 1.2 + band * 7.2 * intensity + Math.sin(t * 2 + i) * 0.4;
-        mesh.scale.y = Math.max(0.5, h);
-        mesh.position.y = -3.4 + mesh.scale.y * 0.5;
-        const mat = mesh.material as THREE.MeshStandardMaterial;
-        mat.emissive.copy(i % 2 === 0 ? c0 : c1);
-        mat.emissiveIntensity = 0.55 + band * 1.5;
-      });
-    }
-
-    if (loungeGroup?.visible) {
-      loungeOrbs.forEach((orb, i) => {
-        const angle = (i / loungeOrbs.length) * Math.PI * 2 + t * 0.24;
-        const r = 4.6 + Math.sin(t * 0.7 + i) * 1.2 + kick * 0.75;
-        orb.position.set(
-          Math.cos(angle) * r,
-          1.1 + Math.sin(t * 0.9 + i * 1.3) * 1.8,
-          Math.sin(angle) * r - 4
-        );
-        orb.scale.setScalar(0.85 + mid * 0.55 + kick * 0.25);
-        const mat = orb.material as THREE.MeshPhysicalMaterial;
-        mat.color.copy(i % 3 === 0 ? c0 : i % 3 === 1 ? c1 : c2);
-        mat.emissive.copy(i % 2 === 0 ? c0 : c1);
-      });
-    }
+    centerpieces?.update({
+      t,
+      dt,
+      kick,
+      low,
+      mid,
+      high,
+      energy,
+      intensity,
+      pulse: combinedPulse,
+      bpm: meter.bpm,
+    });
 
     renderFrame(isHidden);
   }
@@ -1316,6 +1113,10 @@ export function createStageController(): StageController {
       envRenderTarget = null;
       pmremGenerator?.dispose();
       pmremGenerator = null;
+      centerpieces?.dispose();
+      centerpieces = null;
+      arenaGeo?.dispose();
+      arenaGeo = null;
       for (const g of disposableGeos) g.dispose();
       for (const m of disposableMats) m.dispose();
       disposableGeos.length = 0;
