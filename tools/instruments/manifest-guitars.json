@@ -1,0 +1,76 @@
+{
+    "family":  "guitars",
+    "libraries":  [
+                      {
+                          "name":  "FreePats Spanish Classical Guitar (2019-06-18)",
+                          "license":  "CC0-1.0",
+                          "sourceUrl":  "https://github.com/freepats/spanish-classical-guitar",
+                          "sizeBytes":  1666382,
+                          "instruments":  [
+                                              "nylon_guitar"
+                                          ]
+                      },
+                      {
+                          "name":  "FreePats FSS Steel-String Acoustic Guitar (2020-05-21), samples by Gary Campion / FlameStudios",
+                          "license":  "GPL-3.0-or-later with FreePats sound bank exception",
+                          "sourceUrl":  "https://freepats.zenvoid.org/Guitar/FSS-SteelStringGuitar/FSS-SteelStringGuitar-SFZ-20200521.tar.xz",
+                          "sizeBytes":  4517231,
+                          "instruments":  [
+                                              "acoustic_guitar",
+                                              "twelve_string_guitar"
+                                          ],
+                          "notes":  "twelve_string_guitar is assembled from pairs of these recordings (octave and unison courses); it is not a recording of a 12-string instrument."
+                      },
+                      {
+                          "name":  "FreePats FSBS Electric Guitar Clean #1 (2026-08-07)",
+                          "license":  "CC0-1.0",
+                          "sourceUrl":  "https://github.com/freepats/electric-guitar-FSBS-clean",
+                          "sizeBytes":  2096030,
+                          "instruments":  [
+                                              "clean_guitar",
+                                              "clean_guitar_soft"
+                                          ]
+                      },
+                      {
+                          "name":  "Karoryfer Samples Shinyguitar (archtop, magnetic pickup)",
+                          "license":  "CC0-1.0",
+                          "sourceUrl":  "https://github.com/sfzinstruments/karoryfer.shinyguitar",
+                          "sizeBytes":  1247196,
+                          "instruments":  [
+                                              "jazz_guitar",
+                                              "jazz_guitar_soft"
+                                          ]
+                      },
+                      {
+                          "name":  "FreePats FSBS Electric Guitar Distorted #2 (2022-09-11)",
+                          "license":  "CC0-1.0",
+                          "sourceUrl":  "https://github.com/freepats/electric-guitar-FSBS-dist2",
+                          "sizeBytes":  3911915,
+                          "instruments":  [
+                                              "crunch_guitar",
+                                              "crunch_guitar_soft"
+                                          ]
+                      },
+                      {
+                          "name":  "FreePats FSBS Electric Guitar Distorted #1 (2022-09-11)",
+                          "license":  "CC0-1.0",
+                          "sourceUrl":  "https://github.com/freepats/electric-guitar-FSBS-dist1",
+                          "sizeBytes":  2458511,
+                          "instruments":  [
+                                              "distorted_guitar"
+                                          ]
+                      },
+                      {
+                          "name":  "Karoryfer Samples Black And Green Guitars (Hofner Club, staccato)",
+                          "license":  "CC0-1.0",
+                          "sourceUrl":  "https://github.com/sfzinstruments/karoryfer.black-and-green-guitars",
+                          "sizeBytes":  523179,
+                          "instruments":  [
+                                              "muted_guitar"
+                                          ]
+                      }
+                  ],
+    "totalSizeBytes":  16420444,
+    "sampleCount":  292,
+    "bankCount":  11
+}
