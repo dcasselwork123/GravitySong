@@ -1,0 +1,53 @@
+{
+    "family":  "brass",
+    "libraries":  [
+                      {
+                          "name":  "VS Chamber Orchestra: Community Edition (VSCO 2 CE), Versilian Studios",
+                          "license":  "CC0-1.0",
+                          "sourceUrl":  "https://github.com/sgossner/VSCO-2-CE",
+                          "sizeBytes":  17188592,
+                          "instruments":  [
+                                              "trumpet",
+                                              "trumpet_vibrato",
+                                              "trumpet_staccato",
+                                              "trumpet_soft",
+                                              "muted_trumpet",
+                                              "straight_mute_trumpet",
+                                              "trombone",
+                                              "trombone_vibrato",
+                                              "trombone_staccato",
+                                              "french_horn",
+                                              "french_horn_muted",
+                                              "french_horn_staccato",
+                                              "tuba",
+                                              "tuba_staccato",
+                                              "brass_ensemble",
+                                              "brass_stabs"
+                                          ],
+                          "notes":  "brass_ensemble and brass_stabs are unison mixes of these solo recordings, pitch-shifted by up to 4 semitones."
+                      },
+                      {
+                          "name":  "FluidR3_GM brass_section (pre-rendered by gleitz/midi-js-soundfonts)",
+                          "license":  "CC-BY-3.0",
+                          "sourceUrl":  "https://gleitz.github.io/midi-js-soundfonts/FluidR3_GM/brass_section-ogg.js",
+                          "sizeBytes":  1319192,
+                          "instruments":  [
+                                              "brass_section"
+                                          ],
+                          "notes":  "Attribution required: Fluid R3 GM SoundFont by Frank Wen. License as stated by the midi-js-soundfonts README."
+                      },
+                      {
+                          "name":  "FreePats Synth Brass 1",
+                          "license":  "CC0-1.0",
+                          "sourceUrl":  "https://github.com/freepats/synth-brass-1",
+                          "sizeBytes":  1124432,
+                          "instruments":  [
+                                              "synth_brass"
+                                          ],
+                          "notes":  "Recorded from the ZynAddSubFX / Yoshimi software synthesizers; not an acoustic instrument."
+                      }
+                  ],
+    "totalSizeBytes":  19632216,
+    "sampleCount":  205,
+    "bankCount":  18
+}
