@@ -48,6 +48,11 @@ describe("Visual QualityController & tier budgets", () => {
     expect(high.usePmremEnv).toBe(true);
     expect(medium.usePmremEnv).toBe(true);
     expect(low.usePmremEnv).toBe(false);
+
+    expect(high.shadowMapSize).toBe(2048);
+    expect(medium.shadowMapSize).toBe(1024);
+    expect(low.shadowMapSize).toBe(0);
+    expect(low.useRimLight).toBe(false);
   });
 
   it("steps down from high -> medium -> low on sustained >24ms frame times", () => {

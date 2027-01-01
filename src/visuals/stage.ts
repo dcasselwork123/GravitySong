@@ -6,6 +6,7 @@ import { RenderPass } from "three/examples/jsm/postprocessing/RenderPass.js";
 import { UnrealBloomPass } from "three/examples/jsm/postprocessing/UnrealBloomPass.js";
 import type { AudioMeterSnapshot } from "../audio/engine";
 import type { SceneArchetype, VisualConfig } from "../types/session";
+import { LightingRig, configureRendererColor, enableLitShadows } from "./lightingRig";
 import {
   QualityController,
   loadVisualQualityMode,
@@ -162,10 +163,7 @@ export function createStageController(): StageController {
   // Beat Saber environment root (ALWAYS visible) & legacy archetype centerpiece root
   let envRoot: THREE.Group | null = null;
   let archetypeRoot: THREE.Group | null = null;
-  let keyLight: THREE.PointLight | null = null;
-  let rimLight: THREE.PointLight | null = null;
-  let fillLight: THREE.PointLight | null = null;
-  let ambientLight: THREE.AmbientLight | null = null;
+  let lightingRig: LightingRig | null = null;
 
   // Beat Saber shaders & arena objects
   let skyMat: THREE.ShaderMaterial | null = null;
@@ -263,6 +261,7 @@ export function createStageController(): StageController {
     lastAppliedTier = cfg.tier;
 
     if (renderer) {
+      lightingRig?.applyTier(renderer, cfg);
       const dpr = Math.min(window.devicePixelRatio || 1, cfg.maxPixelRatio);
       renderer.setPixelRatio(dpr);
       const w = window.innerWidth;
@@ -345,21 +344,8 @@ export function createStageController(): StageController {
       scene.environmentIntensity = 0.4;
     }
 
-    ambientLight = new THREE.AmbientLight("#140d28", 0.35);
-    scene.add(ambientLight);
-
-    // Beat Saber dual-side key & rim lights (crimson left, cyan right, subtle UV underfill)
-    keyLight = new THREE.PointLight(c0, 22, 58, 1.5);
-    keyLight.position.set(-9, 6.5, 4);
-    scene.add(keyLight);
-
-    rimLight = new THREE.PointLight(c1, 22, 58, 1.5);
-    rimLight.position.set(9, 6.5, 4);
-    scene.add(rimLight);
-
-    fillLight = new THREE.PointLight(c2, 12, 52, 1.6);
-    fillLight.position.set(0, 2.5, -18);
-    scene.add(fillLight);
+    lightingRig = new LightingRig();
+    scene.add(lightingRig.group);
 
     envRoot = new THREE.Group();
     scene.add(envRoot);
@@ -393,12 +379,13 @@ export function createStageController(): StageController {
     const runwayGeo = trackGeo(new THREE.BoxGeometry(6.2, 0.24, 68));
     runwayMat = trackMat(
       new THREE.MeshPhysicalMaterial({
-        color: 0x06060d,
-        metalness: 0.92,
-        roughness: 0.14,
+        // Partly dielectric: a pure black metal has no diffuse term, so key shadows would not show
+        color: 0x2a2a3e,
+        metalness: 0.45,
+        roughness: 0.34,
         clearcoat: 1.0,
         clearcoatRoughness: 0.1,
-        envMapIntensity: 0.42,
+        envMapIntensity: 0.3,
         emissive: c2,
         emissiveIntensity: 0.04,
       })
@@ -439,9 +426,9 @@ export function createStageController(): StageController {
     stageArches = [];
     const archMetalMat = trackMat(
       new THREE.MeshStandardMaterial({
-        color: 0x090812,
-        metalness: 0.92,
-        roughness: 0.2,
+        color: 0x2a2a3a,
+        metalness: 0.7,
+        roughness: 0.34,
         envMapIntensity: 0.42,
       })
     );
@@ -702,6 +689,7 @@ export function createStageController(): StageController {
         })
       );
       const orb = new THREE.Mesh(orbGeo, mat);
+      orb.castShadow = true;
       const angle = (i / 10) * Math.PI * 2;
       orb.position.set(
         Math.cos(angle) * 5.2,
@@ -712,6 +700,9 @@ export function createStageController(): StageController {
       loungeOrbs.push(orb);
     }
     archetypeRoot.add(loungeGroup);
+
+    enableLitShadows(envRoot);
+    enableLitShadows(archetypeRoot);
 
     // GLOBAL NEON SPARK PARTICLES (drawRange scaled by quality tier)
     particleGeo = trackGeo(new THREE.BufferGeometry());
@@ -791,6 +782,7 @@ export function createStageController(): StageController {
 
       // Swap cleanly
       const prev = activeCustom;
+      enableLitShadows(candidateGroup);
       scene.add(candidateGroup);
       activeCustom = {
         group: candidateGroup,
@@ -901,10 +893,19 @@ export function createStageController(): StageController {
       : { impulse: 0, anchor: new THREE.Vector3(), isHype: false };
     const combinedPulse = Math.min(1.6, transitionPulse + typoFb.impulse * 0.55);
 
-    renderer.toneMappingExposure = Math.min(
-      0.94,
-      0.85 + kick * 0.05 * intensity + combinedPulse * 0.04
-    );
+    if (lightingRig) {
+      renderer.toneMappingExposure = lightingRig.update({
+        time: t,
+        low,
+        mid,
+        high,
+        energy,
+        kick,
+        pulse: combinedPulse,
+        intensity,
+        colors: [c0, c1, c2],
+      });
+    }
     if (bloomPass) {
       const bloomFactor = Math.min(1.25, Math.max(0.2, currentBloom));
       bloomPass.strength = Math.min(
@@ -922,25 +923,6 @@ export function createStageController(): StageController {
     const targetFog = Math.min(0.018, Math.max(0.011, targetConfig.fogDensity || 0.014));
     if (scene.fog instanceof THREE.FogExp2) {
       scene.fog.density += (targetFog - scene.fog.density) * 0.04;
-    }
-
-    // Dynamic dual-color Beat Saber lighting (moderate intensities for rich reflections without whiteout)
-    const lightBoost = 1 + kick * 0.55 * intensity + combinedPulse * 0.45;
-    if (keyLight) {
-      keyLight.color.copy(c0);
-      keyLight.intensity = 18 * lightBoost;
-      keyLight.position.x = -8.5 + Math.sin(t * 0.5) * 1.8;
-      keyLight.position.z = 3.5 + Math.cos(t * 0.5) * 3.0;
-    }
-    if (rimLight) {
-      rimLight.color.copy(c1);
-      rimLight.intensity = 18 * (1 + high * 0.5 + mid * 0.25 + combinedPulse * 0.4);
-      rimLight.position.x = 8.5 - Math.sin(t * 0.5) * 1.8;
-      rimLight.position.z = 3.5 - Math.cos(t * 0.5) * 3.0;
-    }
-    if (fillLight) {
-      fillLight.color.copy(c2);
-      fillLight.intensity = 11 * (1 + low * 0.5 + typoFb.impulse * 0.35);
     }
 
     // Always animate the persistent Beat Saber environment (sky, erosion canyon, waves, PBR stage, volumetric lasers)
@@ -1224,8 +1206,7 @@ export function createStageController(): StageController {
         Math.min(window.devicePixelRatio || 1, quality.getTierConfig().maxPixelRatio)
       );
       renderer.setSize(window.innerWidth, window.innerHeight, false);
-      renderer.toneMapping = THREE.ACESFilmicToneMapping;
-      renderer.toneMappingExposure = 0.85;
+      configureRendererColor(renderer);
 
       buildScene();
       if (scene && camera) {
@@ -1235,7 +1216,7 @@ export function createStageController(): StageController {
           typographyRig.setData(pendingTypography);
         }
 
-        // ACESFilmicToneMapping + UnrealBloomPass + OutputPass for crisp Beat Saber neon contrast
+        // Bloom runs in linear HDR; OutputPass applies the renderer tone mapping + sRGB encode
         composer = new EffectComposer(renderer);
         composer.addPass(new RenderPass(scene, camera));
         bloomPass = new UnrealBloomPass(
@@ -1309,6 +1290,8 @@ export function createStageController(): StageController {
       activeCustom = null;
       typographyRig?.dispose();
       typographyRig = null;
+      lightingRig?.dispose();
+      lightingRig = null;
       composer?.dispose();
       composer = null;
       bloomPass = null;

@@ -12,6 +12,9 @@ export interface QualityTierConfig {
   fbmOctaves: number;
   usePmremEnv: boolean;
   particleCount: number;
+  /** Key-light shadow map resolution; 0 disables shadows. */
+  shadowMapSize: number;
+  useRimLight: boolean;
 }
 
 export interface QualityStats {
@@ -35,6 +38,8 @@ export const QUALITY_TIER_CONFIGS: Record<QualityTier, QualityTierConfig> = {
     fbmOctaves: 5,
     usePmremEnv: true,
     particleCount: 650,
+    shadowMapSize: 2048,
+    useRimLight: true,
   },
   medium: {
     tier: "medium",
@@ -47,6 +52,8 @@ export const QUALITY_TIER_CONFIGS: Record<QualityTier, QualityTierConfig> = {
     fbmOctaves: 3,
     usePmremEnv: true,
     particleCount: 380,
+    shadowMapSize: 1024,
+    useRimLight: true,
   },
   low: {
     tier: "low",
@@ -59,6 +66,8 @@ export const QUALITY_TIER_CONFIGS: Record<QualityTier, QualityTierConfig> = {
     fbmOctaves: 2,
     usePmremEnv: false,
     particleCount: 180,
+    shadowMapSize: 0,
+    useRimLight: false,
   },
 };
 
