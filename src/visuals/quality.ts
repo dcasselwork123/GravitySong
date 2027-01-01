@@ -28,6 +28,8 @@ export interface QualityTierConfig {
   /** Dust noise octaves inside light shafts (2+ also adds motes) */
   beamNoiseOctaves: number;
   useFogDrift: boolean;
+  usePlanarReflection: boolean;
+  planarReflectionScale: number;
 }
 
 export interface QualityStats {
@@ -64,6 +66,8 @@ export const QUALITY_TIER_CONFIGS: Record<QualityTier, QualityTierConfig> = {
     starLayers: 2,
     beamNoiseOctaves: 2,
     useFogDrift: true,
+    usePlanarReflection: true,
+    planarReflectionScale: 0.5,
   },
   medium: {
     tier: "medium",
@@ -85,6 +89,8 @@ export const QUALITY_TIER_CONFIGS: Record<QualityTier, QualityTierConfig> = {
     starLayers: 2,
     beamNoiseOctaves: 1,
     useFogDrift: true,
+    usePlanarReflection: false,
+    planarReflectionScale: 0,
   },
   low: {
     tier: "low",
@@ -106,6 +112,8 @@ export const QUALITY_TIER_CONFIGS: Record<QualityTier, QualityTierConfig> = {
     starLayers: 1,
     beamNoiseOctaves: 0,
     useFogDrift: false,
+    usePlanarReflection: false,
+    planarReflectionScale: 0,
   },
 };
 

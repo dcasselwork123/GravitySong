@@ -35,6 +35,7 @@ import {
   type QualityTier,
   type VisualQualityMode,
 } from "./quality";
+import { ReflectiveFloor, updateWaveLighting, type ArchLightSource } from "./reflectiveFloor";
 import {
   createAtmosphericSkyMaterial,
   createErosionTerrainMaterial,
@@ -214,9 +215,15 @@ export function createStageController(): StageController {
   let archRig: THREE.Group | null = null;
   let archNeonSides: InstancedBatch | null = null;
   let archNeonTops: InstancedBatch | null = null;
+  const archLights: ArchLightSource[] = Array.from({ length: ARCH_COUNT }, () => ({
+    color: new THREE.Color(),
+    intensity: 0,
+    z: 0,
+  }));
   let leftRailMat: THREE.MeshStandardMaterial | null = null;
   let rightRailMat: THREE.MeshStandardMaterial | null = null;
   let runwayMat: THREE.MeshPhysicalMaterial | null = null;
+  let reflectiveFloor: ReflectiveFloor | null = null;
 
   // Archetype centerpiece objects
   let discoGroup: THREE.Group | null = null;
@@ -327,6 +334,7 @@ export function createStageController(): StageController {
         rect.height || window.innerHeight,
         window.devicePixelRatio
       );
+      reflectiveFloor?.applyQuality(renderer, cfg);
     }
 
     if (scene) {
@@ -419,7 +427,7 @@ export function createStageController(): StageController {
     envRoot.add(terrainRig.group);
 
     // C) REFLECTIVE NEON ENERGY WAVE SURFACE (Multi-directional waves + beat shockwaves)
-    const waveGeo = trackGeo(new THREE.PlaneGeometry(88, 86, 68, 68));
+    const waveGeo = trackGeo(new THREE.PlaneGeometry(88, 86, 128, 128));
     waveGeo.rotateX(-Math.PI / 2);
     waveMat = trackMat(createWaveShaderMaterial(c0, c1, c2, atmosphere));
     const waveSurface = new THREE.Mesh(waveGeo, waveMat);
@@ -765,6 +773,22 @@ export function createStageController(): StageController {
     particles = new THREE.Points(particleGeo, pMat);
     envRoot.add(particles);
 
+    // Glass layer just above the runway's top face (y = -3.32): analytic lane grid + High-tier reflection
+    reflectiveFloor = new ReflectiveFloor({
+      width: 6.2,
+      length: 68,
+      position: new THREE.Vector3(0, -3.312, -22),
+      hiddenInReflection: [
+        runwayMesh,
+        waveSurface,
+        terrainRig.group,
+        volumetricFogMesh,
+        particles,
+        ...volumetricBeams.map((b) => b.pivot),
+      ],
+    });
+    envRoot.add(reflectiveFloor.mesh);
+
     setArchetypeVisibility(targetConfig.archetype);
     applyQualityTier(true);
   }
@@ -889,7 +913,8 @@ export function createStageController(): StageController {
   }
 
   function drawFrame(useLightweight: boolean): void {
-    if (!pipeline) return;
+    if (!pipeline || !renderer || !scene || !camera) return;
+    reflectiveFloor?.renderReflection(renderer, scene, camera, !useLightweight);
     if (!useLightweight) {
       pipeline.render();
       return;
@@ -1078,8 +1103,32 @@ export function createStageController(): StageController {
         archNeonSides.setColor(i * 2, color, glow);
         archNeonSides.setColor(i * 2 + 1, color, glow);
         archNeonTops.setColor(i, color, glow);
+        const light = archLights[i]!;
+        light.color.copy(color);
+        light.intensity = glow;
+        light.z = archRig.position.z - 5 - i * ARCH_SPACING + 0.28;
       }
     }
+
+    // Reflective floor: needs this frame's light and arch positions
+    if (waveMat) {
+      updateWaveLighting(
+        waveMat,
+        t,
+        lightingRig?.left ?? null,
+        lightingRig?.right ?? null,
+        archLights
+      );
+    }
+    reflectiveFloor?.update({
+      t,
+      colorA: c0,
+      colorB: c1,
+      low,
+      kick,
+      pulse: combinedPulse,
+      fogDensity: scene.fog instanceof THREE.FogExp2 ? scene.fog.density : 0.014,
+    });
 
     // Update 24-band Beat Saber FFT Light-Bar Pillars (1.1–1.8 emissive range for crisp neon)
     const saberFollow = dampFactor(26, dt);
@@ -1376,6 +1425,8 @@ export function createStageController(): StageController {
       pipeline?.dispose();
       pipeline = null;
       gradingPass = null;
+      reflectiveFloor?.dispose();
+      reflectiveFloor = null;
       bloomPass = null;
       envRenderTarget?.dispose();
       envRenderTarget = null;

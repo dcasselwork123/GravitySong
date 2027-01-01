@@ -64,6 +64,10 @@ describe("Visual QualityController & tier budgets", () => {
     expect(medium.beamNoiseOctaves).toBeGreaterThan(low.beamNoiseOctaves);
     expect(low.starLayers).toBeGreaterThanOrEqual(1);
     expect(low.useFogDrift).toBe(false);
+    expect(high.usePlanarReflection).toBe(true);
+    expect(high.planarReflectionScale).toBe(0.5);
+    expect(medium.usePlanarReflection).toBe(false);
+    expect(low.usePlanarReflection).toBe(false);
   });
 
   it("steps down from high -> medium -> low on sustained >24ms frame times", () => {
