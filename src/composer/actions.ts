@@ -20,6 +20,7 @@ import {
   type InstrumentRole,
 } from "./instrumentCommands";
 import { isRecordedTrackName, tryRecordedTrackEdit } from "./recordedTracks";
+import { parseSingVoice } from "./singScore";
 
 // ─── StudioRig ────────────────────────────────────────────────────────────────
 
@@ -894,7 +895,7 @@ export function parseSingAction(raw: unknown): SingAction | null {
   const lyrics = obj.lyrics.trim();
   if (!lyrics) return null;
 
-  const voice: "female" | "male" = obj.voice === "male" ? "male" : "female";
+  const voice: "female" | "male" = parseSingVoice(obj.voice) ?? "female";
   let bars: number | undefined;
   if (typeof obj.bars === "number" && Number.isFinite(obj.bars)) {
     bars = Math.min(8, Math.max(1, Math.round(obj.bars)));
