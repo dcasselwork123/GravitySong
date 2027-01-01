@@ -77,6 +77,13 @@ import {
 } from "./composer/actions";
 import { buildSingScore } from "./composer/singScore";
 import {
+  formatSingErrorForHud,
+  formatSingPendingHudStatus,
+  formatSingSuccessForHud,
+  SINGER_CLIENT_TIMEOUT_MS,
+  type SingerHealthSnapshot,
+} from "./singer/singerSupervisor";
+import {
   addRecordedTrackToRig,
   buildBeatboxTrackPattern,
   buildInstrumentTrackPattern,
@@ -983,6 +990,7 @@ function drainCommandQueue(): void {
 }
 
 const SING_INTENT_HINT_RE = /\b(?:sing|singing|sung|singer|vocals?\s+(?:saying|singing))\b/i;
+let singerCpuFallbackNotified = false;
 
 function shouldTryActionPath(text: string): boolean {
   if (!currentRig.customCode) return true;
@@ -1014,6 +1022,33 @@ async function executeSingAction(
     bars: parsed.bars,
   });
 
+  let shownRestarting = false;
+  const pollHealth = async (): Promise<void> => {
+    if (playback !== transportVersion) return;
+    try {
+      const hRes = await fetch("/api/sing/health", {
+        signal: AbortSignal.timeout(1500),
+      });
+      if (!hRes.ok || playback !== transportVersion) return;
+      const health = (await hRes.json().catch(() => null)) as SingerHealthSnapshot | null;
+      const pendingStatus = formatSingPendingHudStatus(health);
+      if (pendingStatus && !shownRestarting) {
+        shownRestarting = true;
+        hud.setStatus(pendingStatus, "warn");
+        tvBroadcaster.showToast(
+          "🎤 SINGER RESTARTING…",
+          "Recovering local singing engine…",
+          "#f59e0b"
+        );
+      }
+    } catch {
+      // ignore transient poll failures while sing request is pending
+    }
+  };
+  const healthPollTimer = window.setInterval(() => {
+    void pollHealth();
+  }, 1000);
+
   try {
     const res = await fetch("/api/sing", {
       method: "POST",
@@ -1027,12 +1062,14 @@ async function executeSingAction(
         syllables: score.syllables,
         addReverb: true,
       }),
-      signal: AbortSignal.timeout(125_000),
+      signal: AbortSignal.timeout(SINGER_CLIENT_TIMEOUT_MS),
     });
 
     const data = (await res.json().catch(() => ({}))) as {
       ok?: boolean;
       notInstalled?: boolean;
+      restarted?: boolean;
+      code?: string;
       error?: string;
       sampleToken?: string;
       trackName?: string;
@@ -1055,11 +1092,13 @@ async function executeSingAction(
       !data.trackName ||
       !data.manifestUrl
     ) {
-      const errMsg =
-        data.error ||
-        (data.notInstalled
-          ? "Local singing engine not installed. Run tools/singer/setup.ps1 inside the project folder."
-          : `Singing synthesis failed (${res.status})`);
+      const errMsg = formatSingErrorForHud({
+        status: res.status,
+        error: data.error,
+        notInstalled: data.notInstalled,
+        restarted: data.restarted,
+        code: data.code,
+      });
       hud.setStatus(errMsg, "error");
       hud.pushEvent({
         t: elapsedTimestamp(),
@@ -1076,25 +1115,40 @@ async function executeSingAction(
 
     const bars = typeof data.bars === "number" ? data.bars : score.bars;
     const pattern = buildSungTrackPattern(data.index, bars);
-    const deviceLabel = data.device === "cuda" ? "GPU" : "CPU";
-    const timingLabel = data.cached
-      ? "cached"
-      : `${((data.renderMs ?? 0) / 1000).toFixed(1)}s on ${deviceLabel}`;
-    const statusMsg = `Sung: '${score.lyrics}' (${score.voice}, ${timingLabel})`;
+    const formatted = formatSingSuccessForHud({
+      lyrics: score.lyrics,
+      voice: score.voice,
+      bars,
+      device: data.device,
+      renderMs: data.renderMs,
+      cached: data.cached,
+      restarted: data.restarted,
+      cpuNotifiedAlready: singerCpuFallbackNotified,
+    });
+
+    if (formatted.cpuNotice) {
+      singerCpuFallbackNotified = true;
+      hud.pushEvent({
+        t: elapsedTimestamp(),
+        event: "system.info",
+        source: "system",
+        transcript: formatted.cpuNotice,
+      });
+    }
 
     const ok = await applyRecordedLayer(
       data.trackName as RecordedTrackName,
       pattern,
       {
-        summary: statusMsg,
+        summary: formatted.statusMsg,
         sampleUrl: data.manifestUrl,
       }
     );
     if (ok) {
-      hud.setStatus(statusMsg);
+      hud.setStatus(formatted.statusMsg);
       tvBroadcaster.showToast(
         `🎤 SUNG: "${score.lyrics}"`,
-        `${score.voice} · ${timingLabel} · ${bars} bar${bars === 1 ? "" : "s"}`,
+        formatted.toastSubtitle,
         "#f472b6"
       );
       tvBroadcaster.broadcastRemoteState({ lastVocal: data.sampleToken });
@@ -1102,15 +1156,20 @@ async function executeSingAction(
     return ok;
   } catch (err) {
     if (playback !== transportVersion) return false;
-    const msg = err instanceof Error ? err.message : String(err);
-    hud.setStatus(`Singing error: ${msg}`, "error");
+    const errMsg = formatSingErrorForHud({
+      error: err instanceof Error ? err.message : String(err),
+      networkError: true,
+    });
+    hud.setStatus(errMsg, "error");
     hud.pushEvent({
       t: elapsedTimestamp(),
       event: "system.info",
       source: "system",
-      transcript: `Singing error: ${msg}`,
+      transcript: errMsg,
     });
     return false;
+  } finally {
+    window.clearInterval(healthPollTimer);
   }
 }
 

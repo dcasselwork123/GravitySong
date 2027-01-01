@@ -6,6 +6,15 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { basename, dirname, extname, isAbsolute, normalize, relative, resolve } from "node:path";
 import { defineConfig, type Plugin } from "vite";
 import { validateSingRequest } from "./src/composer/singScore";
+import {
+  classifySingFailure,
+  computeRenderTimeoutMs,
+  createAbandonedPidTracker,
+  evaluateSingerHealth,
+  HUD_SINGER_RESTART_FAILED,
+  SINGER_STARTUP_TIMEOUT_MS,
+  type SingerHealthSnapshot,
+} from "./src/singer/singerSupervisor";
 
 const AUDIO_EXT_RE = /\.(wav|mp3|ogg|flac|m4a|aac|aiff|webm)$/i;
 
@@ -1957,7 +1966,12 @@ interface SingCacheEntry {
 function singerBridgePlugin(): Plugin {
   let child: ReturnType<typeof spawn> | null = null;
   let serverPort: number | null = null;
-  let startPromise: Promise<{ port: number; health: Record<string, unknown> }> | null = null;
+  let serverDevice: string | null = null;
+  let serverWarm = false;
+  let restarting = false;
+  let startPromise: Promise<{ port: number; health: SingerHealthSnapshot }> | null = null;
+  let restartPromise: Promise<{ port: number; health: SingerHealthSnapshot }> | null = null;
+  const abandonedPids = createAbandonedPidTracker();
   const wavCache = new Map<string, SingCacheEntry>();
 
   function getSingerPaths() {
@@ -1980,32 +1994,191 @@ function singerBridgePlugin(): Plugin {
     return existsSync(p.pythonExe) && existsSync(p.modelPt) && existsSync(p.serverPy);
   }
 
-  function disposeChild(): void {
-    if (child) {
+  function isPidAlive(pid: number): boolean {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      return code === "EPERM";
+    }
+  }
+
+  function killPidTreeSync(pid: number): void {
+    if (!Number.isInteger(pid) || pid <= 0) return;
+    if (process.platform === "win32") {
       try {
-        child.kill("SIGKILL");
+        spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], {
+          stdio: "ignore",
+          windowsHide: true,
+          timeout: 3000,
+        });
       } catch {
         // ignore
       }
-      child = null;
+      return;
     }
-    serverPort = null;
-    startPromise = null;
+    try {
+      process.kill(-pid, "SIGKILL");
+    } catch {
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {
+        // ignore
+      }
+    }
   }
 
-  async function ensureServerRunning(): Promise<{ port: number; health: Record<string, unknown> }> {
-    if (child && !child.killed && child.exitCode === null && serverPort !== null) {
+  async function killPidTreeAsync(pid: number): Promise<void> {
+    if (!Number.isInteger(pid) || pid <= 0) return;
+    if (process.platform === "win32") {
+      await runChildProcess("taskkill", ["/PID", String(pid), "/T", "/F"], 4000).catch(() => null);
+      return;
+    }
+    try {
+      process.kill(-pid, "SIGKILL");
+    } catch {
       try {
-        const res = await fetch(`http://127.0.0.1:${serverPort}/health`, {
+        process.kill(pid, "SIGKILL");
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  async function killChildTree(proc: ReturnType<typeof spawn> | null): Promise<void> {
+    if (!proc) return;
+    const pid = proc.pid;
+    if (!pid) {
+      try {
+        proc.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+      return;
+    }
+
+    const waitForExit =
+      proc.exitCode !== null || proc.signalCode !== null
+        ? Promise.resolve()
+        : new Promise<void>((resolveWait) => {
+            let done = false;
+            const finish = () => {
+              if (done) return;
+              done = true;
+              clearTimeout(timer);
+              proc.off("close", finish);
+              proc.off("exit", finish);
+              resolveWait();
+            };
+            const timer = setTimeout(finish, 2500);
+            proc.once("close", finish);
+            proc.once("exit", finish);
+          });
+
+    await killPidTreeAsync(pid);
+    await waitForExit;
+
+    if (isPidAlive(pid)) {
+      abandonedPids.add(pid);
+      console.warn(
+        `[singer] Process tree ${pid} did not exit promptly; tracking as abandoned PID and moving to a fresh port.`
+      );
+    } else {
+      abandonedPids.remove(pid);
+    }
+  }
+
+  async function retryKillAbandonedPids(): Promise<void> {
+    const pids = abandonedPids.list();
+    for (const pid of pids) {
+      if (!isPidAlive(pid)) {
+        abandonedPids.remove(pid);
+        continue;
+      }
+      await killPidTreeAsync(pid);
+      if (!isPidAlive(pid)) {
+        abandonedPids.remove(pid);
+      }
+    }
+  }
+
+  function detachChild(expectedProc?: ReturnType<typeof spawn>): ReturnType<typeof spawn> | null {
+    if (expectedProc && child !== expectedProc) {
+      return null;
+    }
+    const old = child;
+    child = null;
+    serverPort = null;
+    serverDevice = null;
+    serverWarm = false;
+    startPromise = null;
+    return old;
+  }
+
+  function disposeChildSync(): void {
+    const old = detachChild();
+    if (old?.pid) {
+      killPidTreeSync(old.pid);
+    } else if (old) {
+      try {
+        old.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+    }
+    for (const pid of abandonedPids.list()) {
+      killPidTreeSync(pid);
+      if (!isPidAlive(pid)) abandonedPids.remove(pid);
+    }
+  }
+
+  async function killCurrentAndForget(reason: string): Promise<void> {
+    console.warn(`[singer] Resetting singer process (${reason}).`);
+    const old = detachChild();
+    await killChildTree(old);
+    if (abandonedPids.size() > 0) {
+      void retryKillAbandonedPids();
+    }
+  }
+
+  async function ensureServerRunning(
+    maxRenderMs?: number
+  ): Promise<{ port: number; health: SingerHealthSnapshot; restarted?: boolean }> {
+    if (abandonedPids.size() > 0) {
+      void retryKillAbandonedPids();
+    }
+
+    if (child && !child.killed && child.exitCode === null && serverPort !== null) {
+      const currentPort = serverPort;
+      try {
+        const res = await fetch(`http://127.0.0.1:${currentPort}/health`, {
           signal: AbortSignal.timeout(2500),
         });
         if (res.ok) {
-          const health = (await res.json()) as Record<string, unknown>;
-          return { port: serverPort, health };
+          const health = (await res.json()) as SingerHealthSnapshot;
+          const freezeThresholdMs =
+            maxRenderMs ??
+            computeRenderTimeoutMs({
+              device: health.device ?? serverDevice,
+              warm: true,
+            });
+          const evalResult = evaluateSingerHealth(health, freezeThresholdMs);
+          if (evalResult.healthy) {
+            if (typeof health.device === "string") serverDevice = health.device;
+            serverWarm = Boolean(health.modelLoaded ?? true);
+            return { port: currentPort, health };
+          }
+          console.warn(
+            `[singer] /health reported ${evalResult.reason} (busy=${String(health.busy)}, renderingForMs=${String(health.renderingForMs)}); restarting singer.`
+          );
+          const fresh = await restartAndRespawn(evalResult.reason ?? "render_stuck");
+          return { ...fresh, restarted: true };
         }
       } catch {
-        disposeChild();
+        // Health probe failed; kill tree & respawn below
       }
+      await killCurrentAndForget("health_probe_failed");
     }
 
     if (startPromise) return startPromise;
@@ -2037,23 +2210,26 @@ function singerBridgePlugin(): Plugin {
         env,
         stdio: ["ignore", "pipe", "pipe"],
         windowsHide: true,
+        detached: process.platform !== "win32",
       });
       child = proc;
       serverPort = port;
+      serverDevice = null;
+      serverWarm = false;
 
       proc.stderr?.on("data", (d: Buffer) => {
         stderrTail = (stderrTail + d.toString("utf8")).slice(-2000);
       });
       proc.on("error", (err) => {
         exitedEarly = `Failed to spawn singer server: ${err.message}`;
-        if (child === proc) disposeChild();
+        if (child === proc) detachChild(proc);
       });
       proc.on("close", (code) => {
         exitedEarly = `Singer server exited with code ${String(code)}${stderrTail ? `: ${stderrTail.trim().slice(-300)}` : ""}`;
-        if (child === proc) disposeChild();
+        if (child === proc) detachChild(proc);
       });
 
-      const deadline = Date.now() + 90_000;
+      const deadline = Date.now() + SINGER_STARTUP_TIMEOUT_MS;
       while (Date.now() < deadline) {
         if (exitedEarly) {
           throw new Error(exitedEarly);
@@ -2063,7 +2239,11 @@ function singerBridgePlugin(): Plugin {
             signal: AbortSignal.timeout(1500),
           });
           if (r.ok) {
-            const health = (await r.json()) as Record<string, unknown>;
+            const health = (await r.json()) as SingerHealthSnapshot;
+            if (child === proc) {
+              if (typeof health.device === "string") serverDevice = health.device;
+              serverWarm = Boolean(health.modelLoaded ?? true);
+            }
             return { port, health };
           }
         } catch {
@@ -2072,7 +2252,10 @@ function singerBridgePlugin(): Plugin {
         await new Promise((r) => setTimeout(r, 400));
       }
 
-      disposeChild();
+      if (child === proc) {
+        detachChild(proc);
+      }
+      await killChildTree(proc);
       throw new Error("Local singing engine timed out during startup");
     })();
 
@@ -2080,6 +2263,23 @@ function singerBridgePlugin(): Plugin {
       return await startPromise;
     } finally {
       startPromise = null;
+    }
+  }
+
+  async function restartAndRespawn(
+    reason: string
+  ): Promise<{ port: number; health: SingerHealthSnapshot }> {
+    if (restartPromise) return restartPromise;
+    restarting = true;
+    restartPromise = (async () => {
+      await killCurrentAndForget(reason);
+      return await ensureServerRunning();
+    })();
+    try {
+      return await restartPromise;
+    } finally {
+      restarting = false;
+      restartPromise = null;
     }
   }
 
@@ -2153,8 +2353,8 @@ function singerBridgePlugin(): Plugin {
   return {
     name: "disco-singer-bridge",
     configureServer(server) {
-      server.httpServer?.on("close", () => disposeChild());
-      process.once("exit", () => disposeChild());
+      server.httpServer?.on("close", () => disposeChildSync());
+      process.once("exit", () => disposeChildSync());
 
       server.middlewares.use("/api/sing/health", async (req: IncomingMessage, res: ServerResponse) => {
         if (!checkClaudeOrigin(req, res)) return;
@@ -2182,15 +2382,44 @@ function singerBridgePlugin(): Plugin {
           return;
         }
 
+        if (restarting) {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              ok: true,
+              installed: true,
+              running: false,
+              restarting: true,
+              modelLoaded: false,
+            })
+          );
+          return;
+        }
+
         if (child && !child.killed && child.exitCode === null && serverPort !== null) {
           try {
             const upstream = await fetch(`http://127.0.0.1:${serverPort}/health`, {
               signal: AbortSignal.timeout(2500),
             });
             if (upstream.ok) {
-              const data = (await upstream.json()) as Record<string, unknown>;
+              const data = (await upstream.json()) as SingerHealthSnapshot;
+              const evalResult = evaluateSingerHealth(
+                data,
+                computeRenderTimeoutMs({
+                  device: data.device ?? serverDevice,
+                  warm: true,
+                })
+              );
               res.writeHead(200, { "Content-Type": "application/json" });
-              res.end(JSON.stringify({ ok: true, running: true, ...data }));
+              res.end(
+                JSON.stringify({
+                  ok: true,
+                  running: true,
+                  restarting: false,
+                  frozen: evalResult.frozen,
+                  ...data,
+                })
+              );
               return;
             }
           } catch {
@@ -2204,6 +2433,7 @@ function singerBridgePlugin(): Plugin {
             ok: true,
             installed: true,
             running: false,
+            restarting: false,
             modelLoaded: false,
           })
         );
@@ -2302,85 +2532,193 @@ function singerBridgePlugin(): Plugin {
             return;
           }
 
-          try {
-            const { port } = await ensureServerRunning();
-            const upstream = await fetch(`http://127.0.0.1:${port}/synthesize`, {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                syllables: data.syllables,
-                voice: data.voice,
-                bpm: data.bpm,
-                bars: data.bars,
-                addReverb: data.addReverb,
-              }),
-              signal: AbortSignal.timeout(120_000),
-            });
+          let restarted = false;
 
-            if (!upstream.ok) {
-              const errText = await upstream.text().catch(() => "");
-              let errMsg = `Singing engine failed (${upstream.status})`;
-              try {
-                const parsedErr = JSON.parse(errText) as { error?: string };
-                if (parsedErr.error) errMsg = parsedErr.error;
-              } catch {
-                if (errText) errMsg = errText.slice(0, 300);
-              }
-              res.writeHead(upstream.status >= 400 && upstream.status < 600 ? upstream.status : 502, {
-                "Content-Type": "application/json",
+          for (let attempt = 0; attempt < 2; attempt++) {
+            try {
+              const initialTimeoutMs = computeRenderTimeoutMs({
+                device: serverDevice,
+                warm: serverWarm,
+                bars: data.bars,
+                syllableCount: data.syllables.length,
               });
-              res.end(JSON.stringify({ ok: false, error: errMsg }));
+              const running = await ensureServerRunning(initialTimeoutMs);
+              const { port, health } = running;
+              if (running.restarted) restarted = true;
+              const renderTimeoutMs = computeRenderTimeoutMs({
+                device: health.device ?? serverDevice,
+                warm: Boolean(health.modelLoaded ?? true),
+                bars: data.bars,
+                syllableCount: data.syllables.length,
+              });
+
+              const upstream = await fetch(`http://127.0.0.1:${port}/synthesize`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  syllables: data.syllables,
+                  voice: data.voice,
+                  bpm: data.bpm,
+                  bars: data.bars,
+                  addReverb: data.addReverb,
+                }),
+                signal: AbortSignal.timeout(renderTimeoutMs),
+              });
+
+              if (!upstream.ok) {
+                const errText = await upstream.text().catch(() => "");
+                let errMsg = `Singing engine failed (${upstream.status})`;
+                try {
+                  const parsedErr = JSON.parse(errText) as { error?: string };
+                  if (parsedErr.error) errMsg = parsedErr.error;
+                } catch {
+                  if (errText) errMsg = errText.slice(0, 300);
+                }
+                const decision = classifySingFailure({
+                  attempt,
+                  status: upstream.status,
+                  error: errMsg,
+                });
+                if (decision.shouldRestart) {
+                  if (decision.shouldRetry) {
+                    restarted = true;
+                    await restartAndRespawn(`upstream_${upstream.status}`);
+                    continue;
+                  }
+                  void killCurrentAndForget(`upstream_${upstream.status}_final`);
+                  res.writeHead(502, { "Content-Type": "application/json" });
+                  res.end(
+                    JSON.stringify({
+                      ok: false,
+                      restarted: true,
+                      code: "SINGER_RESTART_FAILED",
+                      error: HUD_SINGER_RESTART_FAILED,
+                    })
+                  );
+                  return;
+                }
+                res.writeHead(upstream.status >= 400 && upstream.status < 600 ? upstream.status : 502, {
+                  "Content-Type": "application/json",
+                });
+                res.end(JSON.stringify({ ok: false, error: errMsg }));
+                return;
+              }
+
+              const wavBuf = Buffer.from(await upstream.arrayBuffer());
+              const renderMs = Number(upstream.headers.get("x-render-ms") ?? "0") || 0;
+              const device = upstream.headers.get("x-device") ?? health.device ?? "cpu";
+              serverDevice = device;
+              serverWarm = true;
+              const durationSec =
+                Number(upstream.headers.get("x-duration-sec") ?? "0") ||
+                (240 / data.bpm) * data.bars;
+
+              const saved = saveSungWavAndUpdateManifest(wavBuf);
+              const entry: SingCacheEntry = {
+                wavBuf,
+                sampleToken: saved.sampleToken,
+                trackName: saved.trackName,
+                index: saved.index,
+                filename: saved.filename,
+                manifestUrl: saved.manifestUrl,
+                durationSec,
+                bars: data.bars,
+                device,
+                renderMs,
+              };
+              wavCache.set(data.cacheKey, entry);
+
+              res.writeHead(200, { "Content-Type": "application/json" });
+              res.end(
+                JSON.stringify({
+                  ok: true,
+                  sampleToken: entry.sampleToken,
+                  trackName: entry.trackName,
+                  index: entry.index,
+                  filename: entry.filename,
+                  manifestUrl: entry.manifestUrl,
+                  durationSec: entry.durationSec,
+                  bars: entry.bars,
+                  device: entry.device,
+                  renderMs: entry.renderMs,
+                  cached: false,
+                  ...(restarted ? { restarted: true } : {}),
+                })
+              );
+              return;
+            } catch (err) {
+              const notInstalled = Boolean((err as { notInstalled?: boolean }).notInstalled);
+              if (notInstalled) {
+                res.writeHead(503, { "Content-Type": "application/json" });
+                res.end(
+                  JSON.stringify({
+                    ok: false,
+                    notInstalled: true,
+                    error: err instanceof Error ? err.message : String(err),
+                  })
+                );
+                return;
+              }
+
+              const decision = classifySingFailure({
+                attempt,
+                error: err,
+              });
+              if (decision.shouldRestart && decision.shouldRetry) {
+                restarted = true;
+                try {
+                  await restartAndRespawn(decision.reason);
+                  continue;
+                } catch (restartErr) {
+                  const restartNotInstalled = Boolean(
+                    (restartErr as { notInstalled?: boolean }).notInstalled
+                  );
+                  res.writeHead(restartNotInstalled ? 503 : 502, {
+                    "Content-Type": "application/json",
+                  });
+                  res.end(
+                    JSON.stringify({
+                      ok: false,
+                      ...(restartNotInstalled ? { notInstalled: true } : { restarted: true, code: "SINGER_RESTART_FAILED" }),
+                      error: restartNotInstalled
+                        ? restartErr instanceof Error
+                          ? restartErr.message
+                          : String(restartErr)
+                        : HUD_SINGER_RESTART_FAILED,
+                    })
+                  );
+                  return;
+                }
+              }
+
+              if (decision.shouldRestart) {
+                void killCurrentAndForget(`${decision.reason}_final`);
+                res.writeHead(502, { "Content-Type": "application/json" });
+                res.end(
+                  JSON.stringify({
+                    ok: false,
+                    restarted: true,
+                    code: decision.reason === "timeout" ? "SINGER_TIMEOUT" : "SINGER_RESTART_FAILED",
+                    error: HUD_SINGER_RESTART_FAILED,
+                  })
+                );
+                return;
+              }
+
+              res.writeHead(502, { "Content-Type": "application/json" });
+              res.end(
+                JSON.stringify({
+                  ok: false,
+                  ...(restarted ? { restarted: true } : {}),
+                  error: restarted
+                    ? HUD_SINGER_RESTART_FAILED
+                    : err instanceof Error
+                      ? err.message
+                      : String(err),
+                })
+              );
               return;
             }
-
-            const wavBuf = Buffer.from(await upstream.arrayBuffer());
-            const renderMs = Number(upstream.headers.get("x-render-ms") ?? "0") || 0;
-            const device = upstream.headers.get("x-device") ?? "cpu";
-            const durationSec =
-              Number(upstream.headers.get("x-duration-sec") ?? "0") ||
-              (240 / data.bpm) * data.bars;
-
-            const saved = saveSungWavAndUpdateManifest(wavBuf);
-            const entry: SingCacheEntry = {
-              wavBuf,
-              sampleToken: saved.sampleToken,
-              trackName: saved.trackName,
-              index: saved.index,
-              filename: saved.filename,
-              manifestUrl: saved.manifestUrl,
-              durationSec,
-              bars: data.bars,
-              device,
-              renderMs,
-            };
-            wavCache.set(data.cacheKey, entry);
-
-            res.writeHead(200, { "Content-Type": "application/json" });
-            res.end(
-              JSON.stringify({
-                ok: true,
-                sampleToken: entry.sampleToken,
-                trackName: entry.trackName,
-                index: entry.index,
-                filename: entry.filename,
-                manifestUrl: entry.manifestUrl,
-                durationSec: entry.durationSec,
-                bars: entry.bars,
-                device: entry.device,
-                renderMs: entry.renderMs,
-                cached: false,
-              })
-            );
-          } catch (err) {
-            const notInstalled = Boolean((err as { notInstalled?: boolean }).notInstalled);
-            res.writeHead(notInstalled ? 503 : 502, { "Content-Type": "application/json" });
-            res.end(
-              JSON.stringify({
-                ok: false,
-                ...(notInstalled ? { notInstalled: true } : {}),
-                error: err instanceof Error ? err.message : String(err),
-              })
-            );
           }
         });
       });
