@@ -1,11 +1,9 @@
 import * as THREE from "three";
 import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
-import { EffectComposer } from "three/examples/jsm/postprocessing/EffectComposer.js";
-import { OutputPass } from "three/examples/jsm/postprocessing/OutputPass.js";
-import { RenderPass } from "three/examples/jsm/postprocessing/RenderPass.js";
 import { UnrealBloomPass } from "three/examples/jsm/postprocessing/UnrealBloomPass.js";
 import type { AudioMeterSnapshot } from "../audio/engine";
 import type { SceneArchetype, VisualConfig } from "../types/session";
+import { AaPipeline } from "./aaPipeline";
 import {
   QualityController,
   loadVisualQualityMode,
@@ -98,7 +96,7 @@ const MAX_PARTICLES = 650;
 
 export function createStageController(): StageController {
   let renderer: THREE.WebGLRenderer | null = null;
-  let composer: EffectComposer | null = null;
+  let pipeline: AaPipeline | null = null;
   let bloomPass: UnrealBloomPass | null = null;
   let pmremGenerator: THREE.PMREMGenerator | null = null;
   let envRenderTarget: THREE.WebGLRenderTarget | null = null;
@@ -262,22 +260,15 @@ export function createStageController(): StageController {
     if (!force && lastAppliedTier === cfg.tier) return;
     lastAppliedTier = cfg.tier;
 
-    if (renderer) {
-      const dpr = Math.min(window.devicePixelRatio || 1, cfg.maxPixelRatio);
-      renderer.setPixelRatio(dpr);
-      const w = window.innerWidth;
-      const h = window.innerHeight;
-      renderer.setSize(w, h, false);
-      if (composer) {
-        composer.setPixelRatio(dpr);
-        composer.setSize(w, h);
-      }
-      if (bloomPass && cfg.useBloom) {
-        const bw = Math.max(64, Math.floor(w * cfg.bloomScale));
-        const bh = Math.max(64, Math.floor(h * cfg.bloomScale));
-        bloomPass.resolution.set(bw, bh);
-        bloomPass.setSize(bw, bh);
-      }
+    if (renderer && pipeline) {
+      // innerWidth/innerHeight are rounded, which costs a pixel (and blurs) under OS display scaling
+      const rect = renderer.domElement.getBoundingClientRect();
+      pipeline.configure(
+        cfg,
+        rect.width || window.innerWidth,
+        rect.height || window.innerHeight,
+        window.devicePixelRatio
+      );
     }
 
     if (scene) {
@@ -824,32 +815,29 @@ export function createStageController(): StageController {
     if (!document.hidden) {
       // Reset frame delta tracking on tab focus so QualityController never sees a false spike
       lastFrameMs = performance.now();
+      pipeline?.clearTimingHistory();
       applyQualityTier(true);
     }
   }
 
   function renderFrame(useLightweight: boolean): void {
-    if (!renderer || !scene || !camera) return;
-    const cfg = quality.getTierConfig();
-
-    if (useLightweight || !cfg.useBloom || !composer) {
-      // Skip EffectComposer / bloom and volumetric layers when lightweight
-      if (useLightweight) {
-        if (volumetricFogMesh) volumetricFogMesh.visible = false;
-        for (const b of volumetricBeams) b.pivot.visible = false;
-      }
-      renderer.render(scene, camera);
-      if (useLightweight) {
-        // Restore visibility according to active tier for next visible frame
-        if (volumetricFogMesh) volumetricFogMesh.visible = cfg.useVolumetricFogLayer;
-        volumetricBeams.forEach((entry, idx) => {
-          entry.pivot.visible =
-            cfg.useVolumetricShafts && idx < cfg.volumetricShaftCount;
-        });
-      }
-    } else {
-      composer.render();
+    if (!pipeline) return;
+    if (!useLightweight) {
+      pipeline.render();
+      return;
     }
+
+    // Skip bloom and volumetric layers when lightweight
+    const cfg = quality.getTierConfig();
+    if (volumetricFogMesh) volumetricFogMesh.visible = false;
+    for (const b of volumetricBeams) b.pivot.visible = false;
+    pipeline.render({ skipBloom: true });
+    // Restore visibility according to active tier for next visible frame
+    if (volumetricFogMesh) volumetricFogMesh.visible = cfg.useVolumetricFogLayer;
+    volumetricBeams.forEach((entry, idx) => {
+      entry.pivot.visible =
+        cfg.useVolumetricShafts && idx < cfg.volumetricShaftCount;
+    });
   }
 
   function animate(nowMs: number): void {
@@ -873,6 +861,7 @@ export function createStageController(): StageController {
         if (tierChanged) {
           applyQualityTier();
         }
+        pipeline?.recordFrame(dtMs);
       }
       lastFrameMs = nowMs;
     }
@@ -1216,14 +1205,11 @@ export function createStageController(): StageController {
 
       renderer = new THREE.WebGLRenderer({
         canvas,
-        antialias: true,
+        // AaPipeline anti-aliases offscreen; the canvas only receives a fullscreen quad
+        antialias: false,
         preserveDrawingBuffer: true,
         powerPreference: "high-performance",
       });
-      renderer.setPixelRatio(
-        Math.min(window.devicePixelRatio || 1, quality.getTierConfig().maxPixelRatio)
-      );
-      renderer.setSize(window.innerWidth, window.innerHeight, false);
       renderer.toneMapping = THREE.ACESFilmicToneMapping;
       renderer.toneMappingExposure = 0.85;
 
@@ -1235,23 +1221,22 @@ export function createStageController(): StageController {
           typographyRig.setData(pendingTypography);
         }
 
-        // ACESFilmicToneMapping + UnrealBloomPass + OutputPass for crisp Beat Saber neon contrast
-        composer = new EffectComposer(renderer);
-        composer.addPass(new RenderPass(scene, camera));
+        // MSAA scene + UnrealBloomPass + ACES OutputPass + FXAA for crisp Beat Saber neon contrast
+        pipeline = new AaPipeline(renderer, scene, camera);
         bloomPass = new UnrealBloomPass(
           new THREE.Vector2(window.innerWidth, window.innerHeight),
           0.28,
           0.32,
           0.75
         );
-        composer.addPass(bloomPass);
-        composer.addPass(new OutputPass());
+        pipeline.setBloomPass(bloomPass);
         applyQualityTier(true);
       }
 
       (window as unknown as Record<string, unknown>).__discoStage = {
         setQuality: setQualityMode,
         getStats: getQualityStats,
+        getRenderStats: () => pipeline?.getStats() ?? null,
       };
 
       window.addEventListener("resize", handleResize);
@@ -1309,8 +1294,8 @@ export function createStageController(): StageController {
       activeCustom = null;
       typographyRig?.dispose();
       typographyRig = null;
-      composer?.dispose();
-      composer = null;
+      pipeline?.dispose();
+      pipeline = null;
       bloomPass = null;
       envRenderTarget?.dispose();
       envRenderTarget = null;
