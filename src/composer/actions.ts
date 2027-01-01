@@ -704,6 +704,14 @@ export interface SingAction {
   bars?: number;
 }
 
+export type SectionActionOp = "save" | "new" | "goto" | "rename" | "delete";
+
+export interface SectionAction {
+  action: "section";
+  op: SectionActionOp;
+  name?: string;
+}
+
 export type ComposerAction =
   | { action: "set_style"; style: string; bpm?: number; key?: string }
   | { action: "set_progression"; chords: string[]; bars?: number }
@@ -715,6 +723,7 @@ export type ComposerAction =
   | { action: "set_visuals"; archetype?: SceneArchetype; palette?: [string, string, string]; intensity?: number; bloom?: number; cameraSpeed?: number }
   | { action: "transcribe_hum"; track?: string; notes: string[]; patch?: string }
   | SingAction
+  | SectionAction
   | { action: "fallback_full_code"; reason?: string };
 
 export type StudioAction = ComposerAction;
@@ -749,6 +758,36 @@ export function extractSingActions(rawActions: unknown[]): SingAction[] {
   const out: SingAction[] = [];
   for (const item of rawActions) {
     const parsed = parseSingAction(item);
+    if (parsed) out.push(parsed);
+  }
+  return out;
+}
+
+const VALID_SECTION_OPS = new Set<SectionActionOp>(["save", "new", "goto", "rename", "delete"]);
+
+/**
+ * Parses and validates a raw "section" action object:
+ * { action: "section", op: "save" | "new" | "goto" | "rename" | "delete", name?: string }
+ */
+export function parseSectionAction(raw: unknown): SectionAction | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  if (obj.action !== "section") return null;
+  if (typeof obj.op !== "string") return null;
+  const op = obj.op.trim().toLowerCase() as SectionActionOp;
+  if (!VALID_SECTION_OPS.has(op)) return null;
+  const rawName = typeof obj.name === "string" ? obj.name.trim() : "";
+  if ((op === "goto" || op === "rename") && !rawName) return null;
+  return rawName ? { action: "section", op, name: rawName } : { action: "section", op };
+}
+
+/**
+ * Extracts validated SectionAction items from a raw action array.
+ */
+export function extractSectionActions(rawActions: unknown[]): SectionAction[] {
+  const out: SectionAction[] = [];
+  for (const item of rawActions) {
+    const parsed = parseSectionAction(item);
     if (parsed) out.push(parsed);
   }
   return out;
@@ -859,6 +898,16 @@ export function applyComposerActions(
         }
         break;
       }
+      case "section": {
+        // Handled by the studio sections controller
+        const parsedSec = parseSectionAction(act);
+        if (parsedSec) {
+          intentParts.push(
+            parsedSec.name ? `section ${parsedSec.op}: ${parsedSec.name}` : `section ${parsedSec.op}`
+          );
+        }
+        break;
+      }
     }
   }
 
@@ -958,4 +1007,4 @@ function buildInstrumentPattern(
 
 // ─── COMPACT_ACTION_SYSTEM_PROMPT ─────────────────────────────────────────────
 
-export const COMPACT_ACTION_SYSTEM_PROMPT = "Live music studio JSON controller. Return ONLY: {\"actions\":[...],\"summary\":\"short\"}\nActions: set_style(style,bpm?,key?), set_progression(chords[],bars?), set_instrument(track,patch,effects?[]), add_track(track,patch?,pattern?,effects?[]), remove_track(track), set_tempo(bpm?,delta?), set_key(key), set_visuals(archetype?,palette?,intensity?,bloom?,cameraSpeed?), transcribe_hum(track?,notes[],patch?), sing(lyrics,voice?,bars?), fallback_full_code(reason?)\nSing: for sung English lyrics emit sing(lyrics,voice?,bars?), default voice \"female\".\nPatches: sawtooth triangle square sine supersaw organ rhodes piano guitar bass pad sax tambourine shaker\nEffects: leslie phaser reverb delay lpf swing distortion\nArchetypes: disco_ball neon_tunnel liquid_horizon cosmic_nebula wireframe_grid velvet_lounge\nUse fallback_full_code ONLY for custom 3D Three.js, multi-section songs, or syntax actions cannot express.\nDrums: pattern s(\"bd*4\") kick, s(\"~ sd ~ sd\") snare, s(\"hh*8\") hats, s(\"~ cp ~ cp\") clap; use 808oh not oh, rs not rim.\nMelodic: note(\"b4 d5 f#5\").s(\"sawtooth\") (never put pitches in s()).\nEx: {\"actions\":[{\"action\":\"add_track\",\"track\":\"tambourine\",\"patch\":\"tambourine\",\"effects\":[\"swing\"]}],\"summary\":\"Added tambourine\"}";
+export const COMPACT_ACTION_SYSTEM_PROMPT = "Live music studio JSON controller. Return ONLY: {\"actions\":[...],\"summary\":\"short\"}\nActions: set_style(style,bpm?,key?), set_progression(chords[],bars?), set_instrument(track,patch,effects?[]), add_track(track,patch?,pattern?,effects?[]), remove_track(track), set_tempo(bpm?,delta?), set_key(key), set_visuals(archetype?,palette?,intensity?,bloom?,cameraSpeed?), transcribe_hum(track?,notes[],patch?), sing(lyrics,voice?,bars?), section(op,name?), fallback_full_code(reason?)\nSection: op save|new|goto|rename|delete, name?.\nSing: sung English lyrics -> sing(lyrics,voice?,bars?), default \"female\".\nPatches: sawtooth triangle square sine supersaw organ rhodes piano guitar bass pad sax tambourine shaker\nEffects: leslie phaser reverb delay lpf swing distortion\nArchetypes: disco_ball neon_tunnel liquid_horizon cosmic_nebula wireframe_grid velvet_lounge\nUse fallback_full_code ONLY for custom 3D Three.js, multi-section songs, or syntax actions cannot express.\nDrums: s(\"bd*4\") kick, s(\"~ sd ~ sd\") snare, s(\"hh*8\") hats, s(\"~ cp ~ cp\") clap; 808oh not oh, rs not rim.\nMelodic: note(\"b4 d5 f#5\").s(\"sawtooth\") (never pitches in s()).\nEx: {\"actions\":[{\"action\":\"add_track\",\"track\":\"tambourine\",\"patch\":\"tambourine\",\"effects\":[\"swing\"]}],\"summary\":\"Added tambourine\"}";
