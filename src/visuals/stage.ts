@@ -3,9 +3,10 @@ import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment
 import { EffectComposer } from "three/examples/jsm/postprocessing/EffectComposer.js";
 import { OutputPass } from "three/examples/jsm/postprocessing/OutputPass.js";
 import { RenderPass } from "three/examples/jsm/postprocessing/RenderPass.js";
-import { UnrealBloomPass } from "three/examples/jsm/postprocessing/UnrealBloomPass.js";
 import type { AudioMeterSnapshot } from "../audio/engine";
 import type { SceneArchetype, VisualConfig } from "../types/session";
+import { ParticleSystem } from "./particles";
+import { PostFxStack } from "./postFx";
 import {
   QualityController,
   loadVisualQualityMode,
@@ -94,12 +95,11 @@ const BEAT_SABER_DEFAULT_PALETTE: [string, string, string] = [
   "#7b2dff",
 ];
 
-const MAX_PARTICLES = 650;
-
 export function createStageController(): StageController {
   let renderer: THREE.WebGLRenderer | null = null;
   let composer: EffectComposer | null = null;
-  let bloomPass: UnrealBloomPass | null = null;
+  let outputPass: OutputPass | null = null;
+  let postFx: PostFxStack | null = null;
   let pmremGenerator: THREE.PMREMGenerator | null = null;
   let envRenderTarget: THREE.WebGLRenderTarget | null = null;
   let typographyRig: WorldTypographyRig | null = null;
@@ -197,8 +197,7 @@ export function createStageController(): StageController {
   let loungeGroup: THREE.Group | null = null;
   let loungeOrbs: THREE.Mesh[] = [];
 
-  let particles: THREE.Points | null = null;
-  let particleGeo: THREE.BufferGeometry | null = null;
+  let particles: ParticleSystem | null = null;
 
   const disposableGeos: THREE.BufferGeometry[] = [];
   const disposableMats: THREE.Material[] = [];
@@ -272,11 +271,12 @@ export function createStageController(): StageController {
         composer.setPixelRatio(dpr);
         composer.setSize(w, h);
       }
-      if (bloomPass && cfg.useBloom) {
+      postFx?.applyTier(cfg.tier, w / h);
+      if (postFx && cfg.useBloom) {
         const bw = Math.max(64, Math.floor(w * cfg.bloomScale));
         const bh = Math.max(64, Math.floor(h * cfg.bloomScale));
-        bloomPass.resolution.set(bw, bh);
-        bloomPass.setSize(bw, bh);
+        postFx.bloomPass.resolution.set(bw, bh);
+        postFx.bloomPass.setSize(bw, bh);
       }
     }
 
@@ -298,9 +298,7 @@ export function createStageController(): StageController {
         cfg.useVolumetricShafts && idx < cfg.volumetricShaftCount;
     });
 
-    if (particleGeo) {
-      particleGeo.setDrawRange(0, Math.min(MAX_PARTICLES, cfg.particleCount));
-    }
+    particles?.setCount(cfg.particleCount);
   }
 
   function setArchetypeVisibility(archetype: SceneArchetype): void {
@@ -713,30 +711,9 @@ export function createStageController(): StageController {
     }
     archetypeRoot.add(loungeGroup);
 
-    // GLOBAL NEON SPARK PARTICLES (drawRange scaled by quality tier)
-    particleGeo = trackGeo(new THREE.BufferGeometry());
-    const positions = new Float32Array(MAX_PARTICLES * 3);
-    for (let i = 0; i < MAX_PARTICLES; i++) {
-      const r = 6 + Math.random() * 28;
-      const theta = Math.random() * Math.PI * 2;
-      const phi = Math.acos(2 * Math.random() - 1);
-      positions[i * 3] = r * Math.sin(phi) * Math.cos(theta);
-      positions[i * 3 + 1] = Math.abs(r * Math.cos(phi) * 0.55) - 1.5;
-      positions[i * 3 + 2] = r * Math.sin(phi) * Math.sin(theta) - 10;
-    }
-    particleGeo.setAttribute("position", new THREE.BufferAttribute(positions, 3));
-    const pMat = trackMat(
-      new THREE.PointsMaterial({
-        color: c1,
-        size: 0.13,
-        transparent: true,
-        opacity: 0.82,
-        blending: THREE.AdditiveBlending,
-        depthWrite: false,
-      })
-    );
-    particles = new THREE.Points(particleGeo, pMat);
-    envRoot.add(particles);
+    // GLOBAL SOFT-GLOW PARTICLES (count scaled by quality tier)
+    particles = new ParticleSystem();
+    envRoot.add(particles.points);
 
     setArchetypeVisibility(targetConfig.archetype);
     applyQualityTier(true);
@@ -905,19 +882,13 @@ export function createStageController(): StageController {
       0.94,
       0.85 + kick * 0.05 * intensity + combinedPulse * 0.04
     );
-    if (bloomPass) {
-      const bloomFactor = Math.min(1.25, Math.max(0.2, currentBloom));
-      bloomPass.strength = Math.min(
-        0.48,
-        0.28 +
-          Math.max(0, bloomFactor - 0.5) * 0.06 +
-          energy * 0.05 +
-          kick * 0.08 +
-          combinedPulse * 0.06
-      );
-      bloomPass.threshold = 0.75;
-      bloomPass.radius = 0.32;
-    }
+    postFx?.update(t, renderer.toneMappingExposure, {
+      bloom: currentBloom,
+      energy,
+      low,
+      kick,
+      pulse: combinedPulse,
+    });
 
     const targetFog = Math.min(0.018, Math.max(0.011, targetConfig.fogDensity || 0.014));
     if (scene.fog instanceof THREE.FogExp2) {
@@ -1074,16 +1045,17 @@ export function createStageController(): StageController {
       }
     }
 
-    if (particles) {
-      particles.rotation.y = t * (0.05 + energy * 0.16);
-      particles.rotation.x = Math.sin(t * 0.12) * 0.12;
-      const pMat = particles.material as THREE.PointsMaterial;
-      pMat.color.copy(c1);
-      pMat.size =
-        (targetConfig.archetype === "cosmic_nebula" ? 0.22 : 0.13) +
-        high * 0.14 +
-        transitionPulse * 0.12;
-    }
+    particles?.update({
+      time: t,
+      energy,
+      high,
+      kick,
+      pulse: combinedPulse,
+      intensity,
+      fogDensity: scene.fog instanceof THREE.FogExp2 ? scene.fog.density : targetFog,
+      sizeScale: targetConfig.archetype === "cosmic_nebula" ? 1.6 : 1,
+      colors: [c0, c1, c2],
+    });
 
     // If a live-generated custom Three.js centerpiece is active, run it cleanly layered inside the Beat Saber world
     if (activeCustom && targetConfig.archetype === "custom_live") {
@@ -1235,17 +1207,14 @@ export function createStageController(): StageController {
           typographyRig.setData(pendingTypography);
         }
 
-        // ACESFilmicToneMapping + UnrealBloomPass + OutputPass for crisp Beat Saber neon contrast
+        // Linear HDR chain: scene -> bloom -> CinematicPostPass -> OutputPass (ACES + sRGB)
         composer = new EffectComposer(renderer);
         composer.addPass(new RenderPass(scene, camera));
-        bloomPass = new UnrealBloomPass(
-          new THREE.Vector2(window.innerWidth, window.innerHeight),
-          0.28,
-          0.32,
-          0.75
-        );
-        composer.addPass(bloomPass);
-        composer.addPass(new OutputPass());
+        postFx = new PostFxStack(window.innerWidth, window.innerHeight);
+        composer.addPass(postFx.bloomPass);
+        composer.addPass(postFx.cinematicPass);
+        outputPass = new OutputPass();
+        composer.addPass(outputPass);
         applyQualityTier(true);
       }
 
@@ -1311,7 +1280,12 @@ export function createStageController(): StageController {
       typographyRig = null;
       composer?.dispose();
       composer = null;
-      bloomPass = null;
+      postFx?.dispose();
+      postFx = null;
+      outputPass?.dispose();
+      outputPass = null;
+      particles?.dispose();
+      particles = null;
       envRenderTarget?.dispose();
       envRenderTarget = null;
       pmremGenerator?.dispose();
