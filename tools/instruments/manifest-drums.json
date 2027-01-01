@@ -1,0 +1,50 @@
+{
+  "family": "drums",
+  "libraries": [
+    {
+      "name": "Salamander Drumkit (Alexander Holm)",
+      "license": "CC-BY-SA-3.0",
+      "sourceUrl": "https://github.com/atsushieno/aap-sfz-salamander-drumkit/tree/f0982505bbb306490f5f05982c2f7584d2ab1965",
+      "sizeBytes": 8787370,
+      "instruments": ["acoustic_bd", "acoustic_sd", "acoustic_hh", "acoustic_oh", "acoustic_rs", "acoustic_cr", "acoustic_rd", "acoustic_lt", "acoustic_mt", "acoustic_ht", "acoustic_perc"]
+    },
+    {
+      "name": "Body Percussion (sfzinstruments)",
+      "license": "CC0-1.0",
+      "sourceUrl": "https://github.com/sfzinstruments/body_percussion/tree/4ac9d8966679c648b62fa10a188179e186b97f24",
+      "sizeBytes": 480772,
+      "instruments": ["acoustic_cp", "lofi_cp"]
+    },
+    {
+      "name": "Roland TR-808 Sample Set 1.0.0 (Michael Fischer, 1994)",
+      "license": "CC0-1.0",
+      "sourceUrl": "https://github.com/tidalcycles/sounds-tr808-fischer/tree/85fbecf1bec32553395625ea659e2a56dfd7c0e1",
+      "sizeBytes": 1650775,
+      "instruments": ["kit808_bd", "kit808_sd", "kit808_hh", "kit808_oh", "kit808_cp", "kit808_rs", "kit808_cr", "kit808_lt", "kit808_mt", "kit808_ht", "kit808_perc"]
+    },
+    {
+      "name": "MckSamplePacks TR8 (808/909/707/727 voices recorded from a Roland TR-8)",
+      "license": "CC0-1.0",
+      "sourceUrl": "https://github.com/MckAudio/MckSamplePacks/tree/5db40e8fe26785c256845a5bb38921b2654a887f",
+      "sizeBytes": 795269,
+      "instruments": ["kit808_hh", "kit808_cp", "kit808_rs", "kit909_bd", "kit909_sd", "kit909_hh", "kit909_oh", "kit909_cp", "kit909_rs", "kit909_cr", "kit909_rd", "kit909_lt", "kit909_mt", "kit909_ht", "kit909_perc"]
+    },
+    {
+      "name": "Big Rusty Drums (Karoryfer Samples)",
+      "license": "CC0-1.0",
+      "sourceUrl": "https://github.com/sfzinstruments/karoryfer.big-rusty-drums/tree/f07ce00df34a46b6b08375be56fe116cf15782bc",
+      "sizeBytes": 7746903,
+      "instruments": ["jazz_bd", "jazz_sd", "jazz_hh", "jazz_oh", "jazz_rs", "jazz_cr", "jazz_rd", "jazz_lt", "jazz_mt", "jazz_ht", "jazz_perc", "jazz_swirl"]
+    },
+    {
+      "name": "Virtuosity Drums (Versilian Studios & Karoryfer Samples)",
+      "license": "CC0-1.0",
+      "sourceUrl": "https://github.com/sfzinstruments/virtuosity_drums/tree/9f04cf9a734527edfbb0a4eee1f674e45bbf71bc",
+      "sizeBytes": 2671032,
+      "instruments": ["lofi_bd", "lofi_sd", "lofi_hh", "lofi_oh", "lofi_rs", "lofi_cr", "lofi_rd", "lofi_lt", "lofi_ht", "lofi_perc"]
+    }
+  ],
+  "totalSizeBytes": 22132121,
+  "sampleCount": 524,
+  "bankCount": 58
+}
