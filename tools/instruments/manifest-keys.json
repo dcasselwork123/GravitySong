@@ -1,0 +1,98 @@
+{
+    "family":  "keys",
+    "libraries":  [
+                      {
+                          "name":  "Salamander Grand Piano V3 (Alexander Holm, Yamaha C5)",
+                          "license":  "CC-BY-3.0",
+                          "sourceUrl":  "https://github.com/sfzinstruments/SalamanderGrandPiano",
+                          "sizeBytes":  15342491,
+                          "instruments":  [
+                                              "grand_piano",
+                                              "grand_piano_soft",
+                                              "grand_piano_hard"
+                                          ]
+                      },
+                      {
+                          "name":  "VCSL - Versilian Community Sample Library (Knight upright, harpsichords, pipe organs)",
+                          "license":  "CC0-1.0",
+                          "sourceUrl":  "https://github.com/sgossner/VCSL",
+                          "sizeBytes":  27744185,
+                          "instruments":  [
+                                              "upright_piano",
+                                              "harpsichord",
+                                              "harpsichord_lute",
+                                              "pipe_organ",
+                                              "pipe_organ_quiet",
+                                              "pipe_organ_pedal",
+                                              "chamber_organ"
+                                          ]
+                      },
+                      {
+                          "name":  "FreePats Upright Piano KW (Kawai upright, soft layer)",
+                          "license":  "CC0-1.0",
+                          "sourceUrl":  "https://github.com/freepats/upright-piano-KW",
+                          "sizeBytes":  1290975,
+                          "instruments":  [
+                                              "felt_piano"
+                                          ]
+                      },
+                      {
+                          "name":  "jRhodes3d (Jeff Learman, 1977 Rhodes Mark I Stage 73)",
+                          "license":  "CC-BY-4.0",
+                          "sourceUrl":  "https://github.com/sfzinstruments/jlearman.jRhodes3d",
+                          "sizeBytes":  8977209,
+                          "instruments":  [
+                                              "rhodes",
+                                              "rhodes_soft",
+                                              "rhodes_hard",
+                                              "rhodes_tremolo"
+                                          ]
+                      },
+                      {
+                          "name":  "Greg Sullivan E-Pianos (Wurlitzer EP200, Hohner Pianet T, Yamaha CP80)",
+                          "license":  "CC-BY-3.0",
+                          "sourceUrl":  "https://github.com/sfzinstruments/GregSullivan.E-Pianos",
+                          "sizeBytes":  3653021,
+                          "instruments":  [
+                                              "wurlitzer",
+                                              "wurlitzer_soft",
+                                              "wurlitzer_hard",
+                                              "pianet",
+                                              "cp80"
+                                          ]
+                      },
+                      {
+                          "name":  "A Sampled Celesta (Neil Bickford)",
+                          "license":  "CC0-1.0",
+                          "sourceUrl":  "https://gitlab.com/echoparallax/a-sampled-celesta",
+                          "sizeBytes":  4985896,
+                          "instruments":  [
+                                              "celesta"
+                                          ]
+                      },
+                      {
+                          "name":  "Musyng Kite soundfont via midi-js-soundfonts",
+                          "license":  "CC-BY-SA-3.0",
+                          "sourceUrl":  "https://github.com/gleitz/midi-js-soundfonts/tree/gh-pages/MusyngKite",
+                          "sizeBytes":  4456019,
+                          "instruments":  [
+                                              "hammond_organ",
+                                              "hammond_percussive",
+                                              "clavinet",
+                                              "music_box"
+                                          ]
+                      },
+                      {
+                          "name":  "FatBoy soundfont via midi-js-soundfonts",
+                          "license":  "CC-BY-SA-3.0",
+                          "sourceUrl":  "https://github.com/gleitz/midi-js-soundfonts/tree/gh-pages/FatBoy",
+                          "sizeBytes":  2027908,
+                          "instruments":  [
+                                              "hammond_full"
+                                          ]
+                      }
+                  ],
+    "totalSizeBytes":  68477704,
+    "sampleCount":  593,
+    "bankCount":  26
+}
