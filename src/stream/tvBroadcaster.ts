@@ -1,4 +1,10 @@
 import type { AudioMeterSnapshot } from "../audio/engine";
+import type {
+  CommandAck,
+  CommandAckStatus,
+  HudMirrorEvent,
+  StudioTelemetryEvent,
+} from "../remote/protocol";
 import type { RemoteSectionsPayload } from "../state/sections";
 import type { SessionState, StreamEvent } from "../types/session";
 
@@ -6,9 +12,108 @@ export type TvOverlayMode = "stream" | "code" | "cinema";
 
 export interface RemoteCommand {
   cmd: string;
-  value?: string | number | Record<string, unknown>;
+  value?: unknown;
   bars?: number;
   countInBars?: number;
+  cmdId?: string;
+  clientId?: string;
+  sentAt?: number;
+}
+
+export interface CommandAckInput {
+  cmdId: string;
+  clientId?: string;
+  cmd?: string;
+  status: CommandAckStatus;
+  message?: string;
+  data?: Record<string, unknown>;
+}
+
+export interface TelemetryInput {
+  beatIndex: number;
+  isPlaying: boolean;
+  rms: number;
+  bass: number;
+  mid: number;
+  high: number;
+  bpm: number;
+}
+
+export interface CommandDeduplicator {
+  has(cmdId: string): boolean;
+  get(cmdId: string): CommandAck | undefined;
+  recordReceived(cmdId: string, clientId?: string, cmd?: string): { duplicate: boolean; cachedAck?: CommandAck };
+  updateAck(ack: CommandAck): void;
+  size(): number;
+  clear(): void;
+}
+
+const DEFAULT_CMD_DEDUP_LIMIT = 250;
+const TELEMETRY_THROTTLE_MS = 100;
+
+export function createCommandDeduplicator(maxSize = DEFAULT_CMD_DEDUP_LIMIT): CommandDeduplicator {
+  const limit = Math.max(1, Math.floor(maxSize));
+  const cache = new Map<string, CommandAck>();
+
+  function touch(cmdId: string, ack: CommandAck): void {
+    if (cache.has(cmdId)) {
+      cache.delete(cmdId);
+    }
+    cache.set(cmdId, ack);
+    while (cache.size > limit) {
+      const oldest = cache.keys().next().value;
+      if (oldest === undefined) break;
+      cache.delete(oldest);
+    }
+  }
+
+  return {
+    has(cmdId: string): boolean {
+      return cache.has(cmdId);
+    },
+    get(cmdId: string): CommandAck | undefined {
+      const existing = cache.get(cmdId);
+      if (!existing) return undefined;
+      cache.delete(cmdId);
+      cache.set(cmdId, existing);
+      return existing;
+    },
+    recordReceived(cmdId: string, clientId?: string, cmd?: string) {
+      const existing = cache.get(cmdId);
+      if (existing) {
+        cache.delete(cmdId);
+        cache.set(cmdId, existing);
+        return { duplicate: true, cachedAck: existing };
+      }
+      const initial: CommandAck = {
+        type: "cmd-ack",
+        cmdId,
+        ...(clientId ? { clientId } : {}),
+        ...(cmd ? { cmd } : {}),
+        status: "received",
+        at: Date.now(),
+      };
+      touch(cmdId, initial);
+      return { duplicate: false };
+    },
+    updateAck(ack: CommandAck): void {
+      const existing = cache.get(ack.cmdId);
+      if (
+        existing &&
+        (existing.status === "ok" || existing.status === "error") &&
+        (ack.status === "received" || ack.status === "progress")
+      ) {
+        return;
+      }
+      touch(ack.cmdId, ack);
+    },
+    size(): number {
+      return cache.size;
+    },
+    clear(): void {
+      cache.clear();
+    },
+  };
 }
 
 export interface TvBroadcaster {
@@ -22,6 +127,9 @@ export interface TvBroadcaster {
   showToast(title: string, subtitle?: string, accent?: string): void;
   pushEvent(ev: StreamEvent): void;
   broadcastRemoteState(extra?: Record<string, unknown>): void;
+  sendCommandAck(ack: CommandAckInput): void;
+  broadcastHudStatus(message: string, level: "info" | "warn" | "error"): void;
+  broadcastTelemetry(telemetry: TelemetryInput): void;
   setPcMuted(muted: boolean): void;
   dispose(): void;
 }
@@ -79,6 +187,7 @@ export function createTvBroadcaster(opts: {
   getAudioStream: () => MediaStream | null;
   getAudioMeter?: () => AudioMeterSnapshot;
   getSectionsState?: () => RemoteSectionsPayload;
+  getExtraRemoteState?: () => Record<string, unknown>;
   onConnected?: () => void;
   onRemoteCommand?: (command: RemoteCommand) => void;
   onStatus?: (status: string) => void;
@@ -122,6 +231,9 @@ export function createTvBroadcaster(opts: {
   let overlayMode: TvOverlayMode = "stream";
   let lastStatsSummary = "Ready";
   const recentEvents: StreamEvent[] = [];
+  const cmdDedup = createCommandDeduplicator(DEFAULT_CMD_DEDUP_LIMIT);
+  let remoteActive = false;
+  let lastTelemetrySentMs = 0;
 
   // Hot-swap / action toast state
   let toastTitle = "";
@@ -147,6 +259,51 @@ export function createTvBroadcaster(opts: {
     toastExpiresMs = performance.now() + 2800;
   }
 
+  function sendCommandAck(ack: CommandAckInput): void {
+    const payload: CommandAck = {
+      type: "cmd-ack",
+      cmdId: ack.cmdId,
+      ...(ack.clientId ? { clientId: ack.clientId } : {}),
+      ...(ack.cmd ? { cmd: ack.cmd } : {}),
+      status: ack.status,
+      ...(ack.message !== undefined ? { message: ack.message } : {}),
+      ...(ack.data !== undefined ? { data: ack.data } : {}),
+      at: Date.now(),
+    };
+    cmdDedup.updateAck(payload);
+    void postSignal("remote", payload as unknown as Record<string, unknown>);
+  }
+
+  function broadcastHudStatus(message: string, level: "info" | "warn" | "error"): void {
+    if (!remoteActive && connectedListeners.size === 0) return;
+    const payload: HudMirrorEvent = {
+      type: "hud-status",
+      message,
+      level,
+      at: Date.now(),
+    };
+    void postSignal("remote", payload as unknown as Record<string, unknown>);
+  }
+
+  function broadcastTelemetry(telemetry: TelemetryInput): void {
+    if (!remoteActive && connectedListeners.size === 0) return;
+    const now = performance.now();
+    if (now - lastTelemetrySentMs < TELEMETRY_THROTTLE_MS) return;
+    lastTelemetrySentMs = now;
+    const payload: StudioTelemetryEvent = {
+      type: "studio-telemetry",
+      beatIndex: telemetry.beatIndex,
+      isPlaying: telemetry.isPlaying,
+      rms: telemetry.rms,
+      bass: telemetry.bass,
+      mid: telemetry.mid,
+      high: telemetry.high,
+      bpm: telemetry.bpm,
+      at: Date.now(),
+    };
+    void postSignal("remote", payload as unknown as Record<string, unknown>);
+  }
+
   function broadcastRemoteState(extra?: Record<string, unknown>): void {
     if (!currentSession) return;
     const meter = opts.getAudioMeter?.();
@@ -164,6 +321,7 @@ export function createTvBroadcaster(opts: {
       }
     }
     const sectionsPayload = opts.getSectionsState?.();
+    const extraState = opts.getExtraRemoteState?.();
     void postSignal("remote", {
       type: "studio-state",
       songTitle: currentSession.songTitle,
@@ -181,6 +339,7 @@ export function createTvBroadcaster(opts: {
       transcript: currentSession.lastSummary,
       pcMuted,
       ...(sectionsPayload ?? {}),
+      ...(extraState ?? {}),
       ...extra,
     });
   }
@@ -890,29 +1049,59 @@ export function createTvBroadcaster(opts: {
     if (document.hidden) startHiddenTimer();
 
     sse = new EventSource("/api/rtc/events?role=studio");
+    sse.onopen = () => {
+      broadcastRemoteState();
+    };
     sse.onmessage = (ev) => {
       try {
         const msg = JSON.parse(ev.data) as {
           type?: string;
           role?: string;
           cmd?: string;
-          value?: string | number;
+          value?: unknown;
           bars?: number;
           countInBars?: number;
+          cmdId?: string;
+          clientId?: string;
+          sentAt?: number;
+          remoteCount?: number;
           sdp?: RTCSessionDescriptionInit;
           candidate?: RTCIceCandidateInit;
           listenerId?: string;
         };
-        if (msg.type === "tv-ready") {
+        if (msg.type === "connected") {
+          broadcastRemoteState();
+        } else if (msg.type === "tv-ready") {
           void createOfferForTv().catch(() => {});
         } else if (msg.type === "remote-joined") {
+          remoteActive = true;
           broadcastRemoteState();
-        } else if (msg.type === "tv-cmd" && msg.cmd) {
+        } else if (msg.type === "remote-left" && typeof msg.remoteCount === "number") {
+          remoteActive = msg.remoteCount > 0 || connectedListeners.size > 0;
+        } else if ((msg.type === "tv-cmd" || msg.type === "remote-cmd") && msg.cmd) {
+          if (msg.type === "remote-cmd") {
+            remoteActive = true;
+          }
+          const cmdId = typeof msg.cmdId === "string" && msg.cmdId.trim() ? msg.cmdId : undefined;
+          const clientId = typeof msg.clientId === "string" && msg.clientId.trim() ? msg.clientId : undefined;
+          const sentAt = typeof msg.sentAt === "number" && Number.isFinite(msg.sentAt) ? msg.sentAt : undefined;
+          if (cmdId) {
+            const check = cmdDedup.recordReceived(cmdId, clientId, msg.cmd);
+            if (check.duplicate) {
+              if (check.cachedAck) {
+                void postSignal("remote", check.cachedAck as unknown as Record<string, unknown>);
+              }
+              return;
+            }
+          }
           opts.onRemoteCommand?.({
             cmd: msg.cmd,
             value: msg.value,
             bars: msg.bars,
             countInBars: msg.countInBars,
+            ...(cmdId ? { cmdId } : {}),
+            ...(clientId ? { clientId } : {}),
+            ...(sentAt !== undefined ? { sentAt } : {}),
           });
         } else if (msg.type === "answer" && msg.sdp && pc) {
           const peer = pc;
@@ -933,6 +1122,7 @@ export function createTvBroadcaster(opts: {
             pendingTvIce.push(msg.candidate);
           }
         } else if (msg.type === "phone-listen" && msg.listenerId) {
+          remoteActive = true;
           void createOfferForListener(msg.listenerId).catch(() => {});
         } else if (msg.type === "phone-answer" && msg.listenerId && msg.sdp) {
           const lp = listenerPeers.get(msg.listenerId);
@@ -1012,11 +1202,16 @@ export function createTvBroadcaster(opts: {
       if (recentEvents.length > 10) recentEvents.shift();
     },
     broadcastRemoteState,
+    sendCommandAck,
+    broadcastHudStatus,
+    broadcastTelemetry,
     setPcMuted(muted: boolean): void {
       pcMuted = muted;
     },
     dispose() {
       active = false;
+      remoteActive = false;
+      cmdDedup.clear();
       cancelAnimationFrame(rafId);
       if (statsTimer !== null) {
         window.clearInterval(statsTimer);
