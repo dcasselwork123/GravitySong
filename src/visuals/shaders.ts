@@ -1,4 +1,9 @@
 import * as THREE from "three";
+import {
+  ANALYTIC_GRID_GLSL,
+  MAX_ARCH_LIGHTS,
+  WAVE_GRID_CELLS_PER_UNIT,
+} from "./reflectiveFloor";
 
 /**
  * Shared GLSL hash + 2D value noise + domain-warped hydraulic erosion fBM snippet.
@@ -306,8 +311,69 @@ export function createErosionTerrainMaterial(
 }
 
 /**
- * 3. Reflective Neon Energy Wave Surface Shader
- * Multi-directional traveling waves + radial beat-pulse shockwaves + perspective neon grid + Fresnel
+ * Gerstner wave field shared by both wave shader stages, so per-pixel normals match the displaced mesh.
+ */
+const WAVE_FIELD_GLSL = /* glsl */ `
+uniform float uTime;
+uniform float uLow;
+uniform float uEnergy;
+uniform float uKick;
+uniform float uBeatPhase;
+uniform float uPulse;
+
+void gerstner(vec2 p, vec2 dir, float k, float speed, float a, float steep,
+              inout vec3 disp, inout vec2 slope, inout float pinch) {
+  float th = k * dot(dir, p) + speed * uTime;
+  float s = sin(th);
+  float c = cos(th);
+  disp += vec3(steep * a * dir.x * c, a * s, steep * a * dir.y * c);
+  slope += dir * (a * k * c);
+  pinch += steep * a * k * s;
+}
+
+// Displacement at rest position p, with its analytic surface slope and beat ripple strength.
+vec3 waveField(vec2 p, out vec2 slope, out float pinch, out float shock) {
+  vec3 disp = vec3(0.0);
+  slope = vec2(0.0);
+  pinch = 0.0;
+  gerstner(p, vec2(0.846, 0.534), 0.449, 2.1, 0.300, 0.75, disp, slope, pinch);
+  gerstner(p, vec2(0.526, -0.850), 0.494, 1.7, 0.300, 0.75, disp, slope, pinch);
+  gerstner(p, vec2(0.707, 0.707), 0.778, -2.8, 0.150, 0.60, disp, slope, pinch);
+  gerstner(p, vec2(0.0, 1.0), 0.650, 3.4, 0.105, 0.60, disp, slope, pinch);
+  gerstner(p, vec2(-0.898, 0.440), 1.050, 2.3, 0.055, 0.50, disp, slope, pinch);
+
+  // Calm under the runway deck so crests never break through it, swelling outside the rails
+  float e = clamp((abs(p.x) - 3.0) / 3.2, 0.0, 1.0);
+  float rail = e * e * (3.0 - 2.0 * e);
+  float dRail = 6.0 * e * (1.0 - e) / 3.2 * sign(p.x);
+
+  float drive = 0.28 + uLow * 0.75 + uEnergy * 0.42;
+  float amp = drive * mix(0.05, 1.25, rail);
+  slope = slope * amp + vec2(disp.y * drive * 1.20 * dRail, 0.0);
+  disp *= amp;
+  pinch *= amp;
+
+  // Beat ripple packet; its envelope reaches zero at the phase wrap so the ring never pops
+  float phase = fract(uBeatPhase);
+  float env = smoothstep(0.0, 0.10, phase) * (1.0 - smoothstep(0.70, 1.0, phase));
+  vec2 rel = p - vec2(0.0, -8.0);
+  float r = max(length(rel), 1e-3);
+  float d = r - (phase * 28.0 + 2.0);
+  float packet = exp(-0.13 * d * d);
+  float strength = env * (0.45 + uKick * 1.35 + uPulse * 0.9);
+  float shockMask = mix(0.04, 1.0, rail);
+  float ripple = 0.50 * strength * packet * cos(1.3 * d);
+  float dRipple = 0.50 * strength * packet * (-0.26 * d * cos(1.3 * d) - 1.3 * sin(1.3 * d));
+  disp.y += ripple * shockMask;
+  slope += (rel / r) * dRipple * shockMask + vec2(ripple * 0.96 * dRail, 0.0);
+  shock = strength * packet;
+  return disp;
+}
+`;
+
+/**
+ * 3. Liquid-Glass Neon Wave Surface
+ * Gerstner swell + analytic normals + Schlick sky/arch reflections + GGX glints + alias-free neon grid
  */
 export function createWaveShaderMaterial(
   colorA: THREE.Color,
@@ -329,110 +395,154 @@ export function createWaveShaderMaterial(
       uKick: { value: 0 },
       uBeatPhase: { value: 0 },
       uPulse: { value: 0 },
+      // Driven by updateWaveLighting() in reflectiveFloor.ts
+      uGridScroll: { value: 0 },
+      uKeyPos: { value: new THREE.Vector3(-9, 6.5, 4) },
+      uRimPos: { value: new THREE.Vector3(9, 6.5, 4) },
+      uArchLights: {
+        value: Array.from({ length: MAX_ARCH_LIGHTS }, () => new THREE.Vector4()),
+      },
     },
     vertexShader: /* glsl */ `
-      uniform float uTime;
-      uniform float uLow;
-      uniform float uEnergy;
-      uniform float uKick;
-      uniform float uBeatPhase;
-      uniform float uPulse;
-
       varying vec3 vWorldPos;
-      varying vec3 vNormalDir;
-      varying float vWaveH;
-      varying float vShock;
+      varying vec2 vRest;
 
-      float calcWave(vec2 p, out float shockOut) {
-        // Multi-directional traveling waves
-        float w1 = sin(p.x * 0.38 + p.y * 0.24 + uTime * 2.1);
-        float w2 = cos(p.x * 0.26 - p.y * 0.42 + uTime * 1.7);
-        float w3 = sin((p.x + p.y) * 0.55 - uTime * 2.8) * 0.5;
-        float w4 = cos(p.y * 0.65 + uTime * 3.4) * 0.35;
-
-        // Radial beat-pulse shockwave expanding from stage focal point
-        float r = length(p - vec2(0.0, -8.0));
-        float waveFront = fract(uBeatPhase) * 28.0 + 2.0;
-        float shockRing = exp(-pow((r - waveFront) * 0.42, 2.0)) * (0.45 + uKick * 1.35 + uPulse * 0.9);
-        shockOut = shockRing;
-
-        // Keep center runway subtle while waves swell strongly outside rails
-        float railFade = smoothstep(2.4, 5.6, abs(p.x));
-        float amp = (0.28 + uLow * 0.75 + uEnergy * 0.42) * mix(0.30, 1.25, railFade);
-        return (w1 + w2 + w3 + w4) * 0.30 * amp + shockRing * 0.58;
-      }
+      ${WAVE_FIELD_GLSL}
 
       void main() {
-        vec3 pos = position;
-        float shock = 0.0;
-        float h = calcWave(pos.xz, shock);
-
-        float sDx = 0.0, sDz = 0.0;
-        float hx = calcWave(pos.xz + vec2(0.35, 0.0), sDx);
-        float hz = calcWave(pos.xz + vec2(0.0, 0.35), sDz);
-        vec3 n = normalize(vec3(h - hx, 0.35, h - hz));
-
-        pos.y += h;
-        vec4 wp = modelMatrix * vec4(pos, 1.0);
+        vec2 slope;
+        float pinch;
+        float shock;
+        vec3 disp = waveField(position.xz, slope, pinch, shock);
+        vec4 wp = modelMatrix * vec4(position + disp, 1.0);
         vWorldPos = wp.xyz;
-        vNormalDir = normalize(mat3(modelMatrix) * n);
-        vWaveH = h;
-        vShock = shock;
-
+        vRest = position.xz;
         gl_Position = projectionMatrix * viewMatrix * wp;
       }
     `,
     fragmentShader: /* glsl */ `
-      uniform float uTime;
       uniform vec3 uColorA;
       uniform vec3 uColorB;
       uniform vec3 uColorC;
-      uniform float uLow;
       uniform float uMid;
       uniform float uHigh;
-      uniform float uEnergy;
-      uniform float uKick;
-      uniform float uPulse;
+      uniform float uGridScroll;
+      uniform vec3 uKeyPos;
+      uniform vec3 uRimPos;
+      uniform vec4 uArchLights[${MAX_ARCH_LIGHTS}]; // rgb = neon radiance, w = world z
 
       varying vec3 vWorldPos;
-      varying vec3 vNormalDir;
-      varying float vWaveH;
-      varying float vShock;
+      varying vec2 vRest;
+
+      ${WAVE_FIELD_GLSL}
+      ${ANALYTIC_GRID_GLSL}
+
+      // Fine ripple that only perturbs the normal. Slope the pixel cannot resolve becomes roughness.
+      void microRipple(vec2 dir, float k, float speed, float s, float footprint,
+                       inout vec2 slope, inout float variance) {
+        float keep = 1.0 - smoothstep(0.8, 2.6, footprint * k);
+        slope += dir * (s * keep * cos(k * dot(dir, vRest) + speed * uTime));
+        variance += 0.5 * s * s * (1.0 - keep * keep);
+      }
+
+      // Palette-matched approximation of the sky dome along a reflected ray
+      vec3 skyRadiance(vec3 dir) {
+        float up = 1.0 - clamp(dir.y, 0.0, 1.0);
+        vec3 tint = mix(uColorA, uColorB, smoothstep(-0.65, 0.65, dir.x));
+        vec3 col = mix(vec3(0.01, 0.01, 0.03), uColorC * 0.10 + tint * 0.04, up * up);
+        col += tint * (up * up * up) * 0.34 * (0.60 + uEnergy * 0.42 + uKick * 0.26);
+        float halo = pow(max(dot(dir, vec3(0.0, 0.109, -0.994)), 0.0), 24.0);
+        return col + mix(uColorA, uColorB, 0.5) * halo * (0.14 + uMid * 0.10);
+      }
+
+      float ggxGlint(vec3 N, vec3 V, vec3 lightPos, float a2) {
+        vec3 toL = lightPos - vWorldPos;
+        float d2 = dot(toL, toL);
+        vec3 L = toL / sqrt(d2);
+        vec3 H = normalize(L + V);
+        float nh = max(dot(N, H), 0.0);
+        float den = nh * nh * (a2 - 1.0) + 1.0;
+        float f = 0.04 + 0.96 * pow(1.0 - max(dot(V, H), 0.0), 5.0);
+        return min(a2 / (den * den) * f * 0.5, 4.0) * max(dot(N, L), 0.0) * 260.0 / (260.0 + d2);
+      }
+
+      // Reflected arch neon: intersects the ray with each arch plane and measures distance to its tubes
+      vec3 archReflection(vec3 R, float spread) {
+        vec3 sum = vec3(0.0);
+        float rz = min(R.z, -1e-3);
+        for (int i = 0; i < ${MAX_ARCH_LIGHTS}; i++) {
+          float t = (uArchLights[i].w - vWorldPos.z) / rz;
+          vec2 hit = vWorldPos.xy + R.xy * t;
+          float ax = abs(hit.x);
+          float h = hit.y - 0.8;
+          vec2 dTop = vec2(hit.y - 4.74, max(ax - 5.4, 0.0));
+          vec2 dSide = vec2(ax - 5.25 + h * 0.09, max(abs(h) - 4.1, 0.0));
+          float w = 0.10 + max(t, 0.0) * spread;
+          float w2 = w * w;
+          float glow = (exp(-dot(dTop, dTop) / w2) + exp(-dot(dSide, dSide) / w2)) * (0.10 / w);
+          sum += uArchLights[i].rgb * glow * step(0.0, t);
+        }
+        return sum * smoothstep(0.0, 0.15, -R.z);
+      }
 
       void main() {
         vec3 V = normalize(cameraPosition - vWorldPos);
-        vec3 N = normalize(vNormalDir);
-        float fresnel = pow(1.0 - max(dot(N, V), 0.0), 3.2);
+
+        vec2 slope;
+        float pinch;
+        float shock;
+        float waveH = waveField(vRest, slope, pinch, shock).y;
+
+        float footprint = max(length(dFdx(vRest)), length(dFdy(vRest)));
+        float variance = 0.0;
+        float micro = 0.030 + uHigh * 0.022 + uLow * 0.014;
+        microRipple(vec2(0.819, 0.574), 2.7, 3.1, micro, footprint, slope, variance);
+        microRipple(vec2(-0.470, 0.883), 3.9, -3.7, micro * 0.85, footprint, slope, variance);
+        microRipple(vec2(0.970, -0.243), 5.8, 4.6, micro * 0.65, footprint, slope, variance);
+        vec3 N = normalize(vec3(-slope.x, max(1.0 - pinch, 0.3), -slope.y));
+
+        // Specular AA: widen the lobe by the normal variation inside this pixel
+        vec3 dnx = dFdx(N);
+        vec3 dny = dFdy(N);
+        variance += min(0.35 * (dot(dnx, dnx) + dot(dny, dny)), 0.12);
+        float a2 = 0.0064 + variance;
+
+        float nv = clamp(dot(N, V), 0.0, 1.0);
+        float fresnel = 0.04 + 0.96 * pow(1.0 - nv, 5.0);
+        vec3 R = reflect(-V, N);
+        R.y = abs(R.y);
 
         // Beat Saber left/right color split
         float sideMix = smoothstep(-9.0, 9.0, vWorldPos.x);
         vec3 sideCol = mix(uColorA, uColorB, sideMix);
 
-        // Scrolling neon perspective grid
-        vec2 gridUv = vec2(vWorldPos.x * 0.65, (vWorldPos.z + uTime * 7.5) * 0.65);
-        vec2 cell = abs(fract(gridUv - 0.5) - 0.5) / max(fwidth(gridUv), vec2(0.002));
-        float line = 1.0 - min(min(cell.x, cell.y), 1.0);
-        float gridGlow = smoothstep(0.0, 1.0, line);
+        vec2 gridUv = vec2(vWorldPos.x, vRest.y) * ${WAVE_GRID_CELLS_PER_UNIT.toFixed(2)};
+        vec2 scroll = vec2(0.0, uGridScroll);
+        float core = analyticGrid(gridUv, scroll, vec2(0.030));
+        float halo = analyticGrid(gridUv, scroll, vec2(0.15));
+        vec3 gridCol = mix(sideCol, uColorC, 0.18) * (core * 0.72 + halo * 0.075) *
+          (0.85 + uKick * 0.40 + uMid * 0.25);
 
-        // Specular wave crest reflections
-        vec3 lightDir = normalize(vec3(0.0, 0.55, -1.0));
-        vec3 H = normalize(lightDir + V);
-        float spec = pow(max(dot(N, H), 0.0), 42.0);
+        // Glass body: dark absorption with light scattering through raised crests
+        vec3 body = vec3(0.008, 0.011, 0.026);
+        body += sideCol * smoothstep(0.05, 0.85, waveH) * (0.10 + uEnergy * 0.14);
+        body += mix(uColorA, uColorB, 1.0 - sideMix) * shock * (0.14 + uKick * 0.16);
 
-        vec3 baseWater = vec3(0.015, 0.02, 0.045);
-        vec3 waveCrest = sideCol * smoothstep(0.08, 0.58, vWaveH) * (0.42 + uEnergy * 0.35);
-        vec3 gridCol = mix(sideCol, uColorC, 0.18) * gridGlow * (0.68 + uKick * 0.32 + uMid * 0.22);
-        vec3 shockCol = mix(uColorA, uColorB, 1.0 - sideMix) * vShock * (0.65 + uKick * 0.42 + uPulse * 0.30);
-        vec3 rimCol = sideCol * fresnel * (0.38 + uHigh * 0.28);
-        vec3 specCol = sideCol * spec * (0.48 + uMid * 0.35);
+        vec3 refl = skyRadiance(R) * 1.25;
+        refl += archReflection(R, 0.03 + 1.6 * sqrt(variance)) * 1.5;
 
-        vec3 emissive = min(waveCrest + gridCol + shockCol + rimCol + specCol, vec3(0.95));
-        vec3 col = baseWater + emissive;
+        vec3 glint = uColorA * ggxGlint(N, V, uKeyPos, a2) * (1.0 + uKick * 0.6);
+        glint += uColorB * ggxGlint(N, V, uRimPos, a2) * (1.0 + uHigh * 0.6);
 
-        // Smooth distance alpha fade into horizon
+        vec3 col = (body + gridCol) * (1.0 - fresnel) + refl * fresnel + glint;
+        // Hue-preserving ceiling keeps peaks saturated instead of clipping to white
+        col *= min(1.0, 1.25 / max(max(col.r, max(col.g, col.b)), 1e-3));
+
         float dist = length(vWorldPos.xz - vec2(0.0, -10.0));
-        float alpha = smoothstep(58.0, 16.0, dist) * 0.92;
+        float alpha = (1.0 - smoothstep(16.0, 58.0, dist)) * mix(0.93, 1.0, fresnel);
         gl_FragColor = vec4(col, alpha);
+        #include <tonemapping_fragment>
+        #include <colorspace_fragment>
       }
     `,
   });

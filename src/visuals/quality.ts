@@ -12,6 +12,8 @@ export interface QualityTierConfig {
   fbmOctaves: number;
   usePmremEnv: boolean;
   particleCount: number;
+  usePlanarReflection: boolean;
+  planarReflectionScale: number;
 }
 
 export interface QualityStats {
@@ -35,6 +37,8 @@ export const QUALITY_TIER_CONFIGS: Record<QualityTier, QualityTierConfig> = {
     fbmOctaves: 5,
     usePmremEnv: true,
     particleCount: 650,
+    usePlanarReflection: true,
+    planarReflectionScale: 0.5,
   },
   medium: {
     tier: "medium",
@@ -47,6 +51,8 @@ export const QUALITY_TIER_CONFIGS: Record<QualityTier, QualityTierConfig> = {
     fbmOctaves: 3,
     usePmremEnv: true,
     particleCount: 380,
+    usePlanarReflection: false,
+    planarReflectionScale: 0,
   },
   low: {
     tier: "low",
@@ -59,6 +65,8 @@ export const QUALITY_TIER_CONFIGS: Record<QualityTier, QualityTierConfig> = {
     fbmOctaves: 2,
     usePmremEnv: false,
     particleCount: 180,
+    usePlanarReflection: false,
+    planarReflectionScale: 0,
   },
 };
 

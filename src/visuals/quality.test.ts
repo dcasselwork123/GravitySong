@@ -48,6 +48,11 @@ describe("Visual QualityController & tier budgets", () => {
     expect(high.usePmremEnv).toBe(true);
     expect(medium.usePmremEnv).toBe(true);
     expect(low.usePmremEnv).toBe(false);
+
+    expect(high.usePlanarReflection).toBe(true);
+    expect(high.planarReflectionScale).toBe(0.5);
+    expect(medium.usePlanarReflection).toBe(false);
+    expect(low.usePlanarReflection).toBe(false);
   });
 
   it("steps down from high -> medium -> low on sustained >24ms frame times", () => {

@@ -14,6 +14,7 @@ import {
   type QualityTier,
   type VisualQualityMode,
 } from "./quality";
+import { ReflectiveFloor, updateWaveLighting } from "./reflectiveFloor";
 import {
   createAtmosphericSkyMaterial,
   createErosionTerrainMaterial,
@@ -179,6 +180,7 @@ export function createStageController(): StageController {
   let leftRailMat: THREE.MeshStandardMaterial | null = null;
   let rightRailMat: THREE.MeshStandardMaterial | null = null;
   let runwayMat: THREE.MeshPhysicalMaterial | null = null;
+  let reflectiveFloor: ReflectiveFloor | null = null;
 
   // Archetype centerpiece objects
   let discoGroup: THREE.Group | null = null;
@@ -278,6 +280,7 @@ export function createStageController(): StageController {
         bloomPass.resolution.set(bw, bh);
         bloomPass.setSize(bw, bh);
       }
+      reflectiveFloor?.applyQuality(renderer, cfg);
     }
 
     if (scene) {
@@ -382,7 +385,7 @@ export function createStageController(): StageController {
     envRoot.add(terrainMesh);
 
     // C) REFLECTIVE NEON ENERGY WAVE SURFACE (Multi-directional waves + beat shockwaves)
-    const waveGeo = trackGeo(new THREE.PlaneGeometry(88, 86, 68, 68));
+    const waveGeo = trackGeo(new THREE.PlaneGeometry(88, 86, 128, 128));
     waveGeo.rotateX(-Math.PI / 2);
     waveMat = trackMat(createWaveShaderMaterial(c0, c1, c2));
     const waveSurface = new THREE.Mesh(waveGeo, waveMat);
@@ -738,6 +741,22 @@ export function createStageController(): StageController {
     particles = new THREE.Points(particleGeo, pMat);
     envRoot.add(particles);
 
+    // Glass layer just above the runway's top face (y = -3.32): analytic lane grid + High-tier reflection
+    reflectiveFloor = new ReflectiveFloor({
+      width: 6.2,
+      length: 68,
+      position: new THREE.Vector3(0, -3.312, -22),
+      hiddenInReflection: [
+        runwayMesh,
+        waveSurface,
+        terrainMesh,
+        volumetricFogMesh,
+        particles,
+        ...volumetricBeams.map((b) => b.pivot),
+      ],
+    });
+    envRoot.add(reflectiveFloor.mesh);
+
     setArchetypeVisibility(targetConfig.archetype);
     applyQualityTier(true);
   }
@@ -831,6 +850,7 @@ export function createStageController(): StageController {
   function renderFrame(useLightweight: boolean): void {
     if (!renderer || !scene || !camera) return;
     const cfg = quality.getTierConfig();
+    reflectiveFloor?.renderReflection(renderer, scene, camera, !useLightweight);
 
     if (useLightweight || !cfg.useBloom || !composer) {
       // Skip EffectComposer / bloom and volumetric layers when lightweight
@@ -1020,6 +1040,18 @@ export function createStageController(): StageController {
           (isLeftCol ? kick * 0.45 : high * 0.4 + mid * 0.2) +
           combinedPulse * 0.25
       );
+    });
+
+    // Reflective floor: needs this frame's light and arch positions
+    if (waveMat) updateWaveLighting(waveMat, t, keyLight, rimLight, stageArches);
+    reflectiveFloor?.update({
+      t,
+      colorA: c0,
+      colorB: c1,
+      low,
+      kick,
+      pulse: combinedPulse,
+      fogDensity: scene.fog instanceof THREE.FogExp2 ? scene.fog.density : 0.014,
     });
 
     // Update 24-band Beat Saber FFT Light-Bar Pillars (1.1–1.8 emissive range for crisp neon)
@@ -1309,6 +1341,8 @@ export function createStageController(): StageController {
       activeCustom = null;
       typographyRig?.dispose();
       typographyRig = null;
+      reflectiveFloor?.dispose();
+      reflectiveFloor = null;
       composer?.dispose();
       composer = null;
       bloomPass = null;
