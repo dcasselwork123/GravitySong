@@ -19,6 +19,9 @@ export interface QualityTierConfig {
   particleCount: number;
   /** Final display-space neon grading pass. */
   useColorGrading: boolean;
+  /** Key-light shadow map resolution; 0 disables shadows. */
+  shadowMapSize: number;
+  useRimLight: boolean;
 }
 
 export interface QualityStats {
@@ -49,6 +52,8 @@ export const QUALITY_TIER_CONFIGS: Record<QualityTier, QualityTierConfig> = {
     usePmremEnv: true,
     particleCount: 650,
     useColorGrading: true,
+    shadowMapSize: 2048,
+    useRimLight: true,
   },
   medium: {
     tier: "medium",
@@ -64,6 +69,8 @@ export const QUALITY_TIER_CONFIGS: Record<QualityTier, QualityTierConfig> = {
     usePmremEnv: true,
     particleCount: 380,
     useColorGrading: true,
+    shadowMapSize: 1024,
+    useRimLight: true,
   },
   low: {
     tier: "low",
@@ -79,6 +86,8 @@ export const QUALITY_TIER_CONFIGS: Record<QualityTier, QualityTierConfig> = {
     usePmremEnv: false,
     particleCount: 180,
     useColorGrading: false,
+    shadowMapSize: 0,
+    useRimLight: false,
   },
 };
 
