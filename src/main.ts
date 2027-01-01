@@ -239,6 +239,14 @@ let state = createBlankSessionState();
 let busy = false;
 let latestLiveScene: GeminiLiveCodeResponse = LIVE_SCENE;
 let favorites = loadFavorites();
+let claudeCliAvailable = false;
+let claudeRequestCount = 0;
+let lastClaudeLatencyMs = 0;
+let aiBackend: AiBackend = loadBackend();
+let aiMode: AiMode = loadAiMode();
+let agyCli: AntigravityHealthStatus = { available: false, binary: null };
+let agyRequestCount = 0;
+let lastAgyLatencyMs = 0;
 
 // Goal (a): StudioRig maintained alongside SessionState
 let currentRig: StudioRig = defaultRig();
@@ -2163,14 +2171,6 @@ async function handleClip(clip: RecordedClip): Promise<void> {
   }
 }
 
-let claudeCliAvailable = false;
-let claudeRequestCount = 0;
-let lastClaudeLatencyMs = 0;
-let aiBackend: AiBackend = loadBackend();
-let aiMode: AiMode = loadAiMode();
-let agyCli: AntigravityHealthStatus = { available: false, binary: null };
-let agyRequestCount = 0;
-let lastAgyLatencyMs = 0;
 const speechSupported = isSpeechRecognitionSupported();
 
 function currentLocalUsageLabel(): string | undefined {
