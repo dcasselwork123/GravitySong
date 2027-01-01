@@ -6,6 +6,13 @@ import type { SceneArchetype, VisualConfig } from "../types/session";
 import { AaPipeline } from "./aaPipeline";
 import { LightingRig, configureRendererColor, enableLitShadows } from "./lightingRig";
 import {
+  applyAtmosphereTier,
+  createAtmosphereUniforms,
+  createBeamGeometry,
+  horizonFogColor,
+  updateAtmosphere,
+} from "./atmosphere";
+import {
   AudioEnvelopeFollower,
   ColorGradingPass,
   dampFactor,
@@ -187,16 +194,17 @@ export function createStageController(): StageController {
   const t1 = new THREE.Color(BEAT_SABER_DEFAULT_PALETTE[1]);
   const t2 = new THREE.Color(BEAT_SABER_DEFAULT_PALETTE[2]);
 
+  // Shared by reference across sky, terrain, waves, fog curtain & beams
+  const atmosphere = createAtmosphereUniforms(c0, c1, c2);
+
   // Beat Saber environment root (ALWAYS visible) & legacy archetype centerpiece root
   let envRoot: THREE.Group | null = null;
   let archetypeRoot: THREE.Group | null = null;
   let lightingRig: LightingRig | null = null;
 
   // Beat Saber shaders & arena objects
-  let skyMat: THREE.ShaderMaterial | null = null;
   let erosionMat: THREE.ShaderMaterial | null = null;
   let waveMat: THREE.ShaderMaterial | null = null;
-  let volumetricFogMat: THREE.ShaderMaterial | null = null;
   let volumetricFogMesh: THREE.Mesh | null = null;
   let volumetricBeams: VolumetricBeamEntry[] = [];
   let saberPillars: SaberPillarEntry[] = [];
@@ -324,6 +332,8 @@ export function createStageController(): StageController {
         cfg.usePmremEnv && envRenderTarget ? envRenderTarget.texture : null;
     }
 
+    applyAtmosphereTier(atmosphere, cfg);
+
     if (erosionMat?.uniforms.uOctaves) {
       erosionMat.uniforms.uOctaves.value = cfg.fbmOctaves;
     }
@@ -395,14 +405,18 @@ export function createStageController(): StageController {
 
     // A) ATMOSPHERIC SCATTERING SKY DOME (Rayleigh + Mie + Aurora + Stars)
     const skyGeo = trackGeo(new THREE.SphereGeometry(145, 32, 20));
-    skyMat = trackMat(createAtmosphericSkyMaterial(c0, c1, c2));
-    const skyDome = new THREE.Mesh(skyGeo, skyMat);
+    const skyDome = new THREE.Mesh(
+      skyGeo,
+      trackMat(createAtmosphericSkyMaterial(atmosphere))
+    );
+    skyDome.frustumCulled = false;
+    skyDome.renderOrder = 1000; // after other opaques, so hidden sky pixels are never shaded
     envRoot.add(skyDome);
 
     // B) EROSION-NOISE FLANKING CANYON / MOUNTAIN TERRAIN
     const terrainGeo = trackGeo(new THREE.PlaneGeometry(132, 118, 92, 80));
     terrainGeo.rotateX(-Math.PI / 2);
-    erosionMat = trackMat(createErosionTerrainMaterial(c0, c1, c2));
+    erosionMat = trackMat(createErosionTerrainMaterial(c0, c1, c2, atmosphere));
     const terrainMesh = new THREE.Mesh(terrainGeo, erosionMat);
     terrainMesh.position.set(0, -3.65, -28);
     envRoot.add(terrainMesh);
@@ -410,7 +424,7 @@ export function createStageController(): StageController {
     // C) REFLECTIVE NEON ENERGY WAVE SURFACE (Multi-directional waves + beat shockwaves)
     const waveGeo = trackGeo(new THREE.PlaneGeometry(88, 86, 68, 68));
     waveGeo.rotateX(-Math.PI / 2);
-    waveMat = trackMat(createWaveShaderMaterial(c0, c1, c2));
+    waveMat = trackMat(createWaveShaderMaterial(c0, c1, c2, atmosphere));
     const waveSurface = new THREE.Mesh(waveGeo, waveMat);
     waveSurface.position.set(0, -3.48, -12);
     envRoot.add(waveSurface);
@@ -541,9 +555,7 @@ export function createStageController(): StageController {
 
     // E) VOLUMETRIC LIGHTING: Sleek Flanking Laser Beam Cones + Subtle Volumetric Fog Plane
     volumetricBeams = [];
-    const beamGeo = trackGeo(new THREE.ConeGeometry(1.15, 28, 20, 1, true));
-    // Shift cone so emitter apex sits at pivot origin and projects downward along flanks
-    beamGeo.translate(0, -14.0, 0);
+    const beamGeo = trackGeo(createBeamGeometry());
 
     for (let i = 0; i < 12; i++) {
       const side: "left" | "right" = i % 2 === 0 ? "left" : "right";
@@ -554,7 +566,9 @@ export function createStageController(): StageController {
       const z = -3.0 - pairIdx * 7.8;
       pivot.position.set(x, y, z);
 
-      const bMat = trackMat(createVolumetricBeamMaterial(side === "left" ? c0 : c1));
+      const bMat = trackMat(
+        createVolumetricBeamMaterial(atmosphere, side === "left" ? c0 : c1)
+      );
       const cone = new THREE.Mesh(beamGeo, bMat);
       pivot.add(cone);
 
@@ -579,10 +593,12 @@ export function createStageController(): StageController {
     }
 
     // Distant volumetric fog & radial god-ray backdrop plane (High tier)
-    const fogPlaneGeo = trackGeo(new THREE.PlaneGeometry(82, 38));
-    volumetricFogMat = trackMat(createVolumetricFogPlaneMaterial(c0, c1, c2));
-    volumetricFogMesh = new THREE.Mesh(fogPlaneGeo, volumetricFogMat);
-    volumetricFogMesh.position.set(0, 7.2, -56);
+    const fogPlaneGeo = trackGeo(new THREE.PlaneGeometry(150, 46));
+    volumetricFogMesh = new THREE.Mesh(
+      fogPlaneGeo,
+      trackMat(createVolumetricFogPlaneMaterial(atmosphere))
+    );
+    volumetricFogMesh.position.set(0, 12, -57);
     envRoot.add(volumetricFogMesh);
 
     // 1. DISCO BALL / NEBULA FOCAL CENTERPIECE (PBR chrome + neon orbital rings)
@@ -981,17 +997,21 @@ export function createStageController(): StageController {
     }
 
     // Always animate the persistent Beat Saber environment (sky, erosion canyon, waves, PBR stage, volumetric lasers)
-    // Update Atmospheric Scattering Sky Dome uniforms
-    if (skyMat) {
-      skyMat.uniforms.uTime!.value = t;
-      (skyMat.uniforms.uColorA!.value as THREE.Color).copy(c0);
-      (skyMat.uniforms.uColorB!.value as THREE.Color).copy(c1);
-      (skyMat.uniforms.uColorC!.value as THREE.Color).copy(c2);
-      skyMat.uniforms.uEnergy!.value = energy;
-      skyMat.uniforms.uMid!.value = mid;
-      skyMat.uniforms.uHigh!.value = high;
-      skyMat.uniforms.uKick!.value = kick;
-      skyMat.uniforms.uPulse!.value = combinedPulse;
+    // One update drives every atmosphere-aware material (sky, terrain & wave fog, mist, beams)
+    updateAtmosphere(atmosphere, {
+      time: t,
+      colorA: c0,
+      colorB: c1,
+      colorC: c2,
+      mid,
+      high,
+      energy,
+      kick,
+      pulse: combinedPulse,
+      fogDensity: scene.fog instanceof THREE.FogExp2 ? scene.fog.density : targetFog,
+    });
+    if (scene.fog instanceof THREE.FogExp2) {
+      horizonFogColor(atmosphere, scene.fog.color);
     }
 
     // Update Erosion-Noise Canyon Terrain uniforms
@@ -1006,9 +1026,6 @@ export function createStageController(): StageController {
       erosionMat.uniforms.uEnergy!.value = energy;
       erosionMat.uniforms.uKick!.value = kick;
       erosionMat.uniforms.uPulse!.value = combinedPulse;
-      if (scene.fog instanceof THREE.FogExp2) {
-        erosionMat.uniforms.uFogDensity!.value = scene.fog.density;
-      }
     }
 
     // Update Reflective Neon Energy Wave Surface uniforms
@@ -1099,7 +1116,6 @@ export function createStageController(): StageController {
 
         const isRed = beam.side === "left";
         (beam.mat.uniforms.uColor!.value as THREE.Color).copy(isRed ? c0 : c1);
-        beam.mat.uniforms.uTime!.value = t;
         const reactive = isRed
           ? 0.12 + kick * 0.16 + low * 0.04
           : 0.12 + high * 0.14 + mid * 0.06;
@@ -1107,17 +1123,6 @@ export function createStageController(): StageController {
           0.32,
           reactive + combinedPulse * 0.06
         );
-      }
-
-      if (volumetricFogMesh?.visible && volumetricFogMat) {
-        volumetricFogMat.uniforms.uTime!.value = t;
-        (volumetricFogMat.uniforms.uColorA!.value as THREE.Color).copy(c0);
-        (volumetricFogMat.uniforms.uColorB!.value as THREE.Color).copy(c1);
-        (volumetricFogMat.uniforms.uColorC!.value as THREE.Color).copy(c2);
-        volumetricFogMat.uniforms.uEnergy!.value = energy;
-        volumetricFogMat.uniforms.uMid!.value = mid;
-        volumetricFogMat.uniforms.uKick!.value = kick;
-        volumetricFogMat.uniforms.uPulse!.value = combinedPulse;
       }
     }
 

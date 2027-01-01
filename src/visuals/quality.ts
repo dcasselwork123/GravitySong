@@ -22,6 +22,12 @@ export interface QualityTierConfig {
   /** Key-light shadow map resolution; 0 disables shadows. */
   shadowMapSize: number;
   useRimLight: boolean;
+  /** Sky nebula fBM octaves (0 = off; the aurora needs 3+) */
+  nebulaOctaves: number;
+  starLayers: number;
+  /** Dust noise octaves inside light shafts (2+ also adds motes) */
+  beamNoiseOctaves: number;
+  useFogDrift: boolean;
 }
 
 export interface QualityStats {
@@ -54,6 +60,10 @@ export const QUALITY_TIER_CONFIGS: Record<QualityTier, QualityTierConfig> = {
     useColorGrading: true,
     shadowMapSize: 2048,
     useRimLight: true,
+    nebulaOctaves: 4,
+    starLayers: 2,
+    beamNoiseOctaves: 2,
+    useFogDrift: true,
   },
   medium: {
     tier: "medium",
@@ -71,6 +81,10 @@ export const QUALITY_TIER_CONFIGS: Record<QualityTier, QualityTierConfig> = {
     useColorGrading: true,
     shadowMapSize: 1024,
     useRimLight: true,
+    nebulaOctaves: 3,
+    starLayers: 2,
+    beamNoiseOctaves: 1,
+    useFogDrift: true,
   },
   low: {
     tier: "low",
@@ -88,6 +102,10 @@ export const QUALITY_TIER_CONFIGS: Record<QualityTier, QualityTierConfig> = {
     useColorGrading: false,
     shadowMapSize: 0,
     useRimLight: false,
+    nebulaOctaves: 0,
+    starLayers: 1,
+    beamNoiseOctaves: 0,
+    useFogDrift: false,
   },
 };
 

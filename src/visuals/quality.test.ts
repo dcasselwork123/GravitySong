@@ -58,6 +58,12 @@ describe("Visual QualityController & tier budgets", () => {
     expect(medium.shadowMapSize).toBe(1024);
     expect(low.shadowMapSize).toBe(0);
     expect(low.useRimLight).toBe(false);
+    expect(high.nebulaOctaves).toBeGreaterThan(medium.nebulaOctaves);
+    expect(medium.nebulaOctaves).toBeGreaterThan(low.nebulaOctaves);
+    expect(high.beamNoiseOctaves).toBeGreaterThan(medium.beamNoiseOctaves);
+    expect(medium.beamNoiseOctaves).toBeGreaterThan(low.beamNoiseOctaves);
+    expect(low.starLayers).toBeGreaterThanOrEqual(1);
+    expect(low.useFogDrift).toBe(false);
   });
 
   it("steps down from high -> medium -> low on sustained >24ms frame times", () => {
