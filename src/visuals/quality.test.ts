@@ -153,3 +153,72 @@ describe("Visual QualityController & tier budgets", () => {
     expect(ctrl.getActiveTier()).toBe("medium");
   });
 });
+
+describe("QualityController GPU telemetry", () => {
+  function feedGpuFrames(
+    ctrl: QualityController,
+    dtMs: number,
+    gpuMs: number,
+    totalMs: number
+  ): number {
+    let changes = 0;
+    for (let elapsed = 0; elapsed < totalMs; elapsed += dtMs) {
+      ctrl.recordGpuTime(gpuMs);
+      if (ctrl.recordFrame(dtMs)) changes++;
+    }
+    return changes;
+  }
+
+  it("enables color grading only on tiers that run the composer", () => {
+    expect(QUALITY_TIER_CONFIGS.high.useColorGrading).toBe(true);
+    expect(QUALITY_TIER_CONFIGS.medium.useColorGrading).toBe(true);
+    expect(QUALITY_TIER_CONFIGS.low.useColorGrading).toBe(false);
+  });
+
+  it("omits optional stats until they are measured", () => {
+    const ctrl = new QualityController();
+    expect(ctrl.getStats()).not.toHaveProperty("gpuMs");
+    expect(ctrl.getStats()).not.toHaveProperty("drawCalls");
+
+    ctrl.recordGpuTime(NaN);
+    expect(ctrl.getStats().gpuMs).toBeUndefined();
+    ctrl.recordGpuTime(4.25);
+    ctrl.recordDrawCalls(42);
+    expect(ctrl.getStats()).toMatchObject({ gpuMs: 4.25, drawCalls: 42, fps: 60 });
+  });
+
+  it("recovers on a vsynced display only when the GPU has headroom", () => {
+    const idle = new QualityController({ initialTier: "medium" });
+    expect(feedGpuFrames(idle, 16.67, 3, 5000)).toBe(1);
+    expect(idle.getActiveTier()).toBe("high");
+
+    const pal = new QualityController({ initialTier: "medium" });
+    expect(feedGpuFrames(pal, 20, 3, 5000)).toBe(1);
+
+    const busy = new QualityController({ initialTier: "medium" });
+    expect(feedGpuFrames(busy, 16.67, 10, 10000)).toBe(0);
+  });
+
+  it("steps down when GPU time alone breaks the 60 fps budget", () => {
+    const ctrl = new QualityController({ initialTier: "high" });
+    expect(feedGpuFrames(ctrl, 21, 20, 2500)).toBe(1);
+    expect(ctrl.getActiveTier()).toBe("medium");
+    expect(ctrl.getStats().gpuMs).toBeDefined();
+  });
+
+  it("waits longer before degrading when the GPU is not the bottleneck", () => {
+    const ctrl = new QualityController({ initialTier: "high" });
+    expect(feedGpuFrames(ctrl, 32, 3, 3000)).toBe(0);
+    expect(feedGpuFrames(ctrl, 32, 3, 3000)).toBe(1);
+  });
+
+  it("backs off step-ups after one fails", () => {
+    const ctrl = new QualityController({ initialTier: "medium" });
+    expect(feedFrames(ctrl, 9, 4800)).toBe(1);
+    expect(feedFrames(ctrl, 32, 4000)).toBe(1);
+    expect(ctrl.getActiveTier()).toBe("medium");
+    // 1.5s cooldown + 4s hold would normally be enough to step up again
+    expect(feedFrames(ctrl, 9, 7000)).toBe(0);
+    expect(feedFrames(ctrl, 9, 4000)).toBe(1);
+  });
+});

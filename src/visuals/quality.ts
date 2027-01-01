@@ -12,6 +12,8 @@ export interface QualityTierConfig {
   fbmOctaves: number;
   usePmremEnv: boolean;
   particleCount: number;
+  /** Final neon grading pass; needs the composer, so only effective with useBloom. */
+  useColorGrading: boolean;
 }
 
 export interface QualityStats {
@@ -19,6 +21,10 @@ export interface QualityStats {
   activeTier: QualityTier;
   fps: number;
   frameMs: number;
+  /** Smoothed GPU time per frame; absent when timer queries are unsupported. */
+  gpuMs?: number;
+  /** Draw calls in the last rendered frame, post-processing included. */
+  drawCalls?: number;
 }
 
 export const VISUAL_QUALITY_STORAGE_KEY = "disco_visual_quality_v1";
@@ -35,6 +41,7 @@ export const QUALITY_TIER_CONFIGS: Record<QualityTier, QualityTierConfig> = {
     fbmOctaves: 5,
     usePmremEnv: true,
     particleCount: 650,
+    useColorGrading: true,
   },
   medium: {
     tier: "medium",
@@ -47,6 +54,7 @@ export const QUALITY_TIER_CONFIGS: Record<QualityTier, QualityTierConfig> = {
     fbmOctaves: 3,
     usePmremEnv: true,
     particleCount: 380,
+    useColorGrading: true,
   },
   low: {
     tier: "low",
@@ -59,6 +67,7 @@ export const QUALITY_TIER_CONFIGS: Record<QualityTier, QualityTierConfig> = {
     fbmOctaves: 2,
     usePmremEnv: false,
     particleCount: 180,
+    useColorGrading: false,
   },
 };
 
@@ -122,7 +131,18 @@ export interface QualityControllerOptions {
   stepUpHoldMs?: number;
   cooldownMs?: number;
   maxSampleDtMs?: number;
+  gpuOverloadMs?: number;
+  gpuHeadroomMs?: number;
 }
+
+/** Longest frame time still treated as vsync-capped; covers 50 Hz TVs and ~56 Hz panels. */
+const VSYNC_TOLERANCE_MS = 20.5;
+/** A step-up undone within this window counts as a failed attempt. */
+const FAILED_STEP_UP_WINDOW_MS = 20000;
+const STABLE_STEP_UP_MS = 60000;
+const MAX_STEP_UP_BACKOFF = 8;
+/** Extra patience before degrading when GPU time shows shading is not the bottleneck. */
+const CPU_BOUND_HOLD_SCALE = 3;
 
 export class QualityController {
   private mode: VisualQualityMode;
@@ -131,6 +151,10 @@ export class QualityController {
   private highLoadMs = 0;
   private lowLoadMs = 0;
   private cooldownRemainingMs = 0;
+  private emaGpuMs: number | undefined;
+  private drawCalls: number | undefined;
+  private sinceStepUpMs = Infinity;
+  private stepUpBackoff = 1;
 
   private readonly emaAlpha: number;
   private readonly stepDownThresholdMs: number;
@@ -139,6 +163,8 @@ export class QualityController {
   private readonly stepUpHoldMs: number;
   private readonly cooldownMs: number;
   private readonly maxSampleDtMs: number;
+  private readonly gpuOverloadMs: number;
+  private readonly gpuHeadroomMs: number;
 
   constructor(opts: QualityControllerOptions = {}) {
     this.mode = opts.initialMode ?? "auto";
@@ -151,6 +177,8 @@ export class QualityController {
     this.stepUpHoldMs = opts.stepUpHoldMs ?? 4000;
     this.cooldownMs = opts.cooldownMs ?? 1500;
     this.maxSampleDtMs = opts.maxSampleDtMs ?? 120;
+    this.gpuOverloadMs = opts.gpuOverloadMs ?? 16.5;
+    this.gpuHeadroomMs = opts.gpuHeadroomMs ?? 6;
   }
 
   public setMode(mode: VisualQualityMode): boolean {
@@ -159,6 +187,9 @@ export class QualityController {
     this.highLoadMs = 0;
     this.lowLoadMs = 0;
     this.cooldownRemainingMs = 0;
+    this.emaGpuMs = undefined;
+    this.sinceStepUpMs = Infinity;
+    this.stepUpBackoff = 1;
     if (mode === "auto") {
       this.activeTier = "high";
       this.emaFrameMs = 16.67;
@@ -182,12 +213,30 @@ export class QualityController {
 
   public getStats(): QualityStats {
     const safeMs = Math.max(0.5, this.emaFrameMs);
-    return {
+    const stats: QualityStats = {
       mode: this.mode,
       activeTier: this.activeTier,
       fps: Math.round(1000 / safeMs),
       frameMs: Math.round(safeMs * 10) / 10,
     };
+    if (this.emaGpuMs !== undefined) {
+      stats.gpuMs = Math.round(this.emaGpuMs * 100) / 100;
+    }
+    if (this.drawCalls !== undefined) stats.drawCalls = this.drawCalls;
+    return stats;
+  }
+
+  /** Feeds a measured GPU frame time. Without samples, scaling uses frame time alone. */
+  public recordGpuTime(gpuMs: number): void {
+    if (!Number.isFinite(gpuMs) || gpuMs <= 0) return;
+    this.emaGpuMs =
+      this.emaGpuMs === undefined
+        ? gpuMs
+        : this.emaGpuMs * (1 - this.emaAlpha) + gpuMs * this.emaAlpha;
+  }
+
+  public recordDrawCalls(count: number): void {
+    this.drawCalls = count;
   }
 
   /**
@@ -206,42 +255,76 @@ export class QualityController {
       return false;
     }
 
+    this.sinceStepUpMs += dtMs;
+    if (this.sinceStepUpMs > STABLE_STEP_UP_MS) this.stepUpBackoff = 1;
+
     if (this.cooldownRemainingMs > 0) {
       this.cooldownRemainingMs = Math.max(0, this.cooldownRemainingMs - dtMs);
       return false;
     }
 
-    if (this.emaFrameMs > this.stepDownThresholdMs) {
+    if (this.isOverloaded()) {
       this.highLoadMs += dtMs;
       this.lowLoadMs = 0;
-      if (this.highLoadMs >= this.stepDownHoldMs) {
+      if (this.highLoadMs >= this.requiredStepDownHoldMs()) {
         const next = this.stepDown(this.activeTier);
         this.highLoadMs = 0;
         if (next !== this.activeTier) {
-          this.activeTier = next;
-          this.cooldownRemainingMs = this.cooldownMs;
+          if (this.sinceStepUpMs < FAILED_STEP_UP_WINDOW_MS) {
+            this.stepUpBackoff = Math.min(MAX_STEP_UP_BACKOFF, this.stepUpBackoff * 2);
+          }
+          this.changeTier(next);
           return true;
         }
       }
-    } else if (this.emaFrameMs < this.stepUpThresholdMs) {
+    } else if (this.hasHeadroom()) {
       this.lowLoadMs += dtMs;
       this.highLoadMs = 0;
-      if (this.lowLoadMs >= this.stepUpHoldMs) {
+      if (this.lowLoadMs >= this.stepUpHoldMs * this.stepUpBackoff) {
         const next = this.stepUp(this.activeTier);
         this.lowLoadMs = 0;
         if (next !== this.activeTier) {
-          this.activeTier = next;
-          this.cooldownRemainingMs = this.cooldownMs;
+          this.changeTier(next);
+          this.sinceStepUpMs = 0;
           return true;
         }
       }
     } else {
-      // Deadband [13ms, 24ms]: reset accumulators for hysteresis stability
+      // Deadband: reset accumulators for hysteresis stability
       this.highLoadMs = 0;
       this.lowLoadMs = 0;
     }
 
     return false;
+  }
+
+  private isOverloaded(): boolean {
+    if (this.emaFrameMs > this.stepDownThresholdMs) return true;
+    return (
+      this.emaGpuMs !== undefined &&
+      this.emaGpuMs > this.gpuOverloadMs &&
+      this.emaFrameMs > VSYNC_TOLERANCE_MS
+    );
+  }
+
+  private hasHeadroom(): boolean {
+    if (this.emaGpuMs === undefined) return this.emaFrameMs < this.stepUpThresholdMs;
+    // Vsync pins frame time at 16.7ms on 60 Hz displays, so only GPU time reveals headroom there
+    return (
+      this.emaGpuMs < this.gpuHeadroomMs && this.emaFrameMs < VSYNC_TOLERANCE_MS
+    );
+  }
+
+  private requiredStepDownHoldMs(): number {
+    const gpuIsIdle =
+      this.emaGpuMs !== undefined && this.emaGpuMs < this.gpuOverloadMs / 2;
+    return gpuIsIdle ? this.stepDownHoldMs * CPU_BOUND_HOLD_SCALE : this.stepDownHoldMs;
+  }
+
+  private changeTier(next: QualityTier): void {
+    this.activeTier = next;
+    this.cooldownRemainingMs = this.cooldownMs;
+    this.emaGpuMs = undefined;
   }
 
   private stepDown(tier: QualityTier): QualityTier {
