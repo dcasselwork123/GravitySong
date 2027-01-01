@@ -12,6 +12,12 @@ export interface QualityTierConfig {
   fbmOctaves: number;
   usePmremEnv: boolean;
   particleCount: number;
+  /** Sky nebula fBM octaves (0 = off; the aurora needs 3+) */
+  nebulaOctaves: number;
+  starLayers: number;
+  /** Dust noise octaves inside light shafts (2+ also adds motes) */
+  beamNoiseOctaves: number;
+  useFogDrift: boolean;
 }
 
 export interface QualityStats {
@@ -35,6 +41,10 @@ export const QUALITY_TIER_CONFIGS: Record<QualityTier, QualityTierConfig> = {
     fbmOctaves: 5,
     usePmremEnv: true,
     particleCount: 650,
+    nebulaOctaves: 4,
+    starLayers: 2,
+    beamNoiseOctaves: 2,
+    useFogDrift: true,
   },
   medium: {
     tier: "medium",
@@ -47,6 +57,10 @@ export const QUALITY_TIER_CONFIGS: Record<QualityTier, QualityTierConfig> = {
     fbmOctaves: 3,
     usePmremEnv: true,
     particleCount: 380,
+    nebulaOctaves: 3,
+    starLayers: 2,
+    beamNoiseOctaves: 1,
+    useFogDrift: true,
   },
   low: {
     tier: "low",
@@ -59,6 +73,10 @@ export const QUALITY_TIER_CONFIGS: Record<QualityTier, QualityTierConfig> = {
     fbmOctaves: 2,
     usePmremEnv: false,
     particleCount: 180,
+    nebulaOctaves: 0,
+    starLayers: 1,
+    beamNoiseOctaves: 0,
+    useFogDrift: false,
   },
 };
 
