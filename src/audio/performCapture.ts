@@ -300,9 +300,55 @@ export function stabilizeHumGrid(
   return entries;
 }
 
-export function classifyBeat(centroidHz: number, lowFraction: number, zcr = 0): "bd" | "sd" | "hh" {
+export interface BeatClassifyFeatures {
+  /** Hit decay duration in milliseconds (time for post-peak energy to fall below ~22% of peak). */
+  decayMs?: number;
+  /** Fraction of spectral power below 350 Hz (captures snare body even when <180 Hz is high-passed). */
+  lowMidFraction?: number;
+  /** Fraction of spectral power at or above 5500 Hz (dominant in hi-hats). */
+  highFraction?: number;
+}
+
+export function classifyBeat(
+  centroidHz: number,
+  lowFraction: number,
+  zcr = 0,
+  features?: BeatClassifyFeatures
+): "bd" | "sd" | "hh" {
   if (centroidHz < 360 || (lowFraction >= 0.44 && centroidHz <= 1100)) return "bd";
-  if (centroidHz > 3600 || (zcr > 0.22 && lowFraction < 0.14)) return "hh";
+
+  if (features) {
+    const decayMs = features.decayMs;
+    const lowMid = features.lowMidFraction ?? lowFraction;
+    const highFrac = features.highFraction;
+    const isShort = decayMs !== undefined && decayMs <= 58;
+    const isSnareLikeDecay = decayMs !== undefined && decayMs >= 65;
+    const hasBody = lowMid >= 0.12;
+    const hfDominated = highFrac !== undefined ? highFrac >= 0.50 : centroidHz >= 6200;
+
+    // Clear hi-hat: high centroid (>= 6200 Hz) and short or strongly HF-dominated without body
+    if (centroidHz >= 6200 && (!isSnareLikeDecay || (!hasBody && hfDominated))) {
+      return "hh";
+    }
+    // Moderately bright hi-hat (e.g. 22.05 kHz phone capture): must be short, bodyless, and HF-heavy
+    if (centroidHz >= 5000 && isShort && !hasBody && (highFrac === undefined || highFrac >= 0.38)) {
+      return "hh";
+    }
+    // High-ZCR crisp hat with short decay and negligible low-mid body
+    if (
+      zcr > 0.28 &&
+      !hasBody &&
+      (decayMs === undefined || isShort) &&
+      (highFrac === undefined || highFrac >= 0.40)
+    ) {
+      return "hh";
+    }
+    return "sd";
+  }
+
+  // Fallback when called without offline decay/band features (live capture / direct unit calls):
+  // Threshold raised above bright studio snare centroids (~3.5-5.5 kHz) so real hats (> ~6 kHz) stay "hh".
+  if (centroidHz > 5600 || (zcr > 0.26 && lowFraction < 0.14)) return "hh";
   return "sd";
 }
 
@@ -393,7 +439,7 @@ export interface AnalyzedClipResult {
 /**
  * Trims leading and trailing silence using a 10ms RMS envelope.
  */
-export function trimSilence(samples: Float32Array, sampleRate: number): Float32Array {
+export function trimSilence(samples: Float32Array, sampleRate: number, relThreshold = 0.02): Float32Array {
   if (samples.length === 0 || sampleRate <= 0) return new Float32Array(0);
   let peak = 0;
   for (let i = 0; i < samples.length; i++) {
@@ -403,7 +449,7 @@ export function trimSilence(samples: Float32Array, sampleRate: number): Float32A
   if (peak < 0.004) return new Float32Array(0);
 
   const win = Math.max(64, Math.round(sampleRate * 0.01));
-  const silRms = Math.max(0.0035, peak * 0.02);
+  const silRms = Math.max(0.0035, peak * relThreshold);
 
   let firstStart = -1;
   let lastEnd = -1;
@@ -959,7 +1005,7 @@ export function analyzeBeatboxTake(
   const hop = frameSize >> 2;
   if (samples.length < frameSize) return empty;
 
-  const trimmed = trimSilence(samples, sampleRate);
+  const trimmed = trimSilence(samples, sampleRate, 0.008);
   if (trimmed.length === 0) return empty;
 
   let buf = trimmed;
@@ -971,15 +1017,21 @@ export function analyzeBeatboxTake(
 
   const binHz = sampleRate / frameSize;
   const hopSec = hop / sampleRate;
+  const hfStartBin = Math.max(1, Math.floor(3500 / binHz));
+  const hannParsevalDenom = frameSize * frameSize * 0.375;
 
-  // Pass 1: per-frame RMS, magnitude spectrum, and onset strength (spectral flux + RMS rise)
+  // Pass 1: per-frame RMS, magnitude spectrum, and onset strength (broadband + high-frequency band)
   const frameStarts: number[] = [];
   const rmsArr: number[] = [];
+  const hfRmsArr: number[] = [];
   const odfArr: number[] = [];
+  const hfOdfArr: number[] = [];
   const mags: Float32Array[] = [];
   const prevDb = new Float32Array(frameSize >> 1);
   let prevRms = 0;
+  let prevHfRms = 0;
   let globalPeakRms = 0;
+  let globalPeakHfRms = 0;
 
   for (let start = 0; start + frameSize <= buf.length; start += hop) {
     const slice = buf.subarray(start, start + frameSize);
@@ -990,30 +1042,65 @@ export function analyzeBeatboxTake(
 
     const mag = fftMagnitudes(slice);
     let flux = 0;
+    let hfFlux = 0;
+    let hfPower = 0;
+    const hfBinCount = Math.max(1, mag.length - hfStartBin);
     for (let i = 1; i < mag.length; i++) {
       const db = Math.max(0, 20 * Math.log10(mag[i]! + 1e-6) + 100) / 100;
       const d = db - prevDb[i]!;
-      if (d > 0) flux += d;
+      if (d > 0) {
+        flux += d;
+        if (i >= hfStartBin) hfFlux += d;
+      }
+      if (i >= hfStartBin) hfPower += mag[i]! * mag[i]!;
       prevDb[i] = db;
     }
     flux /= mag.length;
+    hfFlux /= hfBinCount;
+
+    const hfRms = Math.sqrt((2 * hfPower) / hannParsevalDenom);
+    if (hfRms > globalPeakHfRms) globalPeakHfRms = hfRms;
 
     const rmsRise = Math.max(0, rms - prevRms);
+    const hfRmsRise = Math.max(0, hfRms - prevHfRms);
     prevRms = rms;
+    prevHfRms = hfRms;
 
     frameStarts.push(start);
     rmsArr.push(rms);
+    hfRmsArr.push(hfRms);
     mags.push(mag);
     // Combine spectral flux (sensitive to hi-hats/consonants) with positive RMS rise (kicks/snares)
     odfArr.push(flux + rmsRise * 0.6);
+    hfOdfArr.push(hfFlux + hfRmsRise * 0.6);
   }
 
   if (frameStarts.length === 0 || globalPeakRms < 0.008) return empty;
 
-  // Pass 2: local-maximum peak picking with adaptive local baseline and refractory period
+  // Pass 2: dual-path local-maximum peak picking (broadband + HF band for hats on kick tails)
   const localHalfWin = Math.max(4, Math.round(0.12 / hopSec));
   const minRefractorySec = 0.075;
   const minHitRms = Math.max(0.01, globalPeakRms * 0.045);
+  const minHfHitRms = Math.max(0.005, globalPeakHfRms * 0.08, globalPeakRms * 0.012);
+  const maxDecayFrames = Math.max(4, Math.ceil(0.22 / hopSec));
+
+  const measureDecayMs = (envArr: number[], peakFrame: number): number => {
+    const peakVal = envArr[peakFrame]!;
+    if (!(peakVal > 0)) return 0;
+    const dropThresh = peakVal * 0.22;
+    const endIdx = Math.min(envArr.length - 1, peakFrame + maxDecayFrames);
+    let lastAbove = peakFrame;
+    for (let k = peakFrame + 1; k <= endIdx; k++) {
+      const curVal = envArr[k]!;
+      if (curVal < dropThresh) break;
+      // Stop early if a distinct subsequent onset starts rising sharply
+      if (k >= peakFrame + 3 && curVal > envArr[k - 1]! * 1.45 && curVal > peakVal * 0.35) {
+        break;
+      }
+      lastAbove = k;
+    }
+    return (lastAbove - peakFrame + 1) * hopSec * 1000;
+  };
 
   const rawHits: Array<{ timeSec: number; hit: "bd" | "sd" | "hh" }> = [];
   let lastHitSec = -1;
@@ -1023,55 +1110,127 @@ export function analyzeBeatboxTake(
     const prev = f > 0 ? odfArr[f - 1]! : 0;
     const next = f + 1 < odfArr.length ? odfArr[f + 1]! : 0;
     const isPeak = cur >= prev && (f === odfArr.length - 1 || cur > next);
-    if (!isPeak) continue;
 
-    // Adaptive local mean in surrounding window
+    const hfCur = hfOdfArr[f]!;
+    const hfPrev = f > 0 ? hfOdfArr[f - 1]! : 0;
+    const hfNext = f + 1 < hfOdfArr.length ? hfOdfArr[f + 1]! : 0;
+    const isHfPeak = hfCur >= hfPrev && (f === hfOdfArr.length - 1 || hfCur > hfNext);
+
+    if (!isPeak && !isHfPeak) continue;
+
+    // Adaptive local mean in surrounding window (zero-padded outside trimmed audio boundaries)
     const lo = Math.max(0, f - localHalfWin);
     const hi = Math.min(odfArr.length - 1, f + localHalfWin);
     let sum = 0;
-    for (let k = lo; k <= hi; k++) sum += odfArr[k]!;
-    const localMean = sum / Math.max(1, hi - lo + 1);
+    let hfSum = 0;
+    for (let k = lo; k <= hi; k++) {
+      sum += odfArr[k]!;
+      hfSum += hfOdfArr[k]!;
+    }
+    const winLen = localHalfWin * 2 + 1;
+    const localMean = sum / winLen;
+    const localHfMean = hfSum / winLen;
 
-    if (cur <= Math.max(0.018, localMean * 1.9)) continue;
-
-    // Verify energy in attack window [f, f+2] and pick the peak-energy frame for classification
     const bodyEnd = Math.min(rmsArr.length - 1, f + 2);
+
+    // Path A: broadband onset
+    let broadbandOk = false;
     let bestFrame = f;
     let bestRms = rmsArr[f]!;
-    for (let k = f + 1; k <= bodyEnd; k++) {
-      if (rmsArr[k]! > bestRms) {
-        bestRms = rmsArr[k]!;
-        bestFrame = k;
+    if (isPeak && cur > Math.max(0.018, localMean * 1.9)) {
+      for (let k = f + 1; k <= bodyEnd; k++) {
+        if (rmsArr[k]! > bestRms) {
+          bestRms = rmsArr[k]!;
+          bestFrame = k;
+        }
+      }
+      if (bestRms >= minHitRms) {
+        if (f === 0) {
+          broadbandOk = true;
+        } else {
+          // Reject decaying tail bumps (e.g. kick pitch sweep or release edge): a true broadband
+          // onset must rise above the immediately preceding frame energy.
+          const preRms = Math.min(rmsArr[f - 1]!, f > 1 ? rmsArr[f - 2]! : rmsArr[f - 1]!);
+          if (bestRms > preRms * 1.35) broadbandOk = true;
+        }
       }
     }
-    if (bestRms < minHitRms) continue;
-    // Reject decaying tail bumps (e.g. kick pitch sweep or release edge): a true onset
-    // must rise above the immediately preceding frame energy.
-    if (f > 0) {
-      const preRms = Math.min(rmsArr[f - 1]!, f > 1 ? rmsArr[f - 2]! : rmsArr[f - 1]!);
-      if (bestRms <= preRms * 1.35) continue;
+
+    // Path B: high-frequency-band onset (catches hi-hats sitting on a kick's low-frequency decay tail
+    // without triggering on kick tails, which have negligible energy >= 3.5 kHz)
+    let bestHfFrame = f;
+    let bestHfRms = hfRmsArr[f]!;
+    for (let k = f + 1; k <= bodyEnd; k++) {
+      if (hfRmsArr[k]! > bestHfRms) {
+        bestHfRms = hfRmsArr[k]!;
+        bestHfFrame = k;
+      }
     }
+    const preRmsAtF = f > 0 ? Math.min(rmsArr[f - 1]!, f > 1 ? rmsArr[f - 2]! : rmsArr[f - 1]!) : 0;
+    const preHfRmsAtF = f > 0 ? Math.min(hfRmsArr[f - 1]!, f > 1 ? hfRmsArr[f - 2]! : hfRmsArr[f - 1]!) : 0;
+    const hfJump =
+      bestHfRms >= minHfHitRms &&
+      (f === 0 || (bestHfRms > preHfRmsAtF * 2.4 && bestHfRms - preHfRmsAtF >= minHfHitRms * 0.6));
+    const hfOk = isHfPeak && hfCur > Math.max(0.025, localHfMean * 2.3) && hfJump;
+
+    if (!broadbandOk && !hfOk) continue;
 
     const nowSec = frameStarts[f]! / sampleRate;
     if (lastHitSec >= 0 && nowSec - lastHitSec < minRefractorySec) continue;
 
-    const mag = mags[bestFrame]!;
-    const bodyStart = frameStarts[bestFrame]!;
+    // Detect when a high-frequency transient (e.g. hi-hat) lands on top of a decaying low-frequency kick tail:
+    // either broadband RMS didn't rise enough on its own, or significant low-frequency tail energy was already present.
+    const onTail =
+      f > 0 &&
+      (!broadbandOk || (hfJump && preRmsAtF >= bestRms * 0.22 && preHfRmsAtF < preRmsAtF * 0.25));
+    const useFrame = onTail ? bestHfFrame : bestFrame;
+    const mag = mags[useFrame]!;
+    const preMag = onTail ? mags[Math.max(0, f - 2)]! : null;
+    const bodyStart = frameStarts[useFrame]!;
     const bodySlice = buf.subarray(bodyStart, bodyStart + frameSize);
 
     let power = 1e-12;
     let weighted = 0;
-    let low = 0;
+    let low180 = 0;
+    let low350 = 0;
+    let high5500 = 0;
     for (let i = 0; i < mag.length; i++) {
-      const energy = mag[i]! * mag[i]!;
+      const rawPow = mag[i]! * mag[i]!;
+      const energy = preMag ? Math.max(0, rawPow - preMag[i]! * preMag[i]!) : rawPow;
       const freq = i * binHz;
       power += energy;
       weighted += energy * freq;
-      if (freq < 180) low += energy;
+      if (freq < 180) low180 += energy;
+      if (freq < 350) low350 += energy;
+      if (freq >= 5500) high5500 += energy;
     }
+
+    // Fallback to raw spectrum if pre-frame subtraction cancelled everything
+    if (preMag && power <= 1e-10) {
+      power = 1e-12;
+      weighted = 0;
+      low180 = 0;
+      low350 = 0;
+      high5500 = 0;
+      for (let i = 0; i < mag.length; i++) {
+        const energy = mag[i]! * mag[i]!;
+        const freq = i * binHz;
+        power += energy;
+        weighted += energy * freq;
+        if (freq < 180) low180 += energy;
+        if (freq < 350) low350 += energy;
+        if (freq >= 5500) high5500 += energy;
+      }
+    }
+
+    const decayMs = measureDecayMs(onTail ? hfRmsArr : rmsArr, useFrame);
     // Normalize ZCR to 48 kHz equivalent so thresholds work identically at 22.05 kHz and 48 kHz
     const normZcr = zeroCrossingRate(bodySlice) * (sampleRate / 48000);
-    const hit = classifyBeat(weighted / power, low / power, normZcr);
+    const hit = classifyBeat(weighted / power, low180 / power, normZcr, {
+      decayMs,
+      lowMidFraction: low350 / power,
+      highFraction: high5500 / power,
+    });
     rawHits.push({ timeSec: nowSec, hit });
     lastHitSec = nowSec;
   }
