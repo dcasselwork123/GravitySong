@@ -85,22 +85,69 @@ def quantize_midi(hz: float, root: int, scale: list[int]) -> int | None:
     return best
 
 
+def snap_melody_pitch(corrected_midi: float, root: int, scale: list[int]) -> int:
+    nearest_chromatic = int(round(corrected_midi))
+    chromatic_dist = abs(corrected_midi - nearest_chromatic)
+    nearest_scale = nearest_chromatic
+    best_scale_dist = 999.0
+    base = int(math.floor(corrected_midi))
+    for cand in range(base - 2, base + 4):
+        if (cand - root + 120) % 12 in scale:
+            d = abs(cand - corrected_midi)
+            if d < best_scale_dist:
+                best_scale_dist = d
+                nearest_scale = cand
+    if best_scale_dist <= 0.40 and best_scale_dist <= chromatic_dist + 1e-9:
+        return nearest_scale
+    if abs(chromatic_dist - 0.5) <= 0.01 and best_scale_dist <= 0.51:
+        return nearest_scale
+    return nearest_chromatic
+
+
+def resolve_melody_pitches(raw_midis: list[float], root: int, scale: list[int]) -> list[int]:
+    if not raw_midis:
+        return []
+    offset = float(np.median([m - round(m) for m in raw_midis])) if len(raw_midis) >= 3 else 0.0
+    corrected = [m - offset for m in raw_midis]
+    notes = [snap_melody_pitch(m, root, scale) for m in corrected]
+    for i in range(len(corrected) - 1):
+        diff = corrected[i + 1] - corrected[i]
+        abs_diff = abs(diff)
+        if abs_diff <= 0.40 and notes[i] != notes[i + 1]:
+            unified = snap_melody_pitch((corrected[i] + corrected[i + 1]) / 2.0, root, scale)
+            notes[i] = unified
+            notes[i + 1] = unified
+        elif abs_diff >= 0.90 and notes[i] == notes[i + 1]:
+            shared = notes[i]
+            err_a = abs(corrected[i] - shared)
+            err_b = abs(corrected[i + 1] - shared)
+            if diff > 0:
+                if err_a > err_b:
+                    notes[i] = shared - 1
+                else:
+                    notes[i + 1] = shared + 1
+            else:
+                if err_a > err_b:
+                    notes[i] = shared + 1
+                else:
+                    notes[i + 1] = shared - 1
+    return notes
+
+
 def midi_to_strudel(m: int) -> str:
     return f"{NOTE_NAMES[m % 12]}{(m // 12) - 1}"
 
 
-def yin_pitch(frame: np.ndarray, sr: int = SR) -> float:
+def yin_pitch(frame: np.ndarray, sr: int = SR, min_rms: float = 0.012) -> float:
     rms = float(np.sqrt(np.mean(frame ** 2)))
-    if rms < 0.025:
+    if rms < min_rms:
         return 0.0
     half = len(frame) // 2
     min_lag = max(2, int(sr / 1000))
     max_lag = min(half - 2, int(sr / 65))
     if max_lag <= min_lag + 2:
         return 0.0
-    # Fast vectorized difference function via FFT autocorrelation
-    x = frame[:half]
-    # Use direct difference on decimated/full half (half=1024 is <0.3ms in numpy!)
+    # Use direct difference on half (half=1024 is <0.3ms in numpy!)
     diff = np.zeros(max_lag + 1, dtype=np.float64)
     for tau in range(1, max_lag + 1):
         d = frame[:half] - frame[tau:tau + half]
@@ -123,6 +170,24 @@ def yin_pitch(frame: np.ndarray, sr: int = SR) -> float:
             best_tau = idx
     if best_tau < min_lag:
         return 0.0
+
+    # Subharmonic / octave-down guard: prefer shorter lag if half/third lag has a genuine valley
+    for div in (2, 3):
+        center = int(round(best_tau / div))
+        if center < min_lag + 1:
+            continue
+        lo = max(min_lag, center - 3)
+        hi = min(max_lag - 1, center + 3)
+        best_c = lo + int(np.argmin(cmndf[lo:hi + 1]))
+        if (
+            cmndf[best_c] < 0.28
+            and cmndf[best_c] <= cmndf[best_tau] + 0.14
+            and cmndf[best_c] <= cmndf[best_c - 1]
+            and cmndf[best_c] <= cmndf[best_c + 1]
+        ):
+            best_tau = best_c
+            break
+
     s0, s1, s2 = cmndf[best_tau - 1], cmndf[best_tau], cmndf[best_tau + 1]
     denom = 2.0 * (s0 - 2.0 * s1 + s2)
     shift = (s0 - s2) / denom if abs(denom) > 1e-9 else 0.0
@@ -165,6 +230,51 @@ def snap_bars_power_of_two(duration_sec: float, bpm: float) -> int:
     return 8
 
 
+def split_legato_region(
+    midis: list[float | None],
+    rms_list: list[float],
+    start_idx: int,
+    end_idx: int,
+    hop_sec: float,
+) -> list[tuple[int, int]]:
+    min_hold = max(4, int(math.ceil(0.085 / hop_sec)))
+    if end_idx - start_idx + 1 < min_hold * 2:
+        return [(start_idx, end_idx)]
+    region_peak_rms = max((rms_list[k] for k in range(start_idx, end_idx + 1)), default=0.0)
+    pre_win = max(3, int(round(0.055 / hop_sec)))
+    result: list[tuple[int, int]] = []
+    cur_start = start_idx
+    while end_idx - cur_start + 1 >= min_hold * 2:
+        skip = min(min_hold // 2, int(round(0.04 / hop_sec)))
+        split_at = -1
+        for i in range(cur_start + min_hold, end_idx - min_hold + 2):
+            ref_slice = [midis[k] for k in range(cur_start + skip, i) if midis[k] is not None]
+            if not ref_slice:
+                continue
+            ref_midi = float(np.median(ref_slice))
+            next_slice = [midis[k] for k in range(i, i + min_hold) if midis[k] is not None]
+            if len(next_slice) < min_hold:
+                continue
+            next_rms = [rms_list[k] for k in range(i, i + min_hold) if midis[k] is not None]
+            if region_peak_rms > 0 and float(np.median(next_rms)) < region_peak_rms * 0.25:
+                continue
+            next_med = float(np.median(next_slice))
+            if abs(next_med - ref_midi) < 1.8:
+                continue
+            pre_slice = [midis[k] for k in range(max(cur_start, i - pre_win), i) if midis[k] is not None]
+            if not pre_slice or abs(next_med - float(np.median(pre_slice))) < 1.2:
+                continue
+            if all(abs(m - next_med) <= 0.65 and abs(m - ref_midi) >= 1.2 for m in next_slice):
+                split_at = i
+                break
+        if split_at < 0:
+            break
+        result.append((cur_start, split_at - 1))
+        cur_start = split_at
+    result.append((cur_start, end_idx))
+    return result
+
+
 def analyze_hum(x: np.ndarray, bpm: float, key_str: str) -> dict:
     trimmed = trim_silence(x, SR)
     if len(trimmed) == 0:
@@ -175,6 +285,7 @@ def analyze_hum(x: np.ndarray, bpm: float, key_str: str) -> dict:
 
     win = 2048
     hop = 512
+    hop_sec = hop / SR
     rms_win = max(64, int(round(SR * 0.01)))
     if len(xf) < win:
         xf = np.pad(xf, (0, win - len(xf)))
@@ -184,29 +295,48 @@ def analyze_hum(x: np.ndarray, bpm: float, key_str: str) -> dict:
     bar_sec = (60.0 / safe_bpm) * 4.0
     step_sec = bar_sec / 16.0
 
-    frames: list[tuple[float, float, int | None]] = []
-    for start in range(0, len(xf) - win + 1, hop):
+    starts = list(range(0, len(xf) - win + 1, hop))
+    if not starts:
+        return {"ok": False, "error": "No pitched humming detected — try humming a bit closer to the mic."}
+
+    local_rms_list: list[float] = []
+    for start in starts:
         center = start + (win // 2)
         r0 = max(0, center - rms_win // 2)
         r1 = min(len(xf), center + rms_win // 2)
-        local_rms = float(np.sqrt(np.mean(xf[r0:r1] ** 2))) if r1 > r0 else 0.0
-        note: int | None = None
-        if local_rms >= 0.025:
-            hz = yin_pitch(xf[start:start + win], SR)
-            note = quantize_midi(hz, root, scale)
-        frames.append((center / SR, local_rms, note))
+        local_rms_list.append(float(np.sqrt(np.mean(xf[r0:r1] ** 2))) if r1 > r0 else 0.0)
 
-    # Smooth isolated 1-frame pitch glitches (preserve None gaps)
-    notes_list: list[int | None] = [f[2] for f in frames]
-    for i in range(1, len(notes_list) - 1):
-        prev_n, cur_n, next_n = notes_list[i - 1], notes_list[i], notes_list[i + 1]
-        if prev_n is not None and cur_n is not None and next_n is not None:
-            if prev_n == next_n and cur_n != prev_n:
-                notes_list[i] = prev_n
-            elif abs(cur_n - prev_n) >= 10 and abs(cur_n - next_n) >= 10 and abs(prev_n - next_n) <= 5:
-                notes_list[i] = int(round((prev_n + next_n) / 2.0))
+    rms_sorted = sorted(local_rms_list)
+    p15 = rms_sorted[int(len(rms_sorted) * 0.15)]
+    p90 = rms_sorted[int(len(rms_sorted) * 0.90)]
+    min_rms = max(0.010, min(p15 * 2.2, p90 * 0.08))
 
-    segments: list[tuple[int, int, int]] = []
+    frames: list[tuple[float, float]] = []
+    midis_list: list[float | None] = []
+    for idx, start in enumerate(starts):
+        center = start + (win // 2)
+        lr = local_rms_list[idx]
+        m: float | None = None
+        if lr >= min_rms:
+            hz = yin_pitch(xf[start:start + win], SR, min_rms)
+            if hz > 0 and math.isfinite(hz):
+                m = 69.0 + 12.0 * math.log2(hz / 440.0)
+        frames.append((center / SR, lr))
+        midis_list.append(m)
+
+    # Smooth isolated 1-frame pitch glitches (preserve real silence gaps)
+    for i in range(1, len(midis_list) - 1):
+        prev_m, cur_m, next_m = midis_list[i - 1], midis_list[i], midis_list[i + 1]
+        if prev_m is not None and cur_m is not None and next_m is not None:
+            if abs(cur_m - prev_m) >= 5.0 and abs(cur_m - next_m) >= 5.0 and abs(prev_m - next_m) <= 2.5:
+                midis_list[i] = (prev_m + next_m) / 2.0
+        elif prev_m is not None and cur_m is None and next_m is not None:
+            neighbor_rms = (frames[i - 1][1] + frames[i + 1][1]) / 2.0
+            if frames[i][1] >= neighbor_rms * 0.65 and abs(prev_m - next_m) <= 2.0:
+                midis_list[i] = (prev_m + next_m) / 2.0
+
+    # Primary segmentation: split on unvoiced gaps or clear RMS dip-then-rise re-articulations
+    voiced_regions: list[tuple[int, int]] = []
     active: dict | None = None
 
     def flush_active(override_end: int | None = None) -> None:
@@ -214,18 +344,16 @@ def analyze_hum(x: np.ndarray, bpm: float, key_str: str) -> dict:
         if active is None:
             return
         end_idx = max(active["start"], override_end) if override_end is not None else active["end"]
-        segments.append((active["note"], active["start"], end_idx))
+        voiced_regions.append((active["start"], end_idx))
         active = None
 
-    for i, (t_sec, local_rms, _) in enumerate(frames):
-        n = notes_list[i]
-        if n is None:
+    for i, (t_sec, local_rms) in enumerate(frames):
+        m = midis_list[i]
+        if m is None:
             flush_active()
             continue
-        if active is None or n != active["note"]:
-            flush_active()
+        if active is None:
             active = {
-                "note": n,
                 "start": i,
                 "end": i,
                 "peak": local_rms,
@@ -234,12 +362,11 @@ def analyze_hum(x: np.ndarray, bpm: float, key_str: str) -> dict:
                 "last_onset": t_sec,
             }
             continue
-        had_dip = active["min_rms"] < active["peak"] * 0.55
-        rose_after = local_rms > active["min_rms"] * 1.55
-        if had_dip and rose_after and (t_sec - active["last_onset"]) >= 0.065:
+        had_dip = active["min_rms"] < active["peak"] * 0.45
+        rose_after = local_rms > active["min_rms"] * 1.8 and local_rms > active["peak"] * 0.55
+        if had_dip and rose_after and (t_sec - active["last_onset"]) >= 0.08:
             flush_active(max(active["start"], active["min_idx"] - 1))
             active = {
-                "note": n,
                 "start": i,
                 "end": i,
                 "peak": local_rms,
@@ -258,27 +385,49 @@ def analyze_hum(x: np.ndarray, bpm: float, key_str: str) -> dict:
             active["min_idx"] = i
     flush_active()
 
-    if not segments:
+    if not voiced_regions:
         return {"ok": False, "error": "No pitched humming detected — try humming a bit closer to the mic."}
 
-    filtered = [s for s in segments if (s[2] - s[1] + 1) >= 2]
-    kept = filtered if filtered else segments
+    # Secondary segmentation: split continuously voiced regions on deliberate legato pitch changes
+    split_regions: list[tuple[int, int]] = []
+    for (s, e) in voiced_regions:
+        split_regions.extend(split_legato_region(midis_list, local_rms_list, s, e, hop_sec))
 
-    hop_sec = hop / SR
-    t0 = frames[kept[0][1]][0]
+    min_seg_frames = max(2, int(round(0.055 / hop_sec)))
+    filtered = [seg for seg in split_regions if (seg[1] - seg[0] + 1) >= min_seg_frames]
+    kept = filtered if filtered else split_regions
+
+    t0 = frames[kept[0][0]][0]
+    raw_segments: list[tuple[float, int, int, float, float]] = []
+    for (s, e) in kept:
+        length = e - s + 1
+        skip_s = min(length // 4, int(round(0.045 / hop_sec)))
+        skip_e = min(length // 5, int(round(0.030 / hop_sec)))
+        core_s = s + skip_s
+        core_e = max(core_s, e - skip_e)
+        core_midis = [midis_list[k] for k in range(core_s, core_e + 1) if midis_list[k] is not None]
+        if not core_midis:
+            continue
+        med_midi = float(np.median(core_midis))
+        raw_segments.append((med_midi, s, e, max(0.0, frames[s][0] - t0), max(hop_sec, frames[e][0] - t0 + hop_sec)))
+
+    if not raw_segments:
+        return {"ok": False, "error": "No pitched humming detected — try humming a bit closer to the mic."}
+
+    resolved_notes = resolve_melody_pitches([seg[0] for seg in raw_segments], root, scale)
     timed = [
-        (n, max(0.0, frames[s][0] - t0), max(hop_sec, frames[e][0] - t0 + hop_sec))
-        for (n, s, e) in kept
+        (resolved_notes[idx], seg[1], seg[2], seg[3], seg[4])
+        for idx, seg in enumerate(raw_segments)
     ]
 
-    take_dur = max(len(trimmed) / SR - t0, timed[-1][2])
+    take_dur = max(len(trimmed) / SR - t0, timed[-1][4])
     bars = snap_bars_power_of_two(take_dur, safe_bpm)
     total_steps = bars * 16
 
-    quantized: list[list[int]] = []
-    for (n, start_sec, end_sec) in timed:
+    placed: list[tuple[int, int, int, int, float, float]] = []
+    for (n, s_idx, e_idx, start_sec, end_sec) in timed:
         start_step = max(0, int(round(start_sec / step_sec)))
-        prev = quantized[-1] if quantized else None
+        prev = placed[-1] if placed else None
         if start_step >= total_steps:
             if prev is None or prev[1] < total_steps - 1:
                 start_step = total_steps - 1
@@ -288,10 +437,21 @@ def analyze_hum(x: np.ndarray, bpm: float, key_str: str) -> dict:
             start_step = prev[1] + 1
             if start_step >= total_steps:
                 continue
-        if prev is not None and prev[1] + prev[2] > start_step:
-            prev[2] = max(1, start_step - prev[1])
-        dur_steps = max(1, int(round((end_sec - start_sec) / step_sec)))
-        dur_steps = max(1, min(dur_steps, total_steps - start_step))
+        placed.append((n, start_step, s_idx, e_idx, start_sec, end_sec))
+
+    quantized: list[list[int]] = []
+    for idx, (n, start_step, _s_idx, e_idx, start_sec, end_sec) in enumerate(placed):
+        nxt = placed[idx + 1] if idx + 1 < len(placed) else None
+        avail = max(1, nxt[1] - start_step) if nxt is not None else max(1, total_steps - start_step)
+        if nxt is not None:
+            silent_frames = sum(1 for k in range(e_idx + 1, nxt[2]) if local_rms_list[k] < min_rms)
+            silent_gap_sec = silent_frames * hop_sec
+            if silent_gap_sec < step_sec:
+                dur_steps = avail
+            else:
+                dur_steps = max(1, min(avail, int(round((end_sec - start_sec + 0.035) / step_sec))))
+        else:
+            dur_steps = max(1, min(avail, int(round((end_sec - start_sec + 0.035) / step_sec))))
         quantized.append([n, start_step, dur_steps])
 
     if not quantized:

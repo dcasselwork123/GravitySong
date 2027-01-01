@@ -1,9 +1,13 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   analyzeBeatboxTake,
   analyzeHumBuffer,
   analyzeHumTake,
   estimateBpmFromOnsets,
+  estimateGlobalTuningOffset,
+  resolveMelodyPitches,
   snapBarsToPowerOfTwo,
 } from "./performCapture";
 import { isValidPerformClip } from "./clipValidator";
@@ -44,6 +48,38 @@ function synthNotes(notes: SynthNoteSpec[], totalSec: number, sr = SR): Float32A
     }
   }
   return buf;
+}
+
+/** Decodes a 16-bit PCM WAV file and returns its left channel normalized to [-1, 1]. */
+function loadWavLeftChannel(filename: string): { samples: Float32Array; sampleRate: number } {
+  const buf = readFileSync(resolve(__dirname, "fixtures", filename));
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  let sampleRate = 48000;
+  let numChannels = 1;
+  let dataOffset = 44;
+  let dataSize = buf.byteLength - 44;
+
+  let offset = 12;
+  while (offset + 8 <= buf.byteLength) {
+    const id = buf.toString("ascii", offset, offset + 4);
+    const size = view.getUint32(offset + 4, true);
+    if (id === "fmt ") {
+      numChannels = view.getUint16(offset + 10, true);
+      sampleRate = view.getUint32(offset + 12, true);
+    } else if (id === "data") {
+      dataOffset = offset + 8;
+      dataSize = size;
+      break;
+    }
+    offset += 8 + size + (size % 2);
+  }
+
+  const totalFrames = Math.floor(dataSize / (2 * numChannels));
+  const samples = new Float32Array(totalFrames);
+  for (let i = 0; i < totalFrames; i++) {
+    samples[i] = view.getInt16(dataOffset + i * 2 * numChannels, true) / 32768;
+  }
+  return { samples, sampleRate };
 }
 
 /** Parses non-rest note tokens from a Strudel `note("...")` clip. */
@@ -257,5 +293,154 @@ describe("performCapture hum/instrument transcription", () => {
     const firstLayer = res.clip.match(/s\("([^"]+)"\)/);
     expect(firstLayer).not.toBeNull();
     expect(firstLayer![1]!.split(" ")).toHaveLength(32);
+  });
+
+  it("splits deliberate legato pitch changes inside a continuously voiced phrase", () => {
+    // 4 continuous quarter notes (0.5s each) at 120 BPM with zero silence gap
+    const pitches = [60, 64, 67, 72];
+    const totalSec = 2.0;
+    const buf = new Float32Array(Math.ceil(totalSec * SR));
+    let phase = 0;
+    for (let i = 0; i < buf.length; i++) {
+      const idx = Math.min(3, Math.floor((i / SR) / 0.5));
+      const hz = midiToHz(pitches[idx]!);
+      phase += (2 * Math.PI * hz) / SR;
+      buf[i] = 0.35 * (Math.sin(phase) + 0.25 * Math.sin(2 * phase));
+    }
+    const clip = analyzeHumBuffer(buf, SR, 120, "C major");
+    expect(isValidPerformClip(clip)).toBe(true);
+    const tokens = extractNoteTokens(clip);
+    expect(tokens).toHaveLength(4);
+    expect(tokens.map((t) => Number(t.split("@")[0]))).toEqual(pitches);
+  });
+
+  it("applies global tuning offset correction for a consistently sharp or flat singer", () => {
+    // Consistently +38 cents sharp across 4 notes, with note 3 slightly sharper (+54 cents)
+    // Without global offset correction, note 3 (64.54) would round to 65 instead of 64.
+    const rawPitches = [60.38, 62.38, 64.54, 67.36];
+    expect(estimateGlobalTuningOffset([60.38, 62.38, 64.54, 67.36])).toBeCloseTo(0.37, 2);
+
+    const specs: SynthNoteSpec[] = rawPitches.map((midi, i) => ({
+      midi,
+      startSec: 0.1 + i * 0.25,
+      durationSec: 0.21,
+    }));
+    const audio = synthNotes(specs, 1.4);
+    const clip = analyzeHumBuffer(audio, SR, 120, "C major");
+
+    expect(isValidPerformClip(clip)).toBe(true);
+    const pitches = extractNoteTokens(clip).map((t) => Number(t.split("@")[0]));
+    expect(pitches).toEqual([60, 62, 64, 67]);
+  });
+
+  it("keeps chromatic notes outside the song key instead of pulling them onto scale tones", () => {
+    // C major does NOT contain F#4 (66) or Ab4 (68); even sung slightly off-key (±15 cents),
+    // they must stay chromatic rather than snapping to F4/G4/A4.
+    const sung = [60.0, 66.15, 68.0 - 0.15, 72.0];
+    const specs: SynthNoteSpec[] = sung.map((midi, i) => ({
+      midi,
+      startSec: 0.1 + i * 0.25,
+      durationSec: 0.21,
+    }));
+    const audio = synthNotes(specs, 1.4);
+    const clip = analyzeHumBuffer(audio, SR, 120, "C major");
+
+    expect(isValidPerformClip(clip)).toBe(true);
+    const pitches = extractNoteTokens(clip).map((t) => Number(t.split("@")[0]));
+    expect(pitches).toEqual([60, 66, 68, 72]);
+  });
+
+  it("snaps slightly off-key notes to the intended semitone and keeps consecutive interval consistency", () => {
+    // Notes off by ±25-30 cents around C4, D4, E4, G4 snap cleanly to [60, 62, 64, 67]
+    const sung = [60.25, 61.72, 64.28, 66.75];
+    const specs: SynthNoteSpec[] = sung.map((midi, i) => ({
+      midi,
+      startSec: 0.1 + i * 0.25,
+      durationSec: 0.21,
+    }));
+    const audio = synthNotes(specs, 1.4);
+    const clip = analyzeHumBuffer(audio, SR, 120, "C major");
+
+    expect(isValidPerformClip(clip)).toBe(true);
+    const pitches = extractNoteTokens(clip).map((t) => Number(t.split("@")[0]));
+    expect(pitches).toEqual([60, 62, 64, 67]);
+
+    // Consecutive notes within 40 cents across a .5 boundary unify to the same MIDI note
+    expect(resolveMelodyPitches([60.0, 64.35, 64.60, 67.0], "C major")).toEqual([60, 64, 64, 67]);
+    // Consecutive notes differing by >= 0.90 semitones keep their semitone difference
+    expect(resolveMelodyPitches([58.0, 60.52, 61.45, 67.0], "C major")).toEqual([58, 60, 61, 67]);
+  });
+
+  it("does not split a single held note due to slow pitch drift or vibrato", () => {
+    // One 0.7s held note with gentle ±0.5 semitone vibrato and a 1.9-semitone slow linear drift
+    const totalSec = 0.9;
+    const buf = new Float32Array(Math.ceil(totalSec * SR));
+    let phase = 0;
+    const i0 = Math.round(0.1 * SR);
+    const i1 = Math.round(0.8 * SR);
+    for (let i = i0; i < i1; i++) {
+      const u = (i - i0) / (i1 - i0);
+      const midi = 60 + 1.9 * u + 0.35 * Math.sin(2 * Math.PI * 5.5 * (i / SR));
+      const hz = midiToHz(midi);
+      phase += (2 * Math.PI * hz) / SR;
+      buf[i] = 0.35 * (Math.sin(phase) + 0.25 * Math.sin(2 * phase));
+    }
+    const clip = analyzeHumBuffer(buf, SR, 120, "C major");
+    expect(isValidPerformClip(clip)).toBe(true);
+    expect(extractNoteTokens(clip)).toHaveLength(1);
+  });
+
+  it("transcribes real voice fixture voice-melody-13notes.wav faithfully across C minor, G minor and C major", () => {
+    const { samples, sampleRate } = loadWavLeftChannel("voice-melody-13notes.wav");
+    const expectedPitches = [45, 48, 53, 56, 54, 51, 48, 45, 46, 50, 55, 57, 57];
+
+    for (const key of ["C minor", "G minor", "C major"]) {
+      const res = analyzeHumTake(samples, sampleRate, 104, key, { estimateTempo: true });
+
+      expect(isValidPerformClip(res.clip)).toBe(true);
+      expect(res.bpm).toBeGreaterThanOrEqual(95);
+      expect(res.bpm).toBeLessThanOrEqual(115);
+      expect(res.bars).toBe(2);
+      expect(res.clip).toMatch(/\.slow\(2\)$/);
+
+      // No spurious rest between note 1 and note 2
+      expect(res.clip).toMatch(/^note\("45@2 48@2 /);
+
+      const tokens = extractNoteTokens(res.clip);
+      expect(tokens).toHaveLength(13);
+      expect(totalTokenWeight(res.clip)).toBe(32);
+
+      // Most notes should have sustained @N weights rather than staccato 1-step blips
+      const weightedCount = tokens.filter((t) => /@[2-9]/.test(t)).length;
+      expect(weightedCount).toBeGreaterThanOrEqual(11);
+
+      const actualPitches = tokens.map((t) => Number(t.split("@")[0]));
+      expect(actualPitches).toEqual(expectedPitches);
+    }
+  });
+
+  it("transcribes real voice fixture voice-melody-take1.wav without dropped notes or octave errors across keys", () => {
+    const { samples, sampleRate } = loadWavLeftChannel("voice-melody-take1.wav");
+    const expectedContour = [46, 49, 52, 57, 54, 52, 49, 46, 47, 51, 54, 58, 56];
+
+    for (const key of ["C minor", "G minor", "C major"]) {
+      const res = analyzeHumTake(samples, sampleRate, 128, key);
+
+      expect(isValidPerformClip(res.clip)).toBe(true);
+      expect(res.bars).toBe(2);
+      expect(res.clip).toMatch(/\.slow\(2\)$/);
+
+      const tokens = extractNoteTokens(res.clip);
+      expect(tokens).toHaveLength(13);
+      expect(totalTokenWeight(res.clip)).toBe(32);
+
+      const actualPitches = tokens.map((t) => Number(t.split("@")[0]));
+      // No spurious low octave-error notes like MIDI 38
+      expect(Math.min(...actualPitches)).toBeGreaterThanOrEqual(43);
+
+      for (let i = 0; i < expectedContour.length; i++) {
+        expect(Math.abs(actualPitches[i]! - expectedContour[i]!)).toBeLessThanOrEqual(1);
+      }
+    }
   });
 });

@@ -11,19 +11,109 @@ const scales: Record<string, number[]> = {
   "minor pentatonic": [0, 3, 5, 7, 10], "major pentatonic": [0, 2, 4, 7, 9],
 };
 
+function parseKeyScale(key: string): { root: number; scale: number[] } | null {
+  const match = key.trim().replace("♭", "b").replace("♯", "#").match(/^([a-g])([#b]?)\s*(.*)$/i);
+  if (!match) return null;
+  const root = (roots[match[1]!.toLowerCase()]! + (match[2] === "#" ? 1 : match[2] ? -1 : 0) + 12) % 12;
+  const mode = match[3]!.toLowerCase();
+  const scale =
+    (Object.hasOwn(scales, mode) ? scales[mode] : undefined) ??
+    (/^(m|min|minor|aeolian)$/.test(mode) ? scales.minor! : scales.major!);
+  return { root, scale };
+}
+
 export function quantizePitch(hz: number, key: string): number | null {
   if (!(hz > 0 && Number.isFinite(hz))) return null;
   const midi = 69 + 12 * Math.log2(hz / 440);
-  const match = key.trim().replace("♭", "b").replace("♯", "#").match(/^([a-g])([#b]?)\s*(.*)$/i);
-  if (!match) return Math.round(midi);
-  const root = roots[match[1]!.toLowerCase()]! + (match[2] === "#" ? 1 : match[2] ? -1 : 0);
-  const mode = match[3]!.toLowerCase();
-  const scale = (Object.hasOwn(scales, mode) ? scales[mode] : undefined) ?? (/^(m|min|minor|aeolian)$/.test(mode) ? scales.minor! : scales.major!);
+  const parsed = parseKeyScale(key);
+  if (!parsed) return Math.round(midi);
+  const { root, scale } = parsed;
   let best = Infinity;
   for (let note = Math.floor(midi) - 3; note <= midi + 3; note++) {
     if (scale.includes((note - root + 120) % 12) && Math.abs(note - midi) < Math.abs(best - midi)) best = note;
   }
   return best;
+}
+
+/**
+ * Estimates one global tuning offset (in semitones) for a take as the median
+ * of each segment's deviation from its nearest chromatic semitone.
+ */
+export function estimateGlobalTuningOffset(rawMidis: number[]): number {
+  if (rawMidis.length < 3) return 0;
+  const devs = rawMidis.map((m) => m - Math.round(m));
+  return medianNumber(devs);
+}
+
+/**
+ * Picks the nearest chromatic semitone for an offset-corrected continuous MIDI pitch,
+ * snapping to the nearest note of `key` only when that scale note is within ~40 cents
+ * and no farther than the nearest chromatic semitone (or on an exact half-semitone tie).
+ */
+export function snapMelodyPitch(correctedMidi: number, key: string): number {
+  const nearestChromatic = Math.round(correctedMidi);
+  const chromaticDist = Math.abs(correctedMidi - nearestChromatic);
+  const parsed = parseKeyScale(key);
+  if (!parsed) return nearestChromatic;
+
+  const { root, scale } = parsed;
+  let nearestScale = nearestChromatic;
+  let bestScaleDist = Infinity;
+  const base = Math.floor(correctedMidi);
+  for (let note = base - 2; note <= base + 3; note++) {
+    if (scale.includes((note - root + 120) % 12)) {
+      const dist = Math.abs(note - correctedMidi);
+      if (dist < bestScaleDist) {
+        bestScaleDist = dist;
+        nearestScale = note;
+      }
+    }
+  }
+
+  if (bestScaleDist <= 0.40 && bestScaleDist <= chromaticDist + 1e-9) {
+    return nearestScale;
+  }
+  if (Math.abs(chromaticDist - 0.5) <= 0.01 && bestScaleDist <= 0.51) {
+    return nearestScale;
+  }
+  return nearestChromatic;
+}
+
+/**
+ * Converts per-segment continuous MIDI pitches into discrete MIDI notes:
+ * 1. Estimates and removes one robust global tuning offset.
+ * 2. Picks nearest chromatic semitone with conservative key snapping.
+ * 3. Runs a light consecutive-note consistency pass without changing contour.
+ */
+export function resolveMelodyPitches(rawMidis: number[], key: string): number[] {
+  if (rawMidis.length === 0) return [];
+  const offset = estimateGlobalTuningOffset(rawMidis);
+  const corrected = rawMidis.map((m) => m - offset);
+  const notes = corrected.map((m) => snapMelodyPitch(m, key));
+
+  for (let i = 0; i < corrected.length - 1; i++) {
+    const diff = corrected[i + 1]! - corrected[i]!;
+    const absDiff = Math.abs(diff);
+
+    if (absDiff <= 0.40 && notes[i]! !== notes[i + 1]!) {
+      const unified = snapMelodyPitch((corrected[i]! + corrected[i + 1]!) / 2, key);
+      notes[i] = unified;
+      notes[i + 1] = unified;
+    } else if (absDiff >= 0.90 && notes[i]! === notes[i + 1]!) {
+      const shared = notes[i]!;
+      const errA = Math.abs(corrected[i]! - shared);
+      const errB = Math.abs(corrected[i + 1]! - shared);
+      if (diff > 0) {
+        if (errA > errB) notes[i] = shared - 1;
+        else notes[i + 1] = shared + 1;
+      } else {
+        if (errA > errB) notes[i] = shared + 1;
+        else notes[i + 1] = shared - 1;
+      }
+    }
+  }
+
+  return notes;
 }
 
 /**
@@ -104,6 +194,28 @@ export function pitchHz(samples: Float32Array, rate: number, minRms = 0.0035): n
     }
   }
   if (bestTau < minLag) return 0;
+
+  // Subharmonic / octave-down guard: if half-lag or third-lag also has a genuine
+  // periodicity valley, prefer the shorter lag (true fundamental) over an octave-down error.
+  for (const div of [2, 3]) {
+    const center = Math.round(bestTau / div);
+    if (center < minLag + 1) continue;
+    const lo = Math.max(minLag, center - 3);
+    const hi = Math.min(maxLag - 1, center + 3);
+    let bestC = lo;
+    for (let t = lo + 1; t <= hi; t++) {
+      if (cmndf[t]! < cmndf[bestC]!) bestC = t;
+    }
+    if (
+      cmndf[bestC]! < 0.28 &&
+      cmndf[bestC]! <= cmndf[bestTau]! + 0.14 &&
+      cmndf[bestC]! <= (cmndf[bestC - 1] ?? 1) &&
+      cmndf[bestC]! <= (cmndf[bestC + 1] ?? 1)
+    ) {
+      bestTau = bestC;
+      break;
+    }
+  }
 
   // Parabolic interpolation around bestTau for sub-sample frequency accuracy
   const s0 = cmndf[bestTau - 1] ?? cmndf[bestTau]!;
@@ -311,10 +423,108 @@ function windowRms(samples: Float32Array, start: number, end: number): number {
   return Math.sqrt(sumSq / (e - s));
 }
 
+function medianNumber(values: number[]): number {
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
+}
+
+interface PitchFrame {
+  timeSec: number;
+  localRms: number;
+  midi: number | null;
+}
+
+/**
+ * Splits a continuously voiced region only on deliberate legato pitch changes
+ * where both the preceding pitch and the new pitch are stable for >= ~85ms,
+ * while ignoring slow pitch drift, attack scoops, vibrato, and falling release tails.
+ */
+function splitLegatoRegion(
+  frames: PitchFrame[],
+  startIdx: number,
+  endIdx: number,
+  hopSec: number
+): Array<{ startIdx: number; endIdx: number }> {
+  const minHold = Math.max(4, Math.ceil(0.085 / hopSec));
+  if (endIdx - startIdx + 1 < minHold * 2) {
+    return [{ startIdx, endIdx }];
+  }
+
+  let regionPeakRms = 0;
+  for (let k = startIdx; k <= endIdx; k++) {
+    if (frames[k]!.localRms > regionPeakRms) regionPeakRms = frames[k]!.localRms;
+  }
+  const preWin = Math.max(3, Math.round(0.055 / hopSec));
+
+  const result: Array<{ startIdx: number; endIdx: number }> = [];
+  let curStart = startIdx;
+
+  while (endIdx - curStart + 1 >= minHold * 2) {
+    const skip = Math.min(Math.floor(minHold / 2), Math.round(0.04 / hopSec));
+    let splitAt = -1;
+
+    for (let i = curStart + minHold; i <= endIdx - minHold + 1; i++) {
+      const refSlice: number[] = [];
+      for (let k = curStart + skip; k < i; k++) {
+        const m = frames[k]!.midi;
+        if (m !== null) refSlice.push(m);
+      }
+      if (refSlice.length === 0) continue;
+      const refMidi = medianNumber(refSlice);
+
+      const nextSlice: number[] = [];
+      const nextRms: number[] = [];
+      for (let k = i; k < i + minHold; k++) {
+        const m = frames[k]!.midi;
+        if (m !== null) {
+          nextSlice.push(m);
+          nextRms.push(frames[k]!.localRms);
+        }
+      }
+      if (nextSlice.length < minHold) continue;
+      // Ignore quiet falling release tails at the end of a note
+      if (regionPeakRms > 0 && medianNumber(nextRms) < regionPeakRms * 0.25) continue;
+
+      const nextMed = medianNumber(nextSlice);
+      if (Math.abs(nextMed - refMidi) < 1.8) continue;
+
+      // Require a genuine local transition (rejects slow gradual pitch drift)
+      const preSlice: number[] = [];
+      for (let k = Math.max(curStart, i - preWin); k < i; k++) {
+        const m = frames[k]!.midi;
+        if (m !== null) preSlice.push(m);
+      }
+      if (preSlice.length === 0) continue;
+      const preMed = medianNumber(preSlice);
+      if (Math.abs(nextMed - preMed) < 1.2) continue;
+
+      let stable = true;
+      for (const m of nextSlice) {
+        if (Math.abs(m - nextMed) > 0.65 || Math.abs(m - refMidi) < 1.2) {
+          stable = false;
+          break;
+        }
+      }
+      if (stable) {
+        splitAt = i;
+        break;
+      }
+    }
+
+    if (splitAt < 0) break;
+    result.push({ startIdx: curStart, endIdx: splitAt - 1 });
+    curStart = splitAt;
+  }
+
+  result.push({ startIdx: curStart, endIdx });
+  return result;
+}
+
 /**
  * Offline hum/instrument-to-MIDI-clip analyzer operating on a single captured PCM buffer.
- * Supports multi-bar takes (1/2/4/8 bars, no % 16 wrap), onset detection for re-struck
- * repeated pitches, Strudel `@N` note weights, and optional fresh-song tempo estimation.
+ * Supports multi-bar takes (1/2/4/8 bars, no % 16 wrap), onset/gap-based note segmentation
+ * with stable-middle pitch estimation, Strudel `@N` note weights, and optional tempo estimation.
  */
 export function analyzeHumTake(
   samples: Float32Array,
@@ -332,6 +542,7 @@ export function analyzeHumTake(
 
   const frameSize = sampleRate >= 32000 ? 2048 : 1024;
   const hop = frameSize >> 2;
+  const hopSec = hop / sampleRate;
   const rmsWin = Math.max(64, Math.round(sampleRate * 0.01));
 
   let buf = trimmed;
@@ -341,59 +552,59 @@ export function analyzeHumTake(
     buf = padded;
   }
 
-  interface PitchFrame {
-    timeSec: number;
-    localRms: number;
-    note: number | null;
-  }
-
-  const frames: PitchFrame[] = [];
-  let floor = 0.004;
-
+  // Pass 1: compute local RMS envelope and robust offline noise floor
+  // (immune to loud unvoiced consonant bursts that would poison a causal floor tracker).
+  const starts: number[] = [];
+  const localRmsList: number[] = [];
   for (let start = 0; start + frameSize <= buf.length; start += hop) {
-    const slice = buf.subarray(start, start + frameSize);
     const center = start + (frameSize >> 1);
-    const localRms = windowRms(buf, center - (rmsWin >> 1), center + (rmsWin >> 1));
-    const minRms = Math.max(0.0035, floor * 1.65);
+    starts.push(start);
+    localRmsList.push(windowRms(buf, center - (rmsWin >> 1), center + (rmsWin >> 1)));
+  }
+  if (starts.length === 0) return empty;
 
-    let note: number | null = null;
+  const sortedRms = [...localRmsList].sort((a, b) => a - b);
+  const p15 = sortedRms[Math.floor(sortedRms.length * 0.15)] ?? 0;
+  const p90 = sortedRms[Math.floor(sortedRms.length * 0.90)] ?? 0;
+  const minRms = Math.max(0.0035, Math.min(p15 * 2.2, p90 * 0.08));
+
+  // Pass 2: continuous YIN pitch per frame
+  const frames: PitchFrame[] = [];
+  for (let i = 0; i < starts.length; i++) {
+    const start = starts[i]!;
+    const center = start + (frameSize >> 1);
+    const localRms = localRmsList[i]!;
+    let midi: number | null = null;
     if (localRms >= minRms) {
-      const hz = pitchHz(slice, sampleRate, minRms);
-      note = quantizePitch(hz, key);
+      const hz = pitchHz(buf.subarray(start, start + frameSize), sampleRate, minRms);
+      if (hz > 0 && Number.isFinite(hz)) {
+        midi = 69 + 12 * Math.log2(hz / 440);
+      }
     }
-    if (note === null) {
-      floor += (localRms - floor) * 0.08;
-    }
-    frames.push({ timeSec: center / sampleRate, localRms, note });
+    frames.push({ timeSec: center / sampleRate, localRms, midi });
   }
 
-  if (frames.length === 0) return empty;
-
-  // Smooth isolated 1-frame pitch glitches (never fill unvoiced nulls so short gaps stay intact)
+  // Smooth isolated 1-frame pitch glitches (never fill real silence gaps)
   for (let i = 1; i < frames.length - 1; i++) {
-    const prev = frames[i - 1]!.note;
-    const cur = frames[i]!.note;
-    const next = frames[i + 1]!.note;
+    const prev = frames[i - 1]!.midi;
+    const cur = frames[i]!.midi;
+    const next = frames[i + 1]!.midi;
     if (prev !== null && cur !== null && next !== null) {
-      if (prev === next && cur !== prev) {
-        frames[i]!.note = prev;
-      } else if (Math.abs(cur - prev) >= 10 && Math.abs(cur - next) >= 10 && Math.abs(prev - next) <= 5) {
-        frames[i]!.note = Math.round((prev + next) / 2);
+      if (Math.abs(cur - prev) >= 5 && Math.abs(cur - next) >= 5 && Math.abs(prev - next) <= 2.5) {
+        frames[i]!.midi = (prev + next) / 2;
+      }
+    } else if (prev !== null && cur === null && next !== null) {
+      const neighborRms = (frames[i - 1]!.localRms + frames[i + 1]!.localRms) / 2;
+      if (frames[i]!.localRms >= neighborRms * 0.65 && Math.abs(prev - next) <= 2.0) {
+        frames[i]!.midi = (prev + next) / 2;
       }
     }
   }
 
-  // Segment frames into note events, splitting on unvoiced gaps, pitch changes,
-  // or RMS dip-then-rise re-articulation onsets.
-  interface RawSegment {
-    note: number;
-    startIdx: number;
-    endIdx: number;
-  }
-
-  const segments: RawSegment[] = [];
+  // Primary segmentation: split ONLY on unvoiced gaps or clear RMS dip-then-rise re-articulations
+  // (NOT on per-frame pitch drift/scoops).
+  const voicedRegions: Array<{ startIdx: number; endIdx: number }> = [];
   let active: {
-    note: number;
     startIdx: number;
     endIdx: number;
     peakRms: number;
@@ -405,32 +616,18 @@ export function analyzeHumTake(
   const flushActive = (overrideEndIdx?: number) => {
     if (!active) return;
     const endIdx = overrideEndIdx !== undefined ? Math.max(active.startIdx, overrideEndIdx) : active.endIdx;
-    segments.push({ note: active.note, startIdx: active.startIdx, endIdx });
+    voicedRegions.push({ startIdx: active.startIdx, endIdx });
     active = null;
   };
 
   for (let i = 0; i < frames.length; i++) {
     const f = frames[i]!;
-    if (f.note === null) {
+    if (f.midi === null) {
       flushActive();
       continue;
     }
     if (!active) {
       active = {
-        note: f.note,
-        startIdx: i,
-        endIdx: i,
-        peakRms: f.localRms,
-        minRmsSincePeak: f.localRms,
-        minIdxSincePeak: i,
-        lastOnsetSec: f.timeSec,
-      };
-      continue;
-    }
-    if (f.note !== active.note) {
-      flushActive();
-      active = {
-        note: f.note,
         startIdx: i,
         endIdx: i,
         peakRms: f.localRms,
@@ -441,14 +638,14 @@ export function analyzeHumTake(
       continue;
     }
 
-    // Same pitch: check for dip-then-rise re-articulation
-    const hadDip = active.minRmsSincePeak < active.peakRms * 0.55;
-    const roseAfterDip = f.localRms > active.minRmsSincePeak * 1.55;
-    const refractoryOk = f.timeSec - active.lastOnsetSec >= 0.065;
+    // Check for genuine dip-then-rise re-articulation (strict enough to ignore consonant plosive decay)
+    const hadDip = active.minRmsSincePeak < active.peakRms * 0.45;
+    const roseAfterDip =
+      f.localRms > active.minRmsSincePeak * 1.8 && f.localRms > active.peakRms * 0.55;
+    const refractoryOk = f.timeSec - active.lastOnsetSec >= 0.08;
     if (hadDip && roseAfterDip && refractoryOk) {
       flushActive(Math.max(active.startIdx, active.minIdxSincePeak - 1));
       active = {
-        note: f.note,
         startIdx: i,
         endIdx: i,
         peakRms: f.localRms,
@@ -472,18 +669,65 @@ export function analyzeHumTake(
   }
   flushActive();
 
-  if (segments.length === 0) return empty;
+  if (voicedRegions.length === 0) return empty;
 
-  // Drop 1-frame boundary transition glitches unless every segment is 1 frame
-  const filtered = segments.filter((s) => s.endIdx - s.startIdx + 1 >= 2);
-  const kept = filtered.length > 0 ? filtered : segments;
+  // Secondary segmentation: split continuously voiced regions on deliberate legato pitch changes
+  const splitRegions: Array<{ startIdx: number; endIdx: number }> = [];
+  for (const reg of voicedRegions) {
+    splitRegions.push(...splitLegatoRegion(frames, reg.startIdx, reg.endIdx, hopSec));
+  }
 
-  const hopSec = hop / sampleRate;
+  // Drop very short segments (< ~55ms) such as consonant bursts or brief transition glitches
+  const minSegFrames = Math.max(2, Math.round(0.055 / hopSec));
+  const filtered = splitRegions.filter((s) => s.endIdx - s.startIdx + 1 >= minSegFrames);
+  const kept = filtered.length > 0 ? filtered : splitRegions;
+
+  // Collect ONE core median continuous MIDI pitch per segment (skipping attack scoop & release tail),
+  // then resolve all pitches together using global tuning offset + chromatic-first conservative snap.
   const t0 = frames[kept[0]!.startIdx]!.timeSec;
-  const timedEvents = kept.map((seg) => ({
-    note: seg.note,
-    startSec: Math.max(0, frames[seg.startIdx]!.timeSec - t0),
-    endSec: Math.max(hopSec, frames[seg.endIdx]!.timeSec - t0 + hopSec),
+  const rawSegments: Array<{
+    medMidi: number;
+    startIdx: number;
+    endIdx: number;
+    startSec: number;
+    endSec: number;
+  }> = [];
+
+  for (const seg of kept) {
+    const len = seg.endIdx - seg.startIdx + 1;
+    const skipStart = Math.min(Math.floor(len * 0.25), Math.round(0.045 / hopSec));
+    const skipEnd = Math.min(Math.floor(len * 0.2), Math.round(0.03 / hopSec));
+    const coreStart = seg.startIdx + skipStart;
+    const coreEnd = Math.max(coreStart, seg.endIdx - skipEnd);
+
+    const coreMidis: number[] = [];
+    for (let k = coreStart; k <= coreEnd; k++) {
+      const m = frames[k]!.midi;
+      if (m !== null) coreMidis.push(m);
+    }
+    if (coreMidis.length === 0) continue;
+
+    rawSegments.push({
+      medMidi: medianNumber(coreMidis),
+      startIdx: seg.startIdx,
+      endIdx: seg.endIdx,
+      startSec: Math.max(0, frames[seg.startIdx]!.timeSec - t0),
+      endSec: Math.max(hopSec, frames[seg.endIdx]!.timeSec - t0 + hopSec),
+    });
+  }
+
+  if (rawSegments.length === 0) return empty;
+
+  const resolvedNotes = resolveMelodyPitches(
+    rawSegments.map((s) => s.medMidi),
+    key
+  );
+  const timedEvents = rawSegments.map((seg, i) => ({
+    note: resolvedNotes[i]!,
+    startIdx: seg.startIdx,
+    endIdx: seg.endIdx,
+    startSec: seg.startSec,
+    endSec: seg.endSec,
   }));
 
   const effectiveBpm = options?.estimateTempo
@@ -502,14 +746,21 @@ export function analyzeHumTake(
   const barSec = 240 / effectiveBpm;
   const stepSec = barSec / 16;
 
-  const quantized: WeightedMidiEvent[] = [];
+  // Map onsets to 16th steps (no bar-end wrap, no overlap)
+  const placed: Array<{
+    note: number;
+    startStep: number;
+    startIdx: number;
+    endIdx: number;
+    startSec: number;
+    endSec: number;
+  }> = [];
   for (const ev of timedEvents) {
     let startStep = Math.round(ev.startSec / stepSec);
     if (startStep < 0) startStep = 0;
 
-    const prev = quantized[quantized.length - 1];
+    const prev = placed[placed.length - 1];
     if (startStep >= totalSteps) {
-      // Never wrap to step 0: clamp to last free step or drop
       if (!prev || prev.startStep < totalSteps - 1) {
         startStep = totalSteps - 1;
       } else {
@@ -522,13 +773,44 @@ export function analyzeHumTake(
       if (startStep >= totalSteps) continue;
     }
 
-    if (prev && prev.startStep + prev.durationSteps > startStep) {
-      prev.durationSteps = Math.max(1, startStep - prev.startStep);
-    }
+    placed.push({
+      note: ev.note,
+      startStep,
+      startIdx: ev.startIdx,
+      endIdx: ev.endIdx,
+      startSec: ev.startSec,
+      endSec: ev.endSec,
+    });
+  }
 
-    const durSteps = Math.max(1, Math.round((ev.endSec - ev.startSec) / stepSec));
-    const clampedDur = Math.max(1, Math.min(durSteps, totalSteps - startStep));
-    quantized.push({ note: ev.note, startStep, durationSteps: clampedDur });
+  // Compute @N durations: sustain across short vocal articulation/breath gaps (silent gap < 1 step),
+  // preserve rests for genuine musical gaps.
+  const quantized: WeightedMidiEvent[] = [];
+  for (let i = 0; i < placed.length; i++) {
+    const cur = placed[i]!;
+    const next = placed[i + 1];
+    const availableSteps = next
+      ? Math.max(1, next.startStep - cur.startStep)
+      : Math.max(1, totalSteps - cur.startStep);
+
+    let durSteps: number;
+    if (next) {
+      let silentFrames = 0;
+      for (let k = cur.endIdx + 1; k < next.startIdx; k++) {
+        if (frames[k]!.localRms < minRms) silentFrames++;
+      }
+      const silentGapSec = silentFrames * hopSec;
+      if (silentGapSec < stepSec) {
+        durSteps = availableSteps;
+      } else {
+        const compensatedDurSec = cur.endSec - cur.startSec + 0.035;
+        durSteps = Math.max(1, Math.min(availableSteps, Math.round(compensatedDurSec / stepSec)));
+      }
+    } else {
+      const compensatedDurSec = cur.endSec - cur.startSec + 0.035;
+      durSteps = Math.max(1, Math.min(availableSteps, Math.round(compensatedDurSec / stepSec)));
+    }
+    quantized.push({ note: cur.note, startStep: cur.startStep, durationSteps: durSteps });
   }
 
   const clip = midiWeightedClip(quantized, bars);
