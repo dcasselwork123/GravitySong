@@ -89,7 +89,7 @@ Vite hot-reloads source edits. Changes to `vite.config.ts` need a dev server res
 
 ## AI provider rules
 
-- Default: the user's **Claude subscription through the Claude Code CLI**. The server removes Anthropic API key variables from the child environment. A persistent Haiku worker handles quick voice actions; Sonnet handles full-code generation and fallback.
+- Default: the user's **Claude subscription through the Claude Code CLI**. The server removes Anthropic API key variables from the child environment. A persistent Sonnet worker (`sonnet` alias, `--effort medium`) handles quick voice actions; Sonnet (`--effort medium`) also handles full-code generation and fallback. Override with `DISCO_CLAUDE_MODEL` / `DISCO_CLAUDE_EFFORT` if needed.
 - Optional alternative: **Antigravity OAuth quota** through `agy`, selected with the backend switch in the studio (default is Claude; the choice is saved in browser storage).
 - The **paid Gemini API is opt-in only**, behind the **AI Provider** setting. Never switch to it yourself, never fall back to it automatically, and **never add any per-use paid API**.
 - Gemini API keys, if the user explicitly opts in, are entered in the studio settings and stored in the browser.

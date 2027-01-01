@@ -6,6 +6,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { basename, dirname, extname, isAbsolute, normalize, relative, resolve } from "node:path";
 import { defineConfig, type Plugin } from "vite";
 import { validateSingRequest } from "./src/composer/singScore";
+import { DEFAULT_CLAUDE_EFFORT, DEFAULT_CLAUDE_MODEL, resolveClaudeConfig, type ClaudeEffortLevel } from "./src/gemini/claudeConfig";
 import {
   classifySingFailure,
   computeRenderTimeoutMs,
@@ -1251,7 +1252,8 @@ class PersistentClaudeWorker {
   private buffer = "";
   private turns = 0;
   private systemPrompt = "";
-  private model = "haiku";
+  private model = DEFAULT_CLAUDE_MODEL;
+  private effort: ClaudeEffortLevel = DEFAULT_CLAUDE_EFFORT;
   private pending: PendingTurn | null = null;
   private chain: Promise<unknown> = Promise.resolve();
   private readonly maxTurns = 8;
@@ -1274,19 +1276,21 @@ class PersistentClaudeWorker {
     this.reset("Server shutting down");
   }
 
-  private ensureStarted(binary: string, model: string, systemPrompt: string): void {
+  private ensureStarted(binary: string, model: string, effort: ClaudeEffortLevel, systemPrompt: string): void {
     if (
       this.child &&
       !this.child.killed &&
       this.child.exitCode === null &&
       this.turns < this.maxTurns &&
       this.model === model &&
+      this.effort === effort &&
       this.systemPrompt === systemPrompt
     ) {
       return;
     }
     this.reset("Recycling worker");
     this.model = model;
+    this.effort = effort;
     this.systemPrompt = systemPrompt;
     const args = [
       "-p",
@@ -1298,7 +1302,7 @@ class PersistentClaudeWorker {
       "--disable-slash-commands",
       "--strict-mcp-config",
       "--model", model,
-      "--effort", "low",
+      "--effort", effort,
       "--system-prompt", systemPrompt,
     ];
     const child = spawn(binary, args, {
@@ -1343,11 +1347,11 @@ class PersistentClaudeWorker {
     });
   }
 
-  public send(binary: string, model: string, systemPrompt: string, userMessage: string, timeoutMs = 25_000): Promise<{ text: string; latencyMs: number }> {
+  public send(binary: string, model: string, effort: ClaudeEffortLevel, systemPrompt: string, userMessage: string, timeoutMs = 25_000): Promise<{ text: string; latencyMs: number }> {
     const run = (): Promise<{ text: string; latencyMs: number }> =>
       new Promise((resolve, reject) => {
         try {
-          this.ensureStarted(binary, model, systemPrompt);
+          this.ensureStarted(binary, model, effort, systemPrompt);
         } catch (err) {
           reject(err instanceof Error ? err : new Error(String(err)));
           return;
@@ -1377,7 +1381,8 @@ function runOneShotClaude(
   binary: string,
   model: string,
   fullPrompt: string,
-  timeoutMs: number
+  timeoutMs: number,
+  effort: ClaudeEffortLevel = DEFAULT_CLAUDE_EFFORT
 ): Promise<{ text: string; latencyMs: number }> {
   return new Promise((resolve, reject) => {
     const startedAt = Date.now();
@@ -1389,7 +1394,7 @@ function runOneShotClaude(
       "--disable-slash-commands",
       "--strict-mcp-config",
       "--model", model,
-      "--effort", "low",
+      "--effort", effort,
     ];
     const child = spawn(binary, args, {
       env: buildClaudeEnv(),
@@ -1440,7 +1445,7 @@ function runOneShotClaude(
 /**
  * Local Claude Code CLI bridge (/api/claude/*) so users with a Claude Pro/Max
  * subscription can generate live Strudel music + Three.js worlds with zero API key billing.
- * Uses a persistent Haiku stream-json worker for fast action calls, and Sonnet for full-code fallback.
+ * Uses a persistent Sonnet (medium effort) stream-json worker for action calls, and Sonnet (medium effort) for full-code fallback.
  */
 function claudeCliBridgePlugin(): Plugin {
   const actionWorker = new PersistentClaudeWorker();
@@ -1467,6 +1472,8 @@ function claudeCliBridgePlugin(): Plugin {
             available: Boolean(binary),
             binary: binary ? basename(binary) : null,
             persistentActionWorker: true,
+            defaultModel: resolveClaudeConfig().model,
+            defaultEffort: resolveClaudeConfig().effort,
           })
         );
       });
@@ -1500,7 +1507,7 @@ function claudeCliBridgePlugin(): Plugin {
             return;
           }
 
-          let body: { prompt?: string; state?: unknown; systemPrompt?: string; model?: string; mode?: "action" | "full" };
+          let body: { prompt?: string; state?: unknown; systemPrompt?: string; model?: string; effort?: string; mode?: "action" | "full" };
           try {
             body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
           } catch {
@@ -1524,11 +1531,7 @@ function claudeCliBridgePlugin(): Plugin {
           }
 
           const mode = body.mode === "action" ? "action" : "full";
-          const defaultModel = mode === "action" ? "haiku" : "sonnet";
-          const model =
-            body.model === "opus" || body.model === "haiku" || body.model === "sonnet"
-              ? body.model
-              : defaultModel;
+          const { model, effort } = resolveClaudeConfig({ model: body.model, effort: body.effort });
 
           try {
             if (mode === "action") {
@@ -1536,9 +1539,9 @@ function claudeCliBridgePlugin(): Plugin {
               const userMsg = "STATE: " + JSON.stringify(body.state ?? {}) + "\nUSER: " + userPrompt;
               let out: { text: string; latencyMs: number };
               try {
-                out = await actionWorker.send(binary, model, sysPrompt, userMsg, 15_000);
+                out = await actionWorker.send(binary, model, effort, sysPrompt, userMsg, 25_000);
               } catch {
-                out = await runOneShotClaude(binary, model, sysPrompt + "\n\n" + userMsg, 15_000);
+                out = await runOneShotClaude(binary, model, sysPrompt + "\n\n" + userMsg, 25_000, effort);
               }
               const parsed = extractJsonObject(out.text);
               if (!parsed || !Array.isArray(parsed.actions)) {
@@ -1547,7 +1550,7 @@ function claudeCliBridgePlugin(): Plugin {
                 return;
               }
               res.writeHead(200, { "Content-Type": "application/json" });
-              res.end(JSON.stringify({ ok: true, response: parsed, latencyMs: out.latencyMs, model, mode }));
+              res.end(JSON.stringify({ ok: true, response: parsed, latencyMs: out.latencyMs, model, effort, mode }));
               return;
             }
 
@@ -1560,7 +1563,7 @@ function claudeCliBridgePlugin(): Plugin {
               "",
               "USER_REQUEST: " + userPrompt,
             ].join("\n");
-            const out = await runOneShotClaude(binary, model, fullPrompt, 90_000);
+            const out = await runOneShotClaude(binary, model, fullPrompt, 90_000, effort);
             const parsed = extractJsonObject(out.text);
             if (!parsed || typeof parsed.strudelCode !== "string") {
               res.writeHead(502, { "Content-Type": "application/json" });

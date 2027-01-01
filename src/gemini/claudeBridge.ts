@@ -74,7 +74,7 @@ export async function promptClaudeCli(
   };
 }
 
-// ─── Action path: fast Haiku with compact JSON schema ─────────────────────────
+// ─── Action path: Sonnet (medium effort) with compact JSON schema ─────────────
 
 export interface ActionsApiResponse {
   actions: Array<Record<string, unknown>>;
