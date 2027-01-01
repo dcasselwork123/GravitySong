@@ -1,4 +1,3 @@
-# CLAUDE.md
+@AGENTS.md
 
-This project uses `AGENTS.md` as its canonical agent instructions file.
-Read and follow `AGENTS.md` (for live-jamming via `src/live/scene.ts`) and `TV-SETUP-GUIDE.md` (when helping the user connect or sideload onto their Smart TV).
+`AGENTS.md` is the single source of truth for this project. Make changes there, not here.

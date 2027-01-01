@@ -24,11 +24,10 @@ flowchart LR
 ## 2. Installing the Optional Local Neural Engine
 
 1. **Download `YuE2-Studio` (portable)** and the **`goldhub/YuE2-RS-FTW-4.6B_v2`** `Q8_0` GGUF (`4.54 GiB`) plus the matching **`Serveurperso/YuE2-GGUF/YuE2-Vae-F32.gguf`** (`506 MiB`).
-2. **Place them in a local folder** (or fast NVMe drive for `< 1s` model load) and set your paths in `.env.local` (never commit `.env.local`):
-   ```env
-   YUE2_API_URL=http://127.0.0.1:8791
-   YUE2_ROOT=/path/to/your/YuE2
-   COUCH_WHISPER_URL=http://127.0.0.1:8795
+2. **Place them in a local folder** (or fast NVMe drive for `< 1s` model load) and set these variables in the PowerShell window before running `npm run dev`. `YUE2_API_URL`, `YUE2_ROOT`, and `YUE_SERVER_URL` (default `http://127.0.0.1:18087`) are configurable; the couch Whisper endpoint is fixed at `127.0.0.1:8795`.
+   ```powershell
+   $env:YUE2_API_URL="http://127.0.0.1:8791"
+   $env:YUE2_ROOT="D:\YuE2-Studio"
    ```
 3. **12 GB VRAM Recommended Flags** (`yue-server`):
    ```bash
@@ -52,7 +51,7 @@ Splits any YuE2-rendered track into three Strudel-ready sample banks (`yue2_vox`
 - Solo the isolated neural vocals (`s("yue2_vox")`), drop live Strudel 808s and hi-hats underneath, and swap genres live without waiting for a re-render.
 
 ### Upgrade 3 — Zero-Button Couch Conductor (`POST /api/couch/transcribe`)
-Runs local CPU **`faster-whisper-small.en`** (`int8`, `0 VRAM`) on `COUCH_WHISPER_URL` and routes natural couch speech through `parseCouchConductorCommand()` (`src/audio/yue2Superstudio.ts`) into beat-quantized live studio actions (`"drop the bass on bar 1"`, `"switch to hard techno"`, `"solo the vocals"`, `"150 bpm"`).
+Runs local CPU **`faster-whisper-small.en`** (`int8`, `0 VRAM`) at `127.0.0.1:8795` and routes natural couch speech through `parseCouchConductorCommand()` (`src/audio/yue2Superstudio.ts`) into beat-quantized live studio actions (`"drop the bass on bar 1"`, `"switch to hard techno"`, `"solo the vocals"`, `"150 bpm"`).
 
 ### Upgrade 4 — Hum-to-Band Transcriber (`POST /api/yue2/transcribe`)
 Forwards vocal hums or beatboxing to `yue-server`'s **SheetSage2 + MERT** `/transcribe` endpoint (download `SheetSage2-Q8_0.gguf` + `MERT-v2-FullSong-Q8_0.gguf` from `Serveurperso/YuE2-GGUF`) to turn a 10-second hum into an editable ABC score and full studio arrangement.

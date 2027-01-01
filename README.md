@@ -90,12 +90,14 @@ Every visual below is rendered in **real-time WebGL2 Three.js** (`ACESFilmicTone
 
 ## ⚡ 60-Second Quick Start
 
-```bash
-git clone https://github.com/osazain/disco-live-coder.git
-cd disco-live-coder
-npm install
+```powershell
+git clone https://github.com/dcasselwork123/GravitySong.git
+cd GravitySong
+npm ci
 npm run dev
 ```
+
+For the complete setup, including real instrument samples and local singing, follow **[AGENTS.md](AGENTS.md)**.
 
 1. Open **`http://localhost:5173`** in Chrome or Edge and click **`Arm TV Audio`** once.
 2. Open your favorite AI coding agent (**Antigravity / Gemini**, **Claude Code**, **Codex / ChatGPT**, **Cursor**, **Windsurf**) in this repo and say:

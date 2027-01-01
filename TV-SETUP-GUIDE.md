@@ -25,8 +25,8 @@ Your PC (GPU + Vite LAN Server on :5173)
    - **Windows:** Make sure your Wi-Fi network profile is set to **Private** (`Set-NetConnectionProfile -InterfaceAlias "<Wi-Fi>" -NetworkCategory Private`).
 3. Start the studio server:
    ```bash
-   npm install
-   npm run dev
+   npm ci
+   npm run dev:lan
    ```
 4. Open `http://localhost:5173/?autobeam=1` in Chrome or Edge and click **"Arm TV Audio"** once.
 
