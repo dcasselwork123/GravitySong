@@ -6,6 +6,12 @@ import {
   type ArenaGeometryKey,
   type ArenaGeometryLibrary,
 } from "./arenaGeometry";
+import {
+  createNeonGlowMaterial,
+  driveNeonGlow,
+  neonIntensity,
+  type PbrMaterialKit,
+} from "./pbrMaterials";
 import type { InstancedBatch } from "./perfOptimizer";
 
 export type Palette = readonly [THREE.Color, THREE.Color, THREE.Color];
@@ -21,6 +27,8 @@ export interface CenterpieceFrame {
   intensity: number;
   pulse: number;
   bpm: number;
+  /** Whether the scene renders into a float target, so glows may exceed 1. */
+  hdr: boolean;
 }
 
 const GATE_COUNT = 16;
@@ -172,7 +180,7 @@ export class ArchetypeCenterpieces {
   public readonly group = new THREE.Group();
 
   private readonly materials: THREE.Material[] = [];
-  private readonly frameMat: THREE.MeshStandardMaterial;
+  private readonly frameMat: THREE.MeshPhysicalMaterial;
 
   private readonly discoGroup = new THREE.Group();
   private readonly ball: THREE.Mesh;
@@ -208,18 +216,14 @@ export class ArchetypeCenterpieces {
 
   constructor(
     private readonly library: ArenaGeometryLibrary,
+    kit: PbrMaterialKit,
     private readonly palette: Palette
   ) {
-    this.frameMat = this.track(
-      new THREE.MeshStandardMaterial({
-        color: 0x777d94,
-        metalness: 0.95,
-        roughness: 0.22,
-        envMapIntensity: 0.8,
-      })
-    );
+    this.frameMat = kit.createSurface("steel", { color: 0x777d94 });
 
-    this.ballMat = this.track(createMirrorTileMaterial(this.shimmer, this.shimmerTime));
+    this.ballMat = kit.adopt(
+      this.track(createMirrorTileMaterial(this.shimmer, this.shimmerTime))
+    );
     this.ball = library.mesh("mirrorBall", this.ballMat);
     this.buildDisco();
 
@@ -230,16 +234,12 @@ export class ArchetypeCenterpieces {
     this.sun.position.set(0, 4.8, -34);
     this.horizonGroup.add(this.sun);
 
-    const bodyMat = this.track(
-      new THREE.MeshStandardMaterial({
-        color: 0x14101f,
-        metalness: 0.9,
-        roughness: 0.24,
-        envMapIntensity: 0.7,
-      })
+    const pillarGlowMat = this.glowMaterial();
+    this.pillarBodies = library.instanced(
+      "pillarBody",
+      kit.createSurface("monolith"),
+      PILLAR_COUNT
     );
-    const pillarGlowMat = this.track(new THREE.MeshBasicMaterial());
-    this.pillarBodies = library.instanced("pillarBody", bodyMat, PILLAR_COUNT);
     this.pillarChannels = library.instanced("pillarChannel", pillarGlowMat, PILLAR_COUNT);
     this.pillarCaps = library.instanced("pillarCap", this.frameMat, PILLAR_COUNT);
     this.pillarTrims = library.instanced("pillarTrim", pillarGlowMat, PILLAR_COUNT);
@@ -254,12 +254,12 @@ export class ArchetypeCenterpieces {
       this.pillarGlow.push(0);
     }
 
-    this.orbCores = library.instanced(
-      "orbCore",
-      this.track(new THREE.MeshBasicMaterial()),
+    this.orbCores = library.instanced("orbCore", this.glowMaterial(), ORB_COUNT);
+    this.orbShells = library.instanced(
+      "orbShell",
+      kit.adopt(this.track(createGlassMaterial())),
       ORB_COUNT
     );
-    this.orbShells = library.instanced("orbShell", this.track(createGlassMaterial()), ORB_COUNT);
     this.orbShells.renderOrder = 1;
     this.loungeGroup.add(this.orbCores, this.orbShells);
     this.buildRibbons();
@@ -295,7 +295,7 @@ export class ArchetypeCenterpieces {
     if (this.loungeGroup.visible) this.updateLounge(frame);
   }
 
-  /** Geometries belong to the shared library and are released there. */
+  /** Geometries and lit surfaces belong to the shared library and kit, and are released there. */
   public dispose(): void {
     for (const mat of this.materials) mat.dispose();
     this.materials.length = 0;
@@ -309,7 +309,7 @@ export class ArchetypeCenterpieces {
   }
 
   private glowMaterial(): THREE.MeshBasicMaterial {
-    return this.track(new THREE.MeshBasicMaterial());
+    return this.track(new THREE.MeshBasicMaterial({ toneMapped: false }));
   }
 
   private buildDisco(): void {
@@ -349,16 +349,10 @@ export class ArchetypeCenterpieces {
 
   private buildRibbons(): void {
     for (let i = 0; i < 3; i++) {
-      const mat = this.track(
-        new THREE.MeshBasicMaterial({
-          vertexColors: true,
-          transparent: true,
-          opacity: 0.7,
-          blending: THREE.AdditiveBlending,
-          side: THREE.DoubleSide,
-          depthWrite: false,
-        })
-      );
+      const mat = this.track(createNeonGlowMaterial(this.palette[i]!, 0.7));
+      mat.vertexColors = true;
+      mat.side = THREE.DoubleSide;
+      mat.depthWrite = false;
       const ribbon = this.library.mesh(`ribbon${i}` as ArenaGeometryKey, mat);
       ribbon.position.set(0, 1.1, -4);
       this.loungeGroup.add(ribbon);
@@ -381,7 +375,7 @@ export class ArchetypeCenterpieces {
       group.rotation.z = f.t * (0.28 + i * 0.14) * (i % 2 === 0 ? 1 : -1);
       group.rotation.x = Math.PI * 0.35 + i * 0.4 + Math.sin(f.t * 0.5 + i) * 0.4;
       group.scale.setScalar(1 + f.mid * 0.08 + f.kick * 0.05);
-      glowMat.color.copy(this.palette[i]!).multiplyScalar(1 + f.energy * 0.45 + f.kick * 0.3);
+      driveNeonGlow(glowMat, this.palette[i]!, 1 + f.energy * 0.45 + f.kick * 0.3, f.hdr);
     });
   }
 
@@ -401,7 +395,9 @@ export class ArchetypeCenterpieces {
       const scale = Math.max(0.001, appear) * (1 + f.kick * 0.05);
       gate.frames.setTransform(gate.slot, 0, 1, gate.z, gate.rotation, scale);
       gate.cores.setTransform(gate.slot, 0, 1, gate.z, gate.rotation, scale);
-      gate.cores.setColor(gate.slot, this.palette[i % 2]!, 1.1 + f.kick * 0.55 + f.high * 0.2);
+      const color = this.palette[i % 2]!;
+      const drive = 1.1 + f.kick * 0.55 + f.high * 0.2;
+      gate.cores.setColor(gate.slot, color, neonIntensity(color, drive, f.hdr));
     });
   }
 
@@ -434,7 +430,10 @@ export class ArchetypeCenterpieces {
       this.pillarTrims.setMatrixAt(i, this.matrix);
 
       this.pillarGlow[i] = damp(this.pillarGlow[i]!, band, band > this.pillarGlow[i]! ? 30 : 6, f.dt);
-      this.color.copy(this.palette[i % 2]!).multiplyScalar(0.85 + this.pillarGlow[i]! * 0.9);
+      const glow = this.palette[i % 2]!;
+      this.color
+        .copy(glow)
+        .multiplyScalar(neonIntensity(glow, 0.85 + this.pillarGlow[i]! * 0.9, f.hdr));
       this.pillarChannels.setColorAt(i, this.color);
       this.pillarTrims.setColorAt(i, this.color);
     }
@@ -456,7 +455,10 @@ export class ArchetypeCenterpieces {
       this.orbShells.setMatrixAt(i, this.matrix);
       this.orbCores.setMatrixAt(i, this.matrix);
       this.orbShells.setColorAt(i, this.palette[i % 3]!);
-      this.color.copy(this.palette[i % 2]!).multiplyScalar(1 + f.energy * 0.4 + f.kick * 0.4);
+      const core = this.palette[i % 2]!;
+      this.color
+        .copy(core)
+        .multiplyScalar(neonIntensity(core, 1 + f.energy * 0.4 + f.kick * 0.4, f.hdr));
       this.orbCores.setColorAt(i, this.color);
     }
     for (const mesh of [this.orbShells, this.orbCores]) {
@@ -470,9 +472,12 @@ export class ArchetypeCenterpieces {
         f.t * (0.35 - i * 0.07) * dir,
         Math.cos(f.t * 0.24 + i * 2) * 0.14
       );
-      (ribbon.material as THREE.MeshBasicMaterial).color
-        .copy(this.palette[i]!)
-        .multiplyScalar(0.8 + f.mid * 0.5);
+      driveNeonGlow(
+        ribbon.material as THREE.MeshBasicMaterial,
+        this.palette[i]!,
+        0.8 + f.mid * 0.5,
+        f.hdr
+      );
     });
   }
 }

@@ -1,5 +1,6 @@
 import * as THREE from "three";
 import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
+import { DECK_TILE_UNITS, STEEL_TILE_UNITS, applyWorldScaleUVs } from "./pbrMaterials";
 import { InstancedBatch } from "./perfOptimizer";
 import type { QualityTier } from "./quality";
 
@@ -193,7 +194,7 @@ function extrudeOutline(
   });
   geo.translate(0, 0, -length / 2 + bevel);
   geo.clearGroups();
-  return applyCreasedNormals(geo);
+  return applyWorldScaleUVs(applyCreasedNormals(geo), STEEL_TILE_UNITS, "z");
 }
 
 export function createBeveledBox(
@@ -484,7 +485,8 @@ function unitColumn(outline: THREE.Vector2[]): THREE.BufferGeometry {
 }
 
 const BUILDERS = {
-  runway: (d: ArenaDetail) => createBeveledBox(6.2, 0.24, 68, 0.05, d),
+  runway: (d: ArenaDetail) =>
+    applyWorldScaleUVs(createBeveledBox(6.2, 0.24, 68, 0.05, d), DECK_TILE_UNITS, "z"),
   railHousing: (d: ArenaDetail) =>
     extrudeOutline(
       channelProfile(0.32, 0.22, 0.045, d.cornerSegments, { width: 0.2, depth: 0.07 }),

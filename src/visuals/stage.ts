@@ -1,5 +1,4 @@
 import * as THREE from "three";
-import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
 import type { AudioMeterSnapshot } from "../audio/engine";
 import type { SceneArchetype, VisualConfig } from "../types/session";
 import { AaPipeline } from "./aaPipeline";
@@ -21,6 +20,7 @@ import {
   softLimit,
 } from "./colorGrading";
 import { ParticleSystem } from "./particles";
+import { PbrMaterialKit, createNeonMaterial, driveNeon, neonIntensity } from "./pbrMaterials";
 import {
   GpuFrameTimer,
   InstancedBatch,
@@ -35,6 +35,7 @@ import {
   saveVisualQualityMode,
   type QualityStats,
   type QualityTier,
+  type QualityTierConfig,
   type VisualQualityMode,
 } from "./quality";
 import { ReflectiveFloor, updateWaveLighting, type ArchLightSource } from "./reflectiveFloor";
@@ -123,8 +124,7 @@ export function createStageController(): StageController {
   let postFx: PostFxStack | null = null;
   let gradingPass: ColorGradingPass | null = null;
   let gpuTimer: GpuFrameTimer | null = null;
-  let pmremGenerator: THREE.PMREMGenerator | null = null;
-  let envRenderTarget: THREE.WebGLRenderTarget | null = null;
+  let pbrKit: PbrMaterialKit | null = null;
   let typographyRig: WorldTypographyRig | null = null;
   let pendingTypography: LiveTypographyInput | null = null;
   let scene: THREE.Scene | null = null;
@@ -218,8 +218,6 @@ export function createStageController(): StageController {
   // Tier-aware beveled geometry + archetype centerpieces (arenaGeometry.ts / arenaCenterpieces.ts)
   let arenaGeo: ArenaGeometryLibrary | null = null;
   let centerpieces: ArchetypeCenterpieces | null = null;
-
-
   let particles: ParticleSystem | null = null;
 
   const disposableGeos: THREE.BufferGeometry[] = [];
@@ -286,7 +284,7 @@ export function createStageController(): StageController {
     gpuTimer?.discardPending();
     if (gradingPass) gradingPass.enabled = cfg.useColorGrading;
 
-    if (renderer) lightingRig?.applyTier(renderer, cfg);
+    applySceneTier(cfg);
     if (renderer && pipeline) {
       // innerWidth/innerHeight are rounded, which costs a pixel (and blurs) under OS display scaling
       const rect = renderer.domElement.getBoundingClientRect();
@@ -299,11 +297,13 @@ export function createStageController(): StageController {
       postFx?.applyTier(cfg.tier, (rect.width || window.innerWidth) / (rect.height || window.innerHeight));
       reflectiveFloor?.applyQuality(renderer, cfg);
     }
+  }
 
-    if (scene) {
-      scene.environment =
-        cfg.usePmremEnv && envRenderTarget ? envRenderTarget.texture : null;
-    }
+  /** Everything that changes which scene shaders a tier needs, so warmup can visit each tier. */
+  function applySceneTier(cfg: QualityTierConfig): void {
+    if (renderer) lightingRig?.applyTier(renderer, cfg);
+    pbrKit?.applyTier(cfg.tier, cfg.usePmremEnv);
+    if (scene) scene.environment = pbrKit?.environment ?? null;
 
     applyAtmosphereTier(atmosphere, cfg);
     terrainRig?.applyTier(cfg.tier, cfg.fbmOctaves);
@@ -344,16 +344,11 @@ export function createStageController(): StageController {
     );
     camera.position.set(0, 2.3, 12.2);
 
-    // Procedural PMREM PBR Environment kept restrained so obsidian gunmetal catches crisp neon reflections
-    if (renderer) {
-      pmremGenerator = new THREE.PMREMGenerator(renderer);
-      pmremGenerator.compileEquirectangularShader();
-      const envScene = new RoomEnvironment();
-      envRenderTarget = pmremGenerator.fromScene(envScene, 0.04);
-      envScene.dispose();
-      scene.environment = envRenderTarget.texture;
-      scene.environmentIntensity = 0.4;
-    }
+    // Palette-tinted studio PMREM; scene.environment only reaches live-coded materials, so keep it restrained
+    const kit = new PbrMaterialKit(renderer);
+    pbrKit = kit;
+    kit.setPalette(t0, t1, t2);
+    scene.environmentIntensity = 0.4;
 
     lightingRig = new LightingRig();
     scene.add(lightingRig.group);
@@ -392,42 +387,14 @@ export function createStageController(): StageController {
     envRoot.add(waveSurface);
 
     // D) PBR BEAT SABER STAGE ARCHITECTURE (Dark obsidian glossy runway, neon rails, arches, 24-band saber pillars)
-    runwayMat = trackMat(
-      new THREE.MeshPhysicalMaterial({
-        // Partly dielectric: a pure black metal has no diffuse term, so key shadows would not show
-        color: 0x2a2a3e,
-        metalness: 0.45,
-        roughness: 0.34,
-        clearcoat: 1.0,
-        clearcoatRoughness: 0.1,
-        envMapIntensity: 0.3,
-        emissive: c2,
-        emissiveIntensity: 0.04,
-      })
-    );
+    runwayMat = kit.createSurface("deck", { emissive: c2, emissiveIntensity: 0.01 });
     const runwayMesh = arena.mesh("runway", runwayMat);
     runwayMesh.position.set(0, -3.44, -22);
     envRoot.add(runwayMesh);
 
     // Flanking glowing Beat Saber neon rails (left red, right electric cyan)
-    leftRailMat = trackMat(
-      new THREE.MeshStandardMaterial({
-        color: 0x12050d,
-        metalness: 0.85,
-        roughness: 0.16,
-        emissive: c0,
-        emissiveIntensity: 1.35,
-      })
-    );
-    rightRailMat = trackMat(
-      new THREE.MeshStandardMaterial({
-        color: 0x05121a,
-        metalness: 0.85,
-        roughness: 0.16,
-        emissive: c1,
-        emissiveIntensity: 1.35,
-      })
-    );
+    leftRailMat = trackMat(createNeonMaterial(c0));
+    rightRailMat = trackMat(createNeonMaterial(c1));
     const leftRail = arena.mesh("railNeon", leftRailMat);
     leftRail.position.set(-3.16, -3.245, -22);
     envRoot.add(leftRail);
@@ -437,22 +404,8 @@ export function createStageController(): StageController {
     envRoot.add(rightRail);
 
     // Framing PBR Metallic Monolith Arches receding down the corridor
-    const archMetalMat = trackMat(
-      new THREE.MeshStandardMaterial({
-        color: 0x2a2a3a,
-        metalness: 0.7,
-        roughness: 0.34,
-        envMapIntensity: 0.42,
-      })
-    );
-    const trimMetalMat = trackMat(
-      new THREE.MeshStandardMaterial({
-        color: 0x777d94,
-        metalness: 0.95,
-        roughness: 0.24,
-        envMapIntensity: 0.6,
-      })
-    );
+    const archMetalMat = kit.createSurface("steel");
+    const trimMetalMat = kit.createSurface("steel", { color: 0x777d94 });
 
     // Rail neon sits recessed in beveled metal housings
     for (const x of [-3.16, 3.16]) {
@@ -461,22 +414,14 @@ export function createStageController(): StageController {
       envRoot.add(housing);
     }
 
-    const archNeonMat = trackMat(
-      enableInstancedEmissive(
-        new THREE.MeshStandardMaterial({
-          color: 0x0c0c14,
-          metalness: 0.7,
-          roughness: 0.2,
-        })
-      )
-    );
+    const instancedNeonMat = trackMat(enableInstancedEmissive(createNeonMaterial(c0)));
 
     // Arches scroll in lockstep, so moving the rig animates them without matrix uploads
     archRig = new THREE.Group();
     envRoot.add(archRig);
     const archFrames = arena.batch("archFrame", archMetalMat, ARCH_COUNT);
     const archTrims = arena.batch("archTrim", trimMetalMat, ARCH_COUNT);
-    archNeonBatch = arena.batch("archNeon", archNeonMat, ARCH_COUNT);
+    archNeonBatch = arena.batch("archNeon", instancedNeonMat, ARCH_COUNT);
     archRig.add(archFrames.mesh, archTrims.mesh, archNeonBatch.mesh);
     for (let i = 0; i < ARCH_COUNT; i++) {
       const z = -5 - i * ARCH_SPACING;
@@ -491,16 +436,7 @@ export function createStageController(): StageController {
     const saberBases = arena.batch("saberBase", archMetalMat, 24);
     const saberCollars = arena.batch("saberCollar", trimMetalMat, 24);
 
-    const saberCoreMat = trackMat(
-      enableInstancedEmissive(
-        new THREE.MeshStandardMaterial({
-          color: 0x14141f,
-          metalness: 0.5,
-          roughness: 0.18,
-        })
-      )
-    );
-    saberCoreBatch = arena.batch("saberCore", saberCoreMat, 24);
+    saberCoreBatch = arena.batch("saberCore", instancedNeonMat, 24);
     envRoot.add(saberBases.mesh, saberCollars.mesh, saberCoreBatch.mesh);
 
     for (let i = 0; i < 24; i++) {
@@ -566,7 +502,7 @@ export function createStageController(): StageController {
     envRoot.add(volumetricFogMesh);
 
     // ARCHETYPE CENTERPIECES (disco ball, speed gates, synth sun, equalizer pillars, glass orbs)
-    centerpieces = new ArchetypeCenterpieces(arena, [c0, c1, c2]);
+    centerpieces = new ArchetypeCenterpieces(arena, kit, [c0, c1, c2]);
     archetypeRoot.add(centerpieces.group);
 
     enableLitShadows(envRoot);
@@ -593,7 +529,6 @@ export function createStageController(): StageController {
     envRoot.add(reflectiveFloor.mesh);
 
     setArchetypeVisibility(targetConfig.archetype);
-    applyQualityTier(true);
   }
 
   function evaluateVisualCode(code: string): VisualEvalResult {
@@ -657,7 +592,7 @@ export function createStageController(): StageController {
       disposeCustomWorld(prev);
       targetConfig.archetype = "custom_live";
       setArchetypeVisibility("custom_live");
-      warmUpActiveTier();
+      warmUpSceneShaders();
       return { ok: true, rolledBack: false };
     } catch (err) {
       for (const g of candidateGeos) g.dispose();
@@ -685,22 +620,12 @@ export function createStageController(): StageController {
     }
   }
 
-  /** With `allTiers`, also compiles the other tiers' render paths, ending on the active one. */
-  function warmUpActiveTier(allTiers = false): void {
+  /** Compiles every scene material, hidden archetypes included, for the currently applied tier. */
+  function warmUpSceneShaders(): void {
     if (!renderer || !scene || !camera) return;
-    const active = quality.getTierConfig();
-    const configs = allTiers
-      ? [...Object.values(QUALITY_TIER_CONFIGS).filter((c) => c !== active), active]
-      : [active];
-    warmUpShaders(
-      renderer,
-      scene,
-      camera,
-      configs.map((cfg) => ({
-        target: pipeline?.composer.renderTarget2 ?? null,
-        environment: cfg.usePmremEnv ? (envRenderTarget?.texture ?? null) : null,
-      }))
-    );
+    warmUpShaders(renderer, scene, camera, [
+      { target: pipeline?.composer.renderTarget2 ?? null, environment: scene.environment },
+    ]);
   }
 
   function renderFrame(useLightweight: boolean): void {
@@ -768,6 +693,7 @@ export function createStageController(): StageController {
       lastFrameMs = nowMs;
     }
 
+    const hdr = pipeline?.isHdr ?? true;
     const t = nowMs * 0.001;
     const dt = Math.min(0.1, Math.max(0, (nowMs - lastAnimateMs) / 1000));
     lastAnimateMs = nowMs;
@@ -870,23 +796,19 @@ export function createStageController(): StageController {
     // Update PBR Beat Saber Runway, Rails & Arches
     if (runwayMat) {
       runwayMat.emissive.copy(c2);
-      runwayMat.emissiveIntensity = 0.04 + energy * 0.06 + combinedPulse * 0.06;
+      runwayMat.emissiveIntensity = 0.01 + energy * 0.03 + combinedPulse * 0.04;
     }
     if (leftRailMat) {
-      leftRailMat.emissive.copy(c0);
-      leftRailMat.emissiveIntensity = softLimit(
-        1.15 + kick * 0.45 + combinedPulse * 0.25,
-        1.5,
-        1.8
-      );
+      const drive = softLimit(1.15 + kick * 0.45 + combinedPulse * 0.25, 1.5, 1.8);
+      driveNeon(leftRailMat, c0, drive, hdr);
     }
     if (rightRailMat) {
-      rightRailMat.emissive.copy(c1);
-      rightRailMat.emissiveIntensity = softLimit(
+      const drive = softLimit(
         1.15 + high * 0.4 + mid * 0.2 + combinedPulse * 0.25,
         1.5,
         1.8
       );
+      driveNeon(rightRailMat, c1, drive, hdr);
     }
 
     archTravel = (archTravel + dt * (4.5 + (meter.bpm / 120) * 3.5)) % ARCH_SPACING;
@@ -902,7 +824,7 @@ export function createStageController(): StageController {
           1.45,
           1.75
         );
-        archNeonBatch.setColor(i, color, glow);
+        archNeonBatch.setColor(i, color, neonIntensity(color, glow, hdr));
         const light = archLights[i]!;
         light.color.copy(color);
         light.intensity = glow;
@@ -940,11 +862,8 @@ export function createStageController(): StageController {
       p.height = damp(p.height, targetH, targetH > p.height ? 30 : 9, dt);
       saberCoreBatch?.setTransform(i, p.x, -3.18, p.z, 0, 1, p.height, 1);
       const glow = 1.1 + val * 0.52 + (p.side === "left" ? kick * 0.22 : high * 0.22);
-      saberCoreBatch?.setColor(
-        i,
-        p.side === "left" ? c0 : c1,
-        softLimit(glow, 1.5, 1.8)
-      );
+      const color = p.side === "left" ? c0 : c1;
+      saberCoreBatch?.setColor(i, color, neonIntensity(color, softLimit(glow, 1.5, 1.8), hdr));
     }
 
     // Update Sweeping Volumetric Laser Beams (skip work when hidden)
@@ -1027,6 +946,7 @@ export function createStageController(): StageController {
       intensity,
       pulse: combinedPulse,
       bpm: meter.bpm,
+      hdr,
     });
 
     renderFrame(isHidden);
@@ -1088,10 +1008,16 @@ export function createStageController(): StageController {
         pipeline.addEffectPass(postFx.cinematicPass);
         gradingPass = new ColorGradingPass();
         pipeline.addDisplayPass(gradingPass);
-        applyQualityTier(true);
 
-        // Pay shader compile/link and upload costs here rather than in the first animated frames
-        warmUpActiveTier(true);
+        // Pay shader compile/link costs here rather than in the first frames or on a tier switch
+        const active = quality.getTierConfig();
+        for (const cfg of Object.values(QUALITY_TIER_CONFIGS)) {
+          if (cfg.tier === active.tier) continue;
+          applySceneTier(cfg);
+          warmUpSceneShaders();
+        }
+        applyQualityTier(true);
+        warmUpSceneShaders();
         renderFrame(false);
       }
 
@@ -1121,6 +1047,8 @@ export function createStageController(): StageController {
       t1.set(nextConfig.palette[1]);
       t2.set(nextConfig.palette[2]);
       harmonizeNeonPalette(t0, t1, t2);
+      pbrKit?.setPalette(t0, t1, t2);
+      if (scene) scene.environment = pbrKit?.environment ?? null;
       setArchetypeVisibility(nextConfig.archetype);
       if (paletteChanged) {
         transitionPulse = Math.min(1.5, Math.max(transitionPulse, 0.95));
@@ -1171,16 +1099,14 @@ export function createStageController(): StageController {
       postFx = null;
       particles?.dispose();
       particles = null;
-      envRenderTarget?.dispose();
-      envRenderTarget = null;
-      pmremGenerator?.dispose();
-      pmremGenerator = null;
       terrainRig?.dispose();
       terrainRig = null;
       centerpieces?.dispose();
       centerpieces = null;
       arenaGeo?.dispose();
       arenaGeo = null;
+      pbrKit?.dispose();
+      pbrKit = null;
       for (const g of disposableGeos) g.dispose();
       for (const m of disposableMats) m.dispose();
       disposableGeos.length = 0;

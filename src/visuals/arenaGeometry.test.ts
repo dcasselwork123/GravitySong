@@ -11,6 +11,7 @@ import {
   createMirrorBallGeometry,
   roundedPolygon,
 } from "./arenaGeometry";
+import { PbrMaterialKit } from "./pbrMaterials";
 import type { QualityTier } from "./quality";
 
 const TIERS: QualityTier[] = ["low", "medium", "high"];
@@ -35,6 +36,7 @@ const FRAME: CenterpieceFrame = {
   intensity: 0.85,
   pulse: 0.2,
   bpm: 122,
+  hdr: true,
 };
 
 describe("arena geometry", () => {
@@ -147,7 +149,9 @@ describe("ArchetypeCenterpieces", () => {
       new THREE.Color("#00d4ff"),
       new THREE.Color("#7b2dff"),
     ] as const;
-    const pieces = new ArchetypeCenterpieces(library, palette);
+    const kit = new PbrMaterialKit(null);
+    const pieces = new ArchetypeCenterpieces(library, kit, palette);
+    kit.applyTier("low", false);
     for (const archetype of [
       "disco_ball",
       "cosmic_nebula",
@@ -169,6 +173,7 @@ describe("ArchetypeCenterpieces", () => {
     }
     pieces.dispose();
     expect(pieces.group.children).toHaveLength(0);
+    kit.dispose();
     library.dispose();
   });
 });

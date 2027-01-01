@@ -15,8 +15,7 @@ import {
   synthesizeMirrorBall,
   type PixelMap,
 } from "./pbrMaterials";
-
-const BLOOM_THRESHOLD = 0.75;
+import { BLOOM_KNEE, BLOOM_THRESHOLD } from "./postFx";
 
 function channelRange(map: PixelMap, channel: number): { min: number; max: number } {
   let min = 255;
@@ -40,10 +39,6 @@ function wrapDiscontinuity(map: PixelMap, channel: number): number {
     }
   }
   return border / Math.max(1, interior);
-}
-
-function luminance(c: THREE.Color): number {
-  return c.r * 0.2126 + c.g * 0.7152 + c.b * 0.0722;
 }
 
 describe("procedural PBR textures", () => {
@@ -106,12 +101,13 @@ describe("applyWorldScaleUVs", () => {
 describe("calibrated neon", () => {
   const hues = ["#ff1e56", "#00d4ff", "#7b2dff", "#ffcc00", "#00ff66"];
 
-  it("pushes every hue past the bloom threshold at nominal drive", () => {
+  it("pushes every hue past the bloom knee at nominal drive", () => {
     for (const hex of hues) {
       const color = new THREE.Color(hex);
       const intensity = neonIntensity(color, 1.35, true);
       expect(intensity).toBeGreaterThan(1);
-      expect(luminance(color) * intensity).toBeGreaterThan(BLOOM_THRESHOLD);
+      const peak = Math.max(color.r, color.g, color.b) * intensity;
+      expect(peak).toBeGreaterThanOrEqual(BLOOM_THRESHOLD + BLOOM_KNEE);
     }
   });
 
@@ -215,6 +211,20 @@ describe("PbrMaterialKit", () => {
     expect(orb.color.equals(pink)).toBe(true);
     expect(orb.emissive.equals(pink)).toBe(true);
     kit.dispose();
+  });
+
+  it("keeps adopted metals visible without an environment and leaves disposal to the caller", () => {
+    const kit = new PbrMaterialKit(null);
+    const metal = kit.adopt(new THREE.MeshStandardMaterial({ metalness: 1 }));
+    let disposed = false;
+    metal.addEventListener("dispose", () => (disposed = true));
+    kit.applyTier("low", false);
+    expect(metal.metalness).toBeLessThan(0.6);
+    kit.applyTier("high", true);
+    expect(metal.metalness).toBe(1);
+    kit.dispose();
+    expect(disposed).toBe(false);
+    metal.dispose();
   });
 
   it("disposes every texture and material it created", () => {

@@ -365,25 +365,18 @@ export function applyWorldScaleUVs<T extends THREE.BufferGeometry>(
 /* -------------------------------------------------------------------------- */
 
 const NEON_NOMINAL_DRIVE = 1.35;
-const NEON_NOMINAL_LUMINANCE = 0.84;
 const NEON_MAX_INTENSITY = 6;
 
 /**
  * Converts an artistic drive (about 1.0 idle to 1.8 peak) into an emissive multiplier.
  *
- * Bloom thresholds on luminance, so a fixed multiplier blooms cyan but never red or violet. In HDR the
- * hue is equalised so every neon colour crosses the threshold together. Without the HDR composer there
- * is no tone mapping to roll off highlights, so output stays within [0,1] to preserve hue.
+ * Bloom thresholds on the peak channel, so HDR output is normalised by it and every hue crosses the
+ * threshold together. An 8-bit target clips above 1, so output there stays within [0,1] to preserve hue.
  */
 export function neonIntensity(color: THREE.Color, drive: number, hdr: boolean): number {
-  if (!hdr) {
-    const peak = Math.max(color.r, color.g, color.b, 0.001);
-    return Math.min(1, 0.55 + drive * 0.25) / Math.max(peak, 0.5);
-  }
-  const luminance = color.r * 0.2126 + color.g * 0.7152 + color.b * 0.0722;
-  const equalised =
-    (drive / NEON_NOMINAL_DRIVE) * (NEON_NOMINAL_LUMINANCE / Math.max(luminance, 0.001));
-  return clamp(equalised, 1.05, NEON_MAX_INTENSITY);
+  const peak = Math.max(color.r, color.g, color.b, 0.001);
+  if (!hdr) return Math.min(1, 0.55 + drive * 0.25) / Math.max(peak, 0.5);
+  return clamp(drive / peak, 1.05, NEON_MAX_INTENSITY);
 }
 
 /** Lit neon tube/strip housing. Animate it with `driveNeon`. */
@@ -560,15 +553,14 @@ function studioTint(color: THREE.Color): THREE.Color {
 
 export type PbrSurface = "deck" | "steel" | "mirrorBall" | "orb" | "monolith";
 
-interface TextureLibrary {
-  steelNormal: THREE.DataTexture;
-  steelOrm: THREE.DataTexture;
-  deckNormal: THREE.DataTexture;
-  deckOrm: THREE.DataTexture;
-  mirrorNormal: THREE.DataTexture;
-  mirrorOrm: THREE.DataTexture;
-  microNormal: THREE.DataTexture;
-}
+type TextureKey =
+  | "steelNormal"
+  | "steelOrm"
+  | "deckNormal"
+  | "deckOrm"
+  | "mirrorNormal"
+  | "mirrorOrm"
+  | "microNormal";
 
 interface SurfaceRecipe {
   color: THREE.ColorRepresentation;
@@ -576,8 +568,8 @@ interface SurfaceRecipe {
   /** Multiplies the roughness map when one is present. */
   roughness: number;
   envMapIntensity: number;
-  normal: keyof TextureLibrary;
-  orm?: keyof TextureLibrary;
+  normal: TextureKey;
+  orm?: TextureKey;
   normalScale: number;
   clearcoat: number;
   clearcoatRoughness: number;
@@ -599,23 +591,27 @@ interface SurfaceEntry {
   callerColor: boolean;
 }
 
+/** Without an environment a near-pure metal has nothing to reflect and renders black. */
+const NO_ENV_MAX_METALNESS = 0.55;
+
 const SURFACE_RECIPES: Record<PbrSurface, SurfaceRecipe> = {
   deck: {
-    color: 0x14141d,
-    metalness: 0.9,
+    // Partly dielectric: a pure black metal has no diffuse term, so key shadows would not show
+    color: 0x2a2a3e,
+    metalness: 0.45,
     roughness: 1,
-    envMapIntensity: 0.55,
+    envMapIntensity: 0.3,
     normal: "deckNormal",
     orm: "deckOrm",
     normalScale: 0.55,
     clearcoat: 0.6,
     clearcoatRoughness: 0.4,
     anisotropy: 0,
-    low: { color: 0x0a0a12, metalness: 0.7, roughness: 0.3, flatShading: false },
+    low: { color: 0x1e1e2e, metalness: 0.35, roughness: 0.34, flatShading: false },
   },
   steel: {
     color: 0x343643,
-    metalness: 0.95,
+    metalness: 0.8,
     roughness: 1,
     envMapIntensity: 0.9,
     normal: "steelNormal",
@@ -701,7 +697,8 @@ export const PBR_TIER_PROFILES: Record<QualityTier, PbrTierProfile> = {
  */
 export class PbrMaterialKit {
   private readonly surfaces: SurfaceEntry[] = [];
-  private textures: TextureLibrary | null = null;
+  private readonly adopted: Array<{ material: THREE.MeshStandardMaterial; metalness: number }> = [];
+  private readonly textures = new Map<TextureKey, THREE.DataTexture>();
   private readonly maxAnisotropy: number;
 
   private pmrem: THREE.PMREMGenerator | null = null;
@@ -731,6 +728,12 @@ export class PbrMaterialKit {
     return material;
   }
 
+  /** Keeps a caller-owned material's environment in sync. The caller still disposes it. */
+  public adopt<T extends THREE.MeshStandardMaterial>(material: T): T {
+    this.adopted.push({ material, metalness: material.metalness });
+    return material;
+  }
+
   public setPalette(a: THREE.Color, b: THREE.Color, c: THREE.Color): void {
     const [pa, pb, pc] = this.palette;
     if (pa.equals(a) && pb.equals(b) && pc.equals(c)) return;
@@ -744,28 +747,25 @@ export class PbrMaterialKit {
   public applyTier(tier: QualityTier, useEnvironment: boolean): void {
     const profile = PBR_TIER_PROFILES[tier];
     this.envEnabled = useEnvironment;
-    const textures = profile.detailed ? this.ensureTextures() : null;
-    if (textures) {
+    const resolve = profile.detailed ? (key: TextureKey) => this.texture(key) : null;
+    for (const entry of this.surfaces) configureSurface(entry, profile, resolve);
+    if (resolve) {
       const anisotropy = Math.min(this.maxAnisotropy, profile.maxTextureAnisotropy);
-      for (const texture of Object.values(textures) as THREE.DataTexture[]) {
+      for (const texture of this.textures.values()) {
         if (texture.anisotropy === anisotropy) continue;
         texture.anisotropy = anisotropy;
         texture.needsUpdate = true;
       }
     }
-    for (const entry of this.surfaces) configureSurface(entry, profile, textures);
     this.syncEnvironment();
   }
 
   public dispose(): void {
     for (const { material } of this.surfaces) material.dispose();
     this.surfaces.length = 0;
-    if (this.textures) {
-      for (const texture of Object.values(this.textures) as THREE.DataTexture[]) {
-        texture.dispose();
-      }
-      this.textures = null;
-    }
+    this.adopted.length = 0;
+    for (const texture of this.textures.values()) texture.dispose();
+    this.textures.clear();
     this.envTarget?.dispose();
     this.envTarget = null;
     this.envScene?.dispose();
@@ -776,22 +776,27 @@ export class PbrMaterialKit {
     this.envDirty = true;
   }
 
-  private ensureTextures(): TextureLibrary {
-    if (this.textures) return this.textures;
-    const steel = synthesizeBrushedSteel();
-    const deck = synthesizeHexDeck();
-    const mirror = synthesizeMirrorBall();
-    this.textures = {
-      steelNormal: createDataTexture(steel.normal),
-      steelOrm: createDataTexture(steel.orm),
-      deckNormal: createDataTexture(deck.normal),
-      deckOrm: createDataTexture(deck.orm),
-      mirrorNormal: createDataTexture(mirror.normal),
-      mirrorOrm: createDataTexture(mirror.orm),
-      microNormal: createDataTexture(synthesizeMicroFacetNormal()),
-    };
-    this.textures.microNormal.repeat.set(4, 2);
-    return this.textures;
+  /** Textures are synthesized on first use, so unused surfaces cost nothing. */
+  private texture(key: TextureKey): THREE.DataTexture {
+    if (!this.textures.has(key)) {
+      if (key === "microNormal") {
+        const micro = createDataTexture(synthesizeMicroFacetNormal());
+        micro.repeat.set(4, 2);
+        this.textures.set(key, micro);
+      } else if (key === "steelNormal" || key === "steelOrm") {
+        this.addMaps("steelNormal", "steelOrm", synthesizeBrushedSteel());
+      } else if (key === "deckNormal" || key === "deckOrm") {
+        this.addMaps("deckNormal", "deckOrm", synthesizeHexDeck());
+      } else {
+        this.addMaps("mirrorNormal", "mirrorOrm", synthesizeMirrorBall());
+      }
+    }
+    return this.textures.get(key)!;
+  }
+
+  private addMaps(normalKey: TextureKey, ormKey: TextureKey, maps: SurfaceMaps): void {
+    this.textures.set(normalKey, createDataTexture(maps.normal));
+    this.textures.set(ormKey, createDataTexture(maps.orm));
   }
 
   private syncEnvironment(): void {
@@ -805,7 +810,12 @@ export class PbrMaterialKit {
       this.envDirty = false;
     }
     // three.js ignores material.envMapIntensity for scene.environment, so bind the map per material.
-    for (const { material } of this.surfaces) material.envMap = this.environment;
+    const environment = this.environment;
+    for (const { material } of this.surfaces) material.envMap = environment;
+    for (const { material, metalness } of this.adopted) {
+      material.envMap = environment;
+      material.metalness = this.envEnabled ? metalness : Math.min(metalness, NO_ENV_MAX_METALNESS);
+    }
   }
 }
 
@@ -823,23 +833,23 @@ function createDataTexture(map: PixelMap): THREE.DataTexture {
 function configureSurface(
   { material, recipe, callerColor }: SurfaceEntry,
   profile: PbrTierProfile,
-  textures: TextureLibrary | null
+  texture: ((key: TextureKey) => THREE.DataTexture) | null
 ): void {
-  const look = textures ? recipe : recipe.low;
-  const orm = textures && recipe.orm ? textures[recipe.orm] : null;
+  const look = texture ? recipe : recipe.low;
+  const orm = texture && recipe.orm ? texture(recipe.orm) : null;
 
   if (!callerColor) material.color.set(look.color);
   material.metalness = look.metalness;
   material.roughness = look.roughness;
-  material.flatShading = textures === null && recipe.low.flatShading;
+  material.flatShading = texture === null && recipe.low.flatShading;
   material.envMapIntensity = recipe.envMapIntensity;
 
-  material.normalMap = textures ? textures[recipe.normal] : null;
+  material.normalMap = texture ? texture(recipe.normal) : null;
   material.normalScale.setScalar(recipe.normalScale);
   material.roughnessMap = orm;
   material.aoMap = orm;
 
-  material.clearcoat = textures ? recipe.clearcoat : 0;
+  material.clearcoat = texture ? recipe.clearcoat : 0;
   material.clearcoatRoughness = recipe.clearcoatRoughness;
   material.clearcoatRoughnessMap = profile.clearcoatMap && recipe.clearcoat > 0 ? orm : null;
   material.anisotropy = profile.brushedAnisotropy ? recipe.anisotropy : 0;

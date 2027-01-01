@@ -8,6 +8,7 @@ exports/
 *.wgt
 *.zip
 ASTRA_PROMPT.md
+.swarm/
 public/samples/vocals/*.wav
 public/samples/vocals/strudel.json
 public/samples/takes/

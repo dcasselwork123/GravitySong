@@ -327,6 +327,11 @@ export class AaPipeline {
     this.composer.addPass(this.fxaaPass);
   }
 
+  /** False when only 8-bit targets are renderable, where scene radiance clips at 1. */
+  public get isHdr(): boolean {
+    return this.support.type === THREE.HalfFloatType;
+  }
+
   /** Inserts a linear-HDR effect before tone mapping. The pipeline disposes it. */
   public addEffectPass(pass: Pass): void {
     this.composer.insertPass(pass, this.composer.passes.indexOf(this.outputPass));
