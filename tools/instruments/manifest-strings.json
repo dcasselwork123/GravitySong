@@ -1,0 +1,33 @@
+{
+  "family": "strings",
+  "libraries": [
+    {
+      "name": "VSCO 2 Community Edition (Versilian Studios)",
+      "license": "CC0-1.0",
+      "sourceUrl": "https://github.com/sgossner/VSCO-2-CE/tree/52ceb8232052f43e60090dbdccc6eff7d0252ac2/Strings",
+      "sizeBytes": 19299660,
+      "instruments": [
+        "violin",
+        "contrabass",
+        "strings_ensemble",
+        "strings_tremolo",
+        "strings_pizzicato",
+        "strings_spiccato",
+        "harp"
+      ]
+    },
+    {
+      "name": "University of Iowa Electronic Music Studios - Musical Instrument Samples",
+      "license": "Free for any use without restrictions (publisher statement; no named license)",
+      "sourceUrl": "https://theremin.music.uiowa.edu/MIS.html",
+      "sizeBytes": 2055625,
+      "instruments": [
+        "viola",
+        "cello"
+      ]
+    }
+  ],
+  "totalSizeBytes": 21355285,
+  "sampleCount": 158,
+  "bankCount": 9
+}
