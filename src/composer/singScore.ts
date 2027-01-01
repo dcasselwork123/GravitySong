@@ -5,6 +5,9 @@
  */
 
 export type SingVoice = "female" | "male";
+export type SingStyle = "pop" | "intimate" | "warm" | "rock" | "dry";
+
+const VALID_SING_STYLES = new Set<SingStyle>(["pop", "intimate", "warm", "rock", "dry"]);
 
 export interface SingSyllable {
   text: string;
@@ -26,6 +29,7 @@ export interface SingScoreInput {
   key: string;
   bpm: number;
   bars?: number;
+  style?: SingStyle;
 }
 
 export interface SingScore {
@@ -52,6 +56,7 @@ export interface ValidatedSingRequest {
   bars: number;
   syllables: SingSyllable[];
   addReverb: boolean;
+  style: SingStyle;
   cacheKey: string;
 }
 
@@ -509,12 +514,14 @@ export function buildSingCacheKey(params: {
   key: string;
   bpm: number;
   bars: number;
+  style?: SingStyle;
 }): string {
   const normLyrics = params.lyrics.trim().toLowerCase().replace(/\s+/g, " ");
   const normKey = params.key.trim().toLowerCase().replace(/\s+/g, " ");
   const normBpm = Math.round(clampBpm(params.bpm) * 10) / 10;
   const normBars = clampBars(params.bars);
-  return `sing|${params.voice}|${normKey}|${normBpm}|${normBars}|${normLyrics}`;
+  const normStyle = params.style && VALID_SING_STYLES.has(params.style) ? params.style : "pop";
+  return `sing-v2|${params.voice}|${normStyle}|${normKey}|${normBpm}|${normBars}|${normLyrics}`;
 }
 
 interface WordToken {
@@ -1052,6 +1059,7 @@ export function buildSingScore(input: SingScoreInput): SingScore {
     key: normalizedKey,
     bpm,
     bars,
+    style: input.style,
   });
 
   return {
@@ -1131,6 +1139,21 @@ export function validateSingRequest(body: unknown): ValidateSingResult {
       return { ok: false, error: "Invalid addReverb (expected boolean)" };
     }
     addReverb = obj.addReverb;
+  }
+
+  let style: SingStyle = "pop";
+  if (obj.style !== undefined) {
+    if (typeof obj.style !== "string") {
+      return { ok: false, error: "Invalid style (expected string)" };
+    }
+    const normStyle = obj.style.trim().toLowerCase() as SingStyle;
+    if (!VALID_SING_STYLES.has(normStyle)) {
+      return {
+        ok: false,
+        error: 'Invalid style (expected "pop", "intimate", "warm", "rock", or "dry")',
+      };
+    }
+    style = normStyle;
   }
 
   let syllables: SingSyllable[];
@@ -1234,6 +1257,7 @@ export function validateSingRequest(body: unknown): ValidateSingResult {
     key,
     bpm,
     bars: resolvedBars,
+    style,
   });
 
   return {
@@ -1246,6 +1270,7 @@ export function validateSingRequest(body: unknown): ValidateSingResult {
       bars: resolvedBars,
       syllables,
       addReverb,
+      style,
       cacheKey,
     },
   };

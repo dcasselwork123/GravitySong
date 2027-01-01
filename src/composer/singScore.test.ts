@@ -315,12 +315,15 @@ describe("buildSingScore", () => {
     expect(score.syllables.filter((s) => s.isBreath).length).toBeGreaterThanOrEqual(1);
   });
 
-  it("produces deterministic cacheKey for normalized identical inputs", () => {
+  it("produces deterministic v2 cacheKey for normalized identical inputs and differentiates style", () => {
     const a = buildSingScore({ lyrics: "Make  it  happen", voice: "female", key: "D minor", bpm: 122 });
-    const b = buildSingScore({ lyrics: "make it happen", key: "d  minor", bpm: 122, bars: 1 });
+    const b = buildSingScore({ lyrics: "make it happen", key: "d  minor", bpm: 122, bars: 1, style: "pop" });
     const c = buildSingScore({ lyrics: "make it happen", voice: "male", key: "D minor", bpm: 122 });
+    const d = buildSingScore({ lyrics: "make it happen", voice: "female", key: "D minor", bpm: 122, style: "rock" });
+    expect(a.cacheKey.startsWith("sing-v2|")).toBe(true);
     expect(a.cacheKey).toBe(b.cacheKey);
     expect(a.cacheKey).not.toBe(c.cacheKey);
+    expect(a.cacheKey).not.toBe(d.cacheKey);
   });
 });
 
@@ -339,7 +342,18 @@ describe("validateSingRequest", () => {
       expect(res.data.bars).toBe(1);
       expect(res.data.syllables.filter((s) => !s.isBreath)).toHaveLength(4);
       expect(res.data.addReverb).toBe(true);
+      expect(res.data.style).toBe("pop");
     }
+    const styled = validateSingRequest({
+      lyrics: "make it happen",
+      style: "Rock",
+      bpm: 120,
+    });
+    expect(styled.ok).toBe(true);
+    if (styled.ok) {
+      expect(styled.data.style).toBe("rock");
+    }
+    expect(validateSingRequest({ lyrics: "make it happen", style: "invalid-style", bpm: 120 }).ok).toBe(false);
   });
 
   it("accepts custom syllables with breath items and optional expressive metadata", () => {

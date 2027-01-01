@@ -8,7 +8,6 @@ from __future__ import annotations
 import argparse
 import io
 import json
-import math
 import os
 import re
 import sys
@@ -22,25 +21,27 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import soundfile as sf
 import torch
-from scipy.signal import resample_poly
 
-# Ensure SoulX-Singer is importable
+# Ensure SoulX-Singer and local singer helper modules are importable
 SINGER_ROOT = Path(__file__).resolve().parent
 SOULX_DIR = SINGER_ROOT / "SoulX-Singer"
-if str(SOULX_DIR) not in sys.path:
-    sys.path.insert(0, str(SOULX_DIR))
+for _p in (str(SINGER_ROOT), str(SOULX_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
+from f0_contour import generate_human_f0  # noqa: E402
+from g2p_align import WordG2PAligner  # noqa: E402
 from soulxsinger.models.soulxsinger import SoulXSinger  # noqa: E402
 from soulxsinger.utils.data_processor import DataProcessor  # noqa: E402
 from soulxsinger.utils.file_utils import load_config  # noqa: E402
-
-try:
-    from g2p_en import G2p  # noqa: E402
-except Exception:
-    G2p = None  # type: ignore[assignment]
+from vocal_fx import process_vocal  # noqa: E402
 
 VOICE_NAME_RE = re.compile(r"^[a-zA-Z0-9_-]{1,48}$")
-ARPABET_TOKEN_RE = re.compile(r"^[A-Z]{1,2}[0-2]?$")
+VALID_CONTROLS = ("melody", "score")
+DEFAULT_N_STEPS = 20
+DEFAULT_CFG = 2.5
+LEADING_SP_SEC = 0.15
+TRAILING_SP_SEC = 0.35
 
 
 def _discover_voices(voices_dir: Path) -> List[str]:
@@ -57,121 +58,49 @@ def _discover_voices(voices_dir: Path) -> List[str]:
 
 
 def _find_voice_audio(voices_dir: Path, voice: str) -> Optional[Path]:
-    for ext in (".mp3", ".wav"):
+    for ext in (".wav", ".mp3"):
         candidate = voices_dir / f"{voice}{ext}"
         if candidate.is_file():
             return candidate
     return None
 
 
-def _apply_light_reverb(audio: np.ndarray, sr: int) -> np.ndarray:
-    """Subtle, clean studio plate/room reverb using multi-tap Schroeder-like reflections."""
-    if audio.size == 0:
-        return audio
-    # Early reflections + short diffuse tail (subtle wet mix ~14%)
-    taps_ms = [17.0, 29.0, 43.0, 61.0, 83.0, 113.0, 149.0, 193.0]
-    gains = [0.22, 0.18, 0.14, 0.11, 0.085, 0.06, 0.04, 0.025]
-    max_delay = int(math.ceil((max(taps_ms) / 1000.0) * sr))
-    wet = np.zeros(audio.size + max_delay, dtype=np.float32)
-    padded_dry = np.zeros_like(wet)
-    padded_dry[: audio.size] = audio
-
-    for delay_ms, g in zip(taps_ms, gains):
-        d = int(round((delay_ms / 1000.0) * sr))
-        if d < wet.size:
-            wet[d : d + audio.size] += audio * g
-
-    # Gentle high-frequency damping on the reverb tail (simple 1-pole lowpass)
-    alpha = 0.35
-    damped = np.empty_like(wet)
-    acc = 0.0
-    for i in range(wet.size):
-        acc = acc + alpha * (float(wet[i]) - acc)
-        damped[i] = acc
-
-    mixed = padded_dry + 0.18 * damped
-    return mixed[: audio.size].astype(np.float32)
+def _is_breath_syllable(syl: Dict[str, Any]) -> bool:
+    if syl.get("isBreath") or syl.get("is_breath"):
+        return True
+    raw_nt = syl.get("noteType")
+    if raw_nt is None:
+        raw_nt = syl.get("note_type")
+    try:
+        if raw_nt is not None and int(raw_nt) == 1:
+            return True
+    except (TypeError, ValueError):
+        pass
+    try:
+        if syl.get("pitch") is not None and float(syl.get("pitch")) <= 0.0:
+            return True
+    except (TypeError, ValueError):
+        pass
+    text = str(syl.get("text", "")).strip().upper()
+    if text in ("<SP>", "<AP>"):
+        return True
+    ph = str(syl.get("phoneme", "") or "").strip().upper()
+    if ph in ("<SP>", "<AP>"):
+        return True
+    return False
 
 
-def _post_process_audio(
-    audio_24k: np.ndarray,
-    target_duration_sec: float,
-    add_reverb: bool,
-) -> Tuple[np.ndarray, int]:
+def _min_duration_for_phoneme(phoneme: str) -> float:
     """
-    Post-process 24 kHz mono float32 output from SoulX-Singer into 48 kHz mono float32:
-    1. Trim leading silence below -35 dBFS so the first sung syllable lands tightly at t=0.
-    2. Resample 24 kHz -> 48 kHz via scipy.signal.resample_poly.
-    3. Optional subtle reverb + 3 ms fade-in / 40 ms fade-out.
-    4. Pad with silence to exact target bar length if shorter (never cut off sung audio).
-    5. Peak-normalize to -1.5 dBFS (guaranteed < -1 dBFS, no clipping).
+    Minimum syllable duration guard from TUNING_REPORT.md Section 1.3 #4:
+    For en_* syllables with k ARPAbet phones, DataProcessor requires at least
+    (k + 3) frames at 20 ms/frame plus 5 ms margin so phonemes are never dropped.
     """
-    y = np.asarray(audio_24k, dtype=np.float32).reshape(-1)
-    if y.size == 0:
-        sr_out = 48000
-        n = max(1, int(round(max(0.1, target_duration_sec) * sr_out)))
-        return np.zeros(n, dtype=np.float32), sr_out
-
-    # Remove DC offset
-    y = y - float(np.mean(y))
-
-    # 1. Trim leading silence below -35 dB relative to peak (or absolute -35 dBFS)
-    peak_raw = float(np.max(np.abs(y)))
-    if peak_raw > 1e-6:
-        thresh = max(peak_raw * (10.0 ** (-35.0 / 20.0)), 10.0 ** (-35.0 / 20.0) * 0.25)
-        above = np.flatnonzero(np.abs(y) >= thresh)
-        if above.size > 0:
-            # Keep a tiny 2 ms pre-roll so consonants aren't clipped
-            pre_roll = int(round(0.002 * 24000))
-            start_idx = max(0, int(above[0]) - pre_roll)
-            y = y[start_idx:]
-
-    # 2. Resample 24 kHz -> 48 kHz (exact 2x polyphase upsampling)
-    sr_out = 48000
-    y = resample_poly(y, up=2, down=1).astype(np.float32)
-
-    # 3. Subtle reverb
-    if add_reverb:
-        y = _apply_light_reverb(y, sr_out)
-
-    # Smooth fade-in (3 ms) and fade-out (40 ms)
-    fade_in_samples = min(int(round(0.003 * sr_out)), y.size)
-    if fade_in_samples > 1:
-        y[:fade_in_samples] *= np.linspace(0.0, 1.0, fade_in_samples, dtype=np.float32)
-
-    fade_out_samples = min(int(round(0.040 * sr_out)), y.size)
-    if fade_out_samples > 1:
-        y[-fade_out_samples:] *= np.linspace(1.0, 0.0, fade_out_samples, dtype=np.float32)
-
-    # 4. Pad to exact target bar duration if shorter; never cut off active sung audio
-    if target_duration_sec > 0:
-        target_samples = int(round(target_duration_sec * sr_out))
-        if y.size < target_samples:
-            padded = np.zeros(target_samples, dtype=np.float32)
-            padded[: y.size] = y
-            y = padded
-        elif y.size > target_samples:
-            # Trim only trailing near-silence (-50 dB) down to target_samples
-            peak_now = float(np.max(np.abs(y)))
-            if peak_now > 1e-6:
-                tail_thresh = peak_now * (10.0 ** (-50.0 / 20.0))
-                active = np.flatnonzero(np.abs(y) >= tail_thresh)
-                last_active = int(active[-1]) + int(round(0.040 * sr_out)) if active.size > 0 else target_samples
-                keep_len = max(target_samples, min(y.size, last_active))
-                y = y[:keep_len]
-                # Re-apply gentle fade-out at new end if trimmed
-                fo = min(int(round(0.040 * sr_out)), y.size)
-                if fo > 1:
-                    y[-fo:] *= np.linspace(1.0, 0.0, fo, dtype=np.float32)
-
-    # 5. Normalize peak to -1.5 dBFS
-    peak = float(np.max(np.abs(y)))
-    if peak > 1e-6:
-        target_peak = 10.0 ** (-1.5 / 20.0)  # ~0.8414
-        y = (y * (target_peak / peak)).astype(np.float32)
-        y = np.clip(y, -0.89, 0.89)
-
-    return y, sr_out
+    if phoneme.startswith("en_"):
+        phones = [p for p in phoneme[3:].split("-") if p]
+        k = max(1, len(phones))
+        return (k + 3) * 0.02 + 0.005
+    return 0.05
 
 
 class SingerEngine:
@@ -192,7 +121,7 @@ class SingerEngine:
         self.model: Optional[SoulXSinger] = None
         self.data_processor: Optional[DataProcessor] = None
         self.prompt_cache: Dict[str, Dict[str, Any]] = {}
-        self.g2p = G2p() if G2p is not None else None
+        self.g2p_aligner = WordG2PAligner(phoneset_path=self.phoneset_path)
 
         self._load_model()
 
@@ -295,46 +224,65 @@ class SingerEngine:
         return prompt_data
 
     def _validate_en_phoneme(self, phoneme_str: str) -> str:
-        """Ensure every hyphen-separated ARPAbet token exists in phone2idx."""
-        assert self.data_processor is not None
-        phone2idx = self.data_processor.phone2idx
-        raw = phoneme_str.strip()
-        if raw == "<SP>":
-            return "<SP>"
-        if raw.startswith("en_"):
-            raw = raw[3:]
-        parts = [p.strip().upper() for p in raw.split("-") if p.strip()]
-        valid: List[str] = []
-        for p in parts:
-            key = f"en_{p}"
-            if key in phone2idx:
-                valid.append(p)
-            elif len(p) >= 2 and p[-1] in "012" and f"en_{p[:-1]}" in phone2idx:
-                valid.append(p[:-1])
-        if not valid:
-            return "en_AH1"
-        return "en_" + "-".join(valid)
+        """Ensure every hyphen-separated ARPAbet token exists in SoulX-Singer's phoneset."""
+        return self.g2p_aligner.validate_phoneme(phoneme_str)
 
     def text_to_phoneme(self, text: str) -> str:
-        cleaned = re.sub(r"[^a-zA-Z' ]+", " ", text or "").strip()
-        if not cleaned:
-            return "en_AH1"
+        return self.g2p_aligner.word_to_syllable_phonemes(text or "", 1)[0]
 
-        tokens: List[str] = []
-        if self.g2p is not None:
+    def _align_syllables(self, syllables: List[Dict[str, Any]]) -> List[str]:
+        """
+        Convert a syllable sequence into validated SoulX-Singer ARPAbet phonemes
+        using whole-word G2P alignment while respecting breaths (<SP>), explicit
+        phoneme overrides, and slurs (noteType == 3 repeating the previous syllable).
+        """
+        non_slur_indices: List[int] = []
+        non_slur_items: List[Dict[str, Any]] = []
+        slur_indices: set[int] = set()
+
+        has_prev_voiced = False
+        for idx, syl in enumerate(syllables):
+            if _is_breath_syllable(syl):
+                breath_item = dict(syl)
+                breath_item["isBreath"] = True
+                breath_item["text"] = "<SP>"
+                non_slur_indices.append(idx)
+                non_slur_items.append(breath_item)
+                has_prev_voiced = False
+                continue
+
+            raw_nt = syl.get("noteType")
+            if raw_nt is None:
+                raw_nt = syl.get("note_type")
+            is_slur = False
             try:
-                raw_phs = self.g2p(cleaned)
-                for ph in raw_phs:
-                    tok = str(ph).strip().upper()
-                    if ARPABET_TOKEN_RE.match(tok):
-                        tokens.append(tok)
-            except Exception as exc:
-                print(f"[singer] g2p_en fallback for '{cleaned}': {exc}", file=sys.stderr, flush=True)
+                is_slur = raw_nt is not None and int(raw_nt) == 3
+            except (TypeError, ValueError):
+                is_slur = False
 
-        if not tokens:
-            # Ultra-safe vowel fallback so synthesis never crashes
-            return "en_AH1"
-        return self._validate_en_phoneme("en_" + "-".join(tokens))
+            raw_ph = syl.get("phoneme")
+            has_explicit_ph = isinstance(raw_ph, str) and bool(raw_ph.strip())
+
+            if is_slur and has_prev_voiced and not has_explicit_ph:
+                slur_indices.add(idx)
+            else:
+                non_slur_indices.append(idx)
+                non_slur_items.append(syl)
+                has_prev_voiced = True
+
+        aligned_non_slur = self.g2p_aligner.align_syllable_sequence(non_slur_items)
+        result: List[str] = ["en_AH1"] * len(syllables)
+        for orig_idx, ph in zip(non_slur_indices, aligned_non_slur):
+            result[orig_idx] = ph
+
+        last_voiced_ph = "en_AH1"
+        for idx in range(len(syllables)):
+            if idx in slur_indices:
+                result[idx] = last_voiced_ph
+            elif result[idx] != "<SP>":
+                last_voiced_ph = result[idx]
+
+        return result
 
     def synthesize(
         self,
@@ -343,9 +291,27 @@ class SingerEngine:
         bpm: float,
         bars: int,
         add_reverb: bool = True,
+        style: str = "pop",
+        control: str = "melody",
+        n_steps: Optional[int] = None,
+        cfg: Optional[float] = None,
     ) -> Tuple[bytes, float, float, str]:
         if not syllables:
             raise ValueError("syllables must be a non-empty list")
+
+        control_mode = (control or "melody").strip().lower()
+        if control_mode not in VALID_CONTROLS:
+            raise ValueError(f"Invalid control mode '{control}' (expected 'melody' or 'score')")
+
+        resolved_n_steps = DEFAULT_N_STEPS if n_steps is None else int(n_steps)
+        if resolved_n_steps < 8 or resolved_n_steps > 64:
+            raise ValueError("nSteps must be an integer between 8 and 64")
+
+        resolved_cfg = DEFAULT_CFG if cfg is None else float(cfg)
+        if resolved_cfg < 1.0 or resolved_cfg > 6.0:
+            raise ValueError("cfg must be a number between 1.0 and 6.0")
+
+        resolved_style = (style or "pop").strip().lower() or "pop"
 
         t0 = time.perf_counter()
         with self._state_lock:
@@ -376,41 +342,92 @@ class SingerEngine:
 
                     assert self.model is not None and self.data_processor is not None
 
+                    aligned_phonemes = self._align_syllables(syllables)
+
                     durations: List[str] = []
                     texts: List[str] = []
                     phonemes: List[str] = []
                     pitches: List[str] = []
                     note_types: List[str] = []
+                    f0_notes: List[Dict[str, Any]] = []
 
-                    total_syl_dur = 0.0
-                    for syl in syllables:
+                    # Prepend 0.15s leading <SP> matching SoulX-Singer's training distribution
+                    # (prevents clipped initial plosives; vocal_fx trims leading silence with 15ms pre-roll).
+                    durations.append(f"{LEADING_SP_SEC:.4f}")
+                    texts.append("<SP>")
+                    phonemes.append("<SP>")
+                    pitches.append("0")
+                    note_types.append("1")
+                    f0_notes.append({"pitch": 0, "duration": LEADING_SP_SEC, "note_type": 1})
+
+                    total_dur_sec = LEADING_SP_SEC
+
+                    for syl, ph in zip(syllables, aligned_phonemes):
+                        is_breath = _is_breath_syllable(syl) or ph == "<SP>"
+                        raw_dur = float(syl.get("durationSec", 0.35))
+
+                        if is_breath:
+                            dur = max(0.05, min(4.0, raw_dur))
+                            durations.append(f"{dur:.4f}")
+                            texts.append("<SP>")
+                            phonemes.append("<SP>")
+                            pitches.append("0")
+                            note_types.append("1")
+                            f0_notes.append({"pitch": 0, "duration": dur, "note_type": 1})
+                            total_dur_sec += dur
+                            continue
+
                         syl_text = str(syl.get("text", "")).strip() or "la"
                         pitch = int(round(float(syl.get("pitch", 69))))
                         pitch = max(36, min(88, pitch))
-                        dur = float(syl.get("durationSec", 0.35))
-                        dur = max(0.08, min(4.0, dur))
-                        raw_ph = syl.get("phoneme")
-                        if isinstance(raw_ph, str) and raw_ph.strip():
-                            ph = self._validate_en_phoneme(raw_ph)
-                        else:
-                            ph = self.text_to_phoneme(syl_text)
+
+                        raw_nt = syl.get("noteType")
+                        if raw_nt is None:
+                            raw_nt = syl.get("note_type")
+                        try:
+                            nt_val = int(raw_nt) if raw_nt is not None else 2
+                        except (TypeError, ValueError):
+                            nt_val = 2
+                        if nt_val not in (2, 3):
+                            nt_val = 2
+
+                        min_dur = _min_duration_for_phoneme(ph)
+                        dur = max(min_dur, min(4.0, raw_dur))
 
                         durations.append(f"{dur:.4f}")
                         texts.append(re.sub(r"\s+", "_", syl_text))
                         phonemes.append(ph)
                         pitches.append(str(pitch))
-                        note_types.append("2")
-                        total_syl_dur += dur
+                        note_types.append(str(nt_val))
 
-                    # No leading <SP>, short trailing <SP> (0.35s) for clean release
-                    trailing_sp = 0.35
-                    durations.append(f"{trailing_sp:.4f}")
+                        note_entry: Dict[str, Any] = {
+                            "pitch": pitch,
+                            "duration": dur,
+                            "note_type": nt_val,
+                        }
+                        if syl.get("stress") is not None:
+                            try:
+                                note_entry["stress"] = int(syl["stress"])
+                            except (TypeError, ValueError):
+                                pass
+                        if syl.get("vibrato") is not None:
+                            try:
+                                note_entry["vibrato"] = float(syl["vibrato"])
+                            except (TypeError, ValueError):
+                                pass
+                        f0_notes.append(note_entry)
+                        total_dur_sec += dur
+
+                    # Short trailing <SP> (0.35s) for clean vocal release
+                    durations.append(f"{TRAILING_SP_SEC:.4f}")
                     texts.append("<SP>")
                     phonemes.append("<SP>")
                     pitches.append("0")
                     note_types.append("1")
+                    f0_notes.append({"pitch": 0, "duration": TRAILING_SP_SEC, "note_type": 1})
+                    total_dur_sec += TRAILING_SP_SEC
 
-                    total_ms = int(round((total_syl_dur + trailing_sp) * 1000.0))
+                    total_ms = int(round(total_dur_sec * 1000.0))
                     target_meta: Dict[str, Any] = {
                         "index": "sing_0",
                         "language": "English",
@@ -422,22 +439,47 @@ class SingerEngine:
                         "note_type": " ".join(note_types),
                     }
 
+                    if control_mode == "melody":
+                        _, f0_str = generate_human_f0(
+                            f0_notes,
+                            sample_rate=int(self.config.audio.sample_rate),
+                            hop_size=int(self.config.audio.hop_size),
+                            voice=voice,
+                        )
+                        target_meta["f0"] = f0_str
+
                     try:
-                        generated_24k = self._run_infer(voice, target_meta)
+                        generated_24k = self._run_infer(
+                            voice,
+                            target_meta,
+                            control=control_mode,
+                            n_steps=resolved_n_steps,
+                            cfg=resolved_cfg,
+                        )
                     except RuntimeError as exc:
                         if self.device == "cuda" and (
                             "cuda" in str(exc).lower() or "out of memory" in str(exc).lower()
                         ):
                             self._fallback_to_cpu()
-                            generated_24k = self._run_infer(voice, target_meta)
+                            generated_24k = self._run_infer(
+                                voice,
+                                target_meta,
+                                control=control_mode,
+                                n_steps=resolved_n_steps,
+                                cfg=resolved_cfg,
+                            )
                         else:
                             raise
 
                     bar_sec = (240.0 / max(40.0, min(240.0, float(bpm)))) * max(1, min(8, int(bars)))
-                    audio_48k, sr_out = _post_process_audio(
+                    audio_48k, sr_out = process_vocal(
                         generated_24k,
                         target_duration_sec=bar_sec,
+                        sr_in=int(self.config.audio.sample_rate),
+                        sr_out=48000,
+                        voice=voice,
                         add_reverb=add_reverb,
+                        style=resolved_style,
                     )
 
                     buf = io.BytesIO()
@@ -455,7 +497,14 @@ class SingerEngine:
                 with self._state_lock:
                     self._queued = max(0, self._queued - 1)
 
-    def _run_infer(self, voice: str, target_meta: Dict[str, Any]) -> np.ndarray:
+    def _run_infer(
+        self,
+        voice: str,
+        target_meta: Dict[str, Any],
+        control: str = "melody",
+        n_steps: int = DEFAULT_N_STEPS,
+        cfg: float = DEFAULT_CFG,
+    ) -> np.ndarray:
         assert self.model is not None and self.data_processor is not None
         prompt_data = self._get_prompt_data(voice)
         target_data = self.data_processor.process(dict(target_meta), None)
@@ -468,9 +517,9 @@ class SingerEngine:
                 infer_data,
                 auto_shift=False,
                 pitch_shift=0,
-                n_steps=self.config.infer.n_steps,
-                cfg=self.config.infer.cfg,
-                control="score",
+                n_steps=n_steps,
+                cfg=cfg,
+                control=control,
                 use_fp16=False,
             )
         return generated_audio.squeeze().detach().cpu().numpy().astype(np.float32)
@@ -532,9 +581,38 @@ def create_handler(engine: SingerEngine):
             bpm = body.get("bpm", 122)
             bars = body.get("bars", 1)
             add_reverb = bool(body.get("addReverb", True))
+            style = str(body.get("style") or "pop").strip().lower() or "pop"
+            control = str(body.get("control") or "melody").strip().lower() or "melody"
 
-            if not isinstance(syllables, list) or len(syllables) == 0 or len(syllables) > 64:
-                self._send_json(400, {"ok": False, "error": "syllables must be a list of 1..64 items"})
+            raw_n_steps = body.get("nSteps")
+            n_steps: Optional[int] = None
+            if raw_n_steps is not None:
+                if isinstance(raw_n_steps, bool) or not isinstance(raw_n_steps, int):
+                    self._send_json(400, {"ok": False, "error": "nSteps must be an integer between 8 and 64"})
+                    return
+                if raw_n_steps < 8 or raw_n_steps > 64:
+                    self._send_json(400, {"ok": False, "error": "nSteps must be an integer between 8 and 64"})
+                    return
+                n_steps = raw_n_steps
+
+            raw_cfg = body.get("cfg")
+            cfg_val: Optional[float] = None
+            if raw_cfg is not None:
+                if isinstance(raw_cfg, bool) or not isinstance(raw_cfg, (int, float)):
+                    self._send_json(400, {"ok": False, "error": "cfg must be a number between 1.0 and 6.0"})
+                    return
+                cfg_float = float(raw_cfg)
+                if cfg_float < 1.0 or cfg_float > 6.0:
+                    self._send_json(400, {"ok": False, "error": "cfg must be a number between 1.0 and 6.0"})
+                    return
+                cfg_val = cfg_float
+
+            if control not in VALID_CONTROLS:
+                self._send_json(400, {"ok": False, "error": "control must be 'melody' or 'score'"})
+                return
+
+            if not isinstance(syllables, list) or len(syllables) == 0 or len(syllables) > 128:
+                self._send_json(400, {"ok": False, "error": "syllables must be a list of 1..128 items"})
                 return
             if not VOICE_NAME_RE.match(voice):
                 self._send_json(400, {"ok": False, "error": "Invalid voice name"})
@@ -547,6 +625,10 @@ def create_handler(engine: SingerEngine):
                     bpm=float(bpm),
                     bars=int(bars),
                     add_reverb=add_reverb,
+                    style=style,
+                    control=control,
+                    n_steps=n_steps,
+                    cfg=cfg_val,
                 )
             except FileNotFoundError as exc:
                 self._send_json(404, {"ok": False, "error": str(exc)})

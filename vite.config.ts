@@ -2625,6 +2625,7 @@ function singerBridgePlugin(): Plugin {
                   bpm: data.bpm,
                   bars: data.bars,
                   addReverb: data.addReverb,
+                  style: data.style,
                 }),
                 signal: AbortSignal.timeout(renderTimeoutMs),
               });
