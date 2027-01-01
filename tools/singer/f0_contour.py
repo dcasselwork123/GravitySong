@@ -273,14 +273,14 @@ def generate_human_f0(
         semi[s:e] += note_drift / 100.0
 
         # 3c. Realistic vocal vibrato on sustained notes (>= 0.32s)
-        if dur_sec >= 0.32:
+        if dur_sec >= 0.24:
             if vib_hint is not None:
                 vib_scale = vib_hint
             else:
                 vib_scale = 1.0
 
             if vib_scale > 0.0:
-                delay_sec = float(rng.uniform(0.160, 0.220))
+                delay_sec = float(rng.uniform(0.145, 0.195))
                 if voice_key == "male":
                     base_rate = float(rng.uniform(5.2, 5.6))
                 else:

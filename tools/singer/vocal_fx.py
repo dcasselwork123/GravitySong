@@ -25,8 +25,8 @@ _STYLE_PRESETS: Dict[str, Dict[str, float]] = {
         "comp_thresh_db": -18.0,
         "comp_knee_db": 6.0,
         "target_rms_db": -12.2,
-        "reverb_wet": 0.15,
-        "reverb_rt60": 1.05,
+        "reverb_wet": 0.09,
+        "reverb_rt60": 0.80,
     },
     "intimate": {
         "body_db": 2.0,
@@ -37,7 +37,7 @@ _STYLE_PRESETS: Dict[str, Dict[str, float]] = {
         "comp_thresh_db": -18.0,
         "comp_knee_db": 6.0,
         "target_rms_db": -12.5,
-        "reverb_wet": 0.16,
+        "reverb_wet": 0.10,
         "reverb_rt60": 1.20,
     },
     "warm": {
@@ -49,7 +49,7 @@ _STYLE_PRESETS: Dict[str, Dict[str, float]] = {
         "comp_thresh_db": -18.0,
         "comp_knee_db": 6.0,
         "target_rms_db": -12.4,
-        "reverb_wet": 0.16,
+        "reverb_wet": 0.10,
         "reverb_rt60": 1.15,
     },
     "rock": {
@@ -61,7 +61,7 @@ _STYLE_PRESETS: Dict[str, Dict[str, float]] = {
         "comp_thresh_db": -18.0,
         "comp_knee_db": 6.0,
         "target_rms_db": -11.8,
-        "reverb_wet": 0.14,
+        "reverb_wet": 0.08,
         "reverb_rt60": 0.85,
     },
     "dry": {
@@ -253,7 +253,7 @@ def apply_deesser(
     vocal_rms = _active_rms(y, sr)
     if vocal_rms <= 1e-7:
         return y
-    thresh = max(vocal_rms * 0.14, 1e-5)
+    thresh = max(vocal_rms * 0.22, 1e-5)
 
     # Compute gain reduction in dB above threshold (3:1 ratio, capped at max_atten_db)
     ratio = 3.0
@@ -552,7 +552,7 @@ def process_vocal(
     y = apply_highpass(y, sr=sr_out, voice=voice)
 
     # d. Dynamic de-esser (5.2 - 9.0 kHz)
-    y = apply_deesser(y, sr=sr_out, low_hz=5200.0, high_hz=9000.0, max_atten_db=4.5)
+    y = apply_deesser(y, sr=sr_out, low_hz=5200.0, high_hz=9000.0, max_atten_db=2.8)
 
     # e. Musical vocal EQ (4-band biquad SOS)
     y = apply_vocal_eq(y, sr=sr_out, voice=voice, preset=preset)

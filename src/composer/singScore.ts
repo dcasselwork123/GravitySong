@@ -521,7 +521,7 @@ export function buildSingCacheKey(params: {
   const normBpm = Math.round(clampBpm(params.bpm) * 10) / 10;
   const normBars = clampBars(params.bars);
   const normStyle = params.style && VALID_SING_STYLES.has(params.style) ? params.style : "pop";
-  return `sing-v2|${params.voice}|${normStyle}|${normKey}|${normBpm}|${normBars}|${normLyrics}`;
+  return `sing-v3|${params.voice}|${normStyle}|${normKey}|${normBpm}|${normBars}|${normLyrics}`;
 }
 
 interface WordToken {

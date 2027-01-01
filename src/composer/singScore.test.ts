@@ -320,7 +320,7 @@ describe("buildSingScore", () => {
     const b = buildSingScore({ lyrics: "make it happen", key: "d  minor", bpm: 122, bars: 1, style: "pop" });
     const c = buildSingScore({ lyrics: "make it happen", voice: "male", key: "D minor", bpm: 122 });
     const d = buildSingScore({ lyrics: "make it happen", voice: "female", key: "D minor", bpm: 122, style: "rock" });
-    expect(a.cacheKey.startsWith("sing-v2|")).toBe(true);
+    expect(a.cacheKey.startsWith("sing-v3|")).toBe(true);
     expect(a.cacheKey).toBe(b.cacheKey);
     expect(a.cacheKey).not.toBe(c.cacheKey);
     expect(a.cacheKey).not.toBe(d.cacheKey);
