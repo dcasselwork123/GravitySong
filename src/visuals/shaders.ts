@@ -1,64 +1,10 @@
 import * as THREE from "three";
-
-/**
- * Shared GLSL hash + 2D value noise + domain-warped hydraulic erosion fBM snippet.
- */
-const EROSION_NOISE_GLSL = /* glsl */ `
-float hash21(vec2 p) {
-  p = fract(p * vec2(123.34, 456.21));
-  p += dot(p, p + 45.32);
-  return fract(p.x * p.y);
-}
-
-float vnoise(vec2 p) {
-  vec2 i = floor(p);
-  vec2 f = fract(p);
-  vec2 u = f * f * (3.0 - 2.0 * f);
-  float a = hash21(i);
-  float b = hash21(i + vec2(1.0, 0.0));
-  float c = hash21(i + vec2(0.0, 1.0));
-  float d = hash21(i + vec2(1.0, 1.0));
-  return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
-}
-
-// Multi-octave domain-warped ridged erosion noise.
-// Returns vec2(height, ridgeCrest) where ridgeCrest highlights hydraulic gullies/ridges.
-vec2 erosionFbm(vec2 p, int octaves) {
-  // Domain warp for organic geological flow
-  vec2 warp = vec2(
-    vnoise(p * 0.45 + vec2(1.7, 9.2)),
-    vnoise(p * 0.45 + vec2(8.3, 2.8))
-  );
-  vec2 q = p + (warp - 0.5) * 1.45;
-
-  float sum = 0.0;
-  float ridgeSum = 0.0;
-  float amp = 0.55;
-  float freq = 1.0;
-  float weight = 1.0;
-
-  // Rotation matrix between octaves to eliminate grid artifacts
-  mat2 rot = mat2(0.80, 0.60, -0.60, 0.80);
-
-  for (int i = 0; i < 5; i++) {
-    if (i >= octaves) break;
-    float n = vnoise(q * freq);
-    // Ridged multifractal / hydraulic gully shaping
-    float ridge = 1.0 - abs(n * 2.0 - 1.0);
-    ridge = ridge * ridge * weight;
-    weight = clamp(ridge * 1.85, 0.15, 1.0);
-
-    sum += ridge * amp;
-    ridgeSum += ridge * amp * float(i + 1) * 0.35;
-
-    q = rot * q;
-    freq *= 2.07;
-    amp *= 0.48;
-  }
-
-  return vec2(sum, ridgeSum);
-}
-`;
+import {
+  TERRAIN_FIELD_GLSL,
+  TERRAIN_HAZE_GLSL,
+  TERRAIN_NOISE_GLSL,
+  enableOpaquePassBlending,
+} from "./terrainBuilder";
 
 /**
  * 1. Atmospheric Scattering Sky Dome (Rayleigh + Mie + Horizon Glow + Starfield)
@@ -156,18 +102,20 @@ export function createAtmosphericSkyMaterial(
 }
 
 /**
- * 2. Erosion-Noise Canyon / Mountain Terrain Shader (fBM + domain warp + ridged gullies + neon contours)
+ * 2. Erosion Canyon / Mountain Terrain Shader (per-pixel analytic normals, GGX obsidian, neon crests)
  */
 export function createErosionTerrainMaterial(
   colorA: THREE.Color,
   colorB: THREE.Color,
   colorC: THREE.Color
 ): THREE.ShaderMaterial {
-  return new THREE.ShaderMaterial({
-    transparent: false,
+  const material = new THREE.ShaderMaterial({
     uniforms: {
       uTime: { value: 0 },
+      uScroll: { value: 0 },
+      uRowStep: { value: 1 },
       uOctaves: { value: 5 },
+      uDetailOctaves: { value: 0 },
       uColorA: { value: colorA.clone() },
       uColorB: { value: colorB.clone() },
       uColorC: { value: colorC.clone() },
@@ -181,70 +129,45 @@ export function createErosionTerrainMaterial(
       uFogDensity: { value: 0.014 },
     },
     vertexShader: /* glsl */ `
-      uniform float uTime;
+      attribute float aCellSize;
+      uniform float uScroll;
+      uniform float uRowStep;
       uniform int uOctaves;
       uniform float uLow;
-      uniform float uEnergy;
       uniform float uKick;
       uniform float uPulse;
 
       varying vec3 vWorldPos;
-      varying vec3 vNormalDir;
-      varying float vElev;
-      varying float vRidge;
-      varying float vSlope;
-      varying float vCanyonMask;
+      varying vec2 vFieldPos;
+      varying float vAudioAmp;
 
-      ${EROSION_NOISE_GLSL}
-
-      float terrainHeight(vec2 xz, out float ridgeOut, out float canyonOut) {
-        // Keep central Beat Saber runway corridor carved open while framing camera cleanly
-        float distFromCenter = abs(xz.x);
-        canyonOut = smoothstep(4.6, 13.5, distFromCenter);
-
-        // Scroll slowly toward viewer for exhilarating forward motion
-        vec2 p = vec2(xz.x * 0.075, (xz.y - uTime * 3.8) * 0.075);
-        vec2 er = erosionFbm(p, uOctaves);
-        ridgeOut = er.y;
-
-        float audioAmp = 1.0 + uLow * 0.62 + uKick * 0.38 + uPulse * 0.25;
-        float h = (er.x * 13.2 * canyonOut * audioAmp) - (1.0 - canyonOut) * 1.4;
-        // Rise slightly into distant mountain peaks
-        float farBoost = smoothstep(-6.0, -68.0, xz.y) * 5.8 * canyonOut;
-        return h + farBoost;
-      }
+      ${TERRAIN_NOISE_GLSL}
+      ${TERRAIN_FIELD_GLSL}
 
       void main() {
         vec3 pos = position;
-        float ridge = 0.0;
-        float canyon = 0.0;
-        float h = terrainHeight(pos.xz, ridge, canyon);
+        // Rows ride along with the scrolling field so ridges translate rigidly instead of swimming
+        pos.z += mod(uScroll / TERRAIN_FREQ, uRowStep);
 
-        // Finite difference for slope & PBR-like directional normal
-        float rDx = 0.0, cDx = 0.0, rDz = 0.0, cDz = 0.0;
-        float hx = terrainHeight(pos.xz + vec2(0.85, 0.0), rDx, cDx);
-        float hz = terrainHeight(pos.xz + vec2(0.0, 0.85), rDz, cDz);
-        float slope = clamp(length(vec2(hx - h, hz - h)) * 0.55, 0.0, 1.0);
-        vec3 n = normalize(vec3(h - hx, 0.85, h - hz));
+        vAudioAmp = 1.0 + uLow * 0.62 + uKick * 0.38 + uPulse * 0.25;
+        pos.y += sampleTerrain(pos.xz, uScroll, vAudioAmp, uOctaves, aCellSize).height;
 
-        pos.y += h;
+        vFieldPos = pos.xz;
         vec4 worldPosition = modelMatrix * vec4(pos, 1.0);
         vWorldPos = worldPosition.xyz;
-        vNormalDir = normalize(mat3(modelMatrix) * n);
-        vElev = h;
-        vRidge = ridge;
-        vSlope = slope;
-        vCanyonMask = canyon;
-
         gl_Position = projectionMatrix * viewMatrix * worldPosition;
       }
     `,
     fragmentShader: /* glsl */ `
       uniform float uTime;
+      uniform float uScroll;
+      uniform int uOctaves;
+      uniform int uDetailOctaves;
       uniform vec3 uColorA;
       uniform vec3 uColorB;
       uniform vec3 uColorC;
       uniform float uLow;
+      uniform float uMid;
       uniform float uHigh;
       uniform float uEnergy;
       uniform float uKick;
@@ -253,56 +176,121 @@ export function createErosionTerrainMaterial(
       uniform float uFogDensity;
 
       varying vec3 vWorldPos;
-      varying vec3 vNormalDir;
-      varying float vElev;
-      varying float vRidge;
-      varying float vSlope;
-      varying float vCanyonMask;
+      varying vec2 vFieldPos;
+      varying float vAudioAmp;
+
+      ${TERRAIN_NOISE_GLSL}
+      ${TERRAIN_FIELD_GLSL}
+      ${TERRAIN_HAZE_GLSL}
+
+      vec3 ggx(vec3 N, vec3 V, vec3 L, float rough, vec3 f0) {
+        vec3 H = normalize(L + V);
+        float nl = max(dot(N, L), 0.0);
+        float nv = max(dot(N, V), 0.0) + 1e-3;
+        float nh = max(dot(N, H), 0.0);
+        float a2 = rough * rough * rough * rough;
+        float d = nh * nh * (a2 - 1.0) + 1.0;
+        float vis = 0.5 / (nl * sqrt(nv * nv * (1.0 - a2) + a2) + nv * sqrt(nl * nl * (1.0 - a2) + a2) + 1e-4);
+        vec3 F = f0 + (1.0 - f0) * pow(1.0 - max(dot(V, H), 0.0), 5.0);
+        return F * (a2 / (3.14159 * d * d + 1e-5) * vis * nl);
+      }
+
+      // Constant world-width line that dims instead of aliasing once thinner than a pixel
+      float neonLine(float dist, float width, float pixel) {
+        float w = max(width, pixel * 1.25);
+        return (1.0 - smoothstep(0.0, w, dist)) * (width / w);
+      }
 
       void main() {
-        // Beat Saber left/right color split: hot crimson-red on left, electric cyan on right
+        float pixel = max(length(dFdx(vFieldPos)), length(dFdy(vFieldPos)));
+        TerrainSample s = sampleTerrain(vFieldPos, uScroll, vAudioAmp, uOctaves + uDetailOctaves, pixel);
+
+        vec3 N = normalize(vec3(-s.grad.x, 1.0, -s.grad.y));
+        vec3 toCam = cameraPosition - vWorldPos;
+        float dist = length(toCam);
+        vec3 V = toCam / dist;
+
         float sideMix = smoothstep(-14.0, 14.0, vWorldPos.x);
         vec3 sideNeon = mix(uColorA, uColorB, sideMix);
 
-        // Very dark obsidian/slate rock body with subtle PBR-like directional rim shading
-        vec3 N = normalize(vNormalDir);
-        vec3 V = normalize(cameraPosition - vWorldPos);
-        vec3 rimLightDir = normalize(vec3(-sign(vWorldPos.x) * 0.6, 0.55, 0.55));
-        float ndl = max(dot(N, rimLightDir), 0.0);
-        float fresnelRim = pow(1.0 - max(dot(N, V), 0.0), 3.2);
-        vec3 baseRock = vec3(0.025, 0.025, 0.05) * (0.75 + ndl * 0.65) +
-          sideNeon * fresnelRim * 0.14 * vCanyonMask;
+        // Obsidian valleys, matte volcanic flanks, wet metallic sheen on steep facets
+        float altitude = smoothstep(0.5, 11.0, s.height);
+        float steep = smoothstep(0.25, 0.72, 1.0 - N.y);
+        float wet = max(steep * 0.75, 0.55 - 0.55 * smoothstep(0.0, 2.6, s.height));
+        wet = max(wet, clamp(s.gully, 0.0, 1.0) * 0.7);
+        vec3 albedo = mix(vec3(0.008, 0.008, 0.014), vec3(0.050, 0.047, 0.066), altitude);
+        albedo *= 1.0 - wet * 0.35;
+        vec3 f0 = mix(vec3(0.04), vec3(0.15, 0.15, 0.19), wet);
+        float rough = mix(0.74, 0.34, wet);
 
-        // Razor-sharp glowing topographic contour lines along elevation
-        float contourPhase = fract(vElev * 0.55);
-        float contourLine = smoothstep(0.075, 0.0, contourPhase) + smoothstep(0.925, 1.0, contourPhase);
-        contourLine *= vCanyonMask;
+        // Widen highlights by sub-pixel normal variance so steep detail never sparkles
+        vec3 dNx = dFdx(N);
+        vec3 dNy = dFdy(N);
+        rough = sqrt(sqrt(min(1.0, rough * rough * rough * rough + min(dot(dNx, dNx) + dot(dNy, dNy), 0.36) * 0.5)));
 
-        // Hydraulic erosion ridge & gully neon veins
-        float ridgeGlow = smoothstep(0.32, 0.90, vRidge) * vCanyonMask;
-        float slopeHighlight = pow(vSlope, 1.8) * vCanyonMask;
+        float occlusion = mix(0.35, 1.0, smoothstep(0.05, 0.6, s.ridge)) *
+          (1.0 - 0.45 * clamp(s.gully, 0.0, 1.0));
 
-        // Animated energy pulse sweeping outward from center
-        float scan = 0.5 + 0.5 * sin(vWorldPos.z * 0.22 + uTime * 3.2 - vElev * 0.4);
+        // Corridor neon from the runway side, cool backlight from the horizon
+        vec3 stageDir = normalize(vec3(-vWorldPos.x / (abs(vWorldPos.x) + 4.0) * 0.8, 0.5, 0.45));
+        vec3 backDir = normalize(vec3(0.0, 0.42, -1.0));
+        vec3 stageLight = (sideNeon * 1.5 + 0.35) * (1.0 + uKick * 0.35 + uPulse * 0.2);
+        vec3 backLight = mix(uColorC, mix(uColorB, uColorA, sideMix), 0.35) * 1.3 + 0.12;
+
+        vec3 lit = albedo * (stageLight * max(dot(N, stageDir), 0.0) +
+          backLight * max(dot(N, backDir), 0.0) +
+          (uColorC * 0.45 + 0.18) * (0.5 + 0.5 * N.y));
+        lit += ggx(N, V, stageDir, rough, f0) * stageLight * 0.9;
+        lit += ggx(N, V, backDir, rough, f0) * backLight * 0.9;
+
+        // Sky reflected in wet rock
+        vec3 R = reflect(-V, N);
+        float fresnel = pow(1.0 - max(dot(N, V), 0.0), 5.0);
+        lit += horizonHaze(R) * (f0 + (1.0 - f0) * fresnel * (1.0 - rough)) * step(0.0, R.y) * 1.4;
+        lit *= occlusion;
+
+        // Razor-thin crest filaments with a soft halo on the surrounding ridge
+        float fieldPixel = pixel * TERRAIN_FREQ;
+        float crestMask = s.canyon * smoothstep(1.2, 5.0, s.height);
+        float crest = neonLine(s.crestDist, 0.0085, fieldPixel);
+        float spur = neonLine(s.spurDist, 0.0050, fieldPixel) * smoothstep(0.38, 0.75, s.ridge);
+        float halo = exp(-s.crestDist * 26.0);
+        float scan = 0.5 + 0.5 * sin(vWorldPos.z * 0.22 + uTime * 3.2 - s.height * 0.4);
         float neonBoost = 0.80 + uLow * 0.42 + uKick * 0.45 + uPulse * 0.28;
+        vec3 emissive = sideNeon * crestMask * neonBoost *
+          (crest * (0.85 + scan * 0.35) + spur * 0.38 + halo * 0.12);
 
-        vec3 emissive =
-          sideNeon * (contourLine * 0.98 * neonBoost + ridgeGlow * 0.78 * (0.70 + scan * 0.45) * neonBoost) +
-          uColorC * (slopeHighlight * 0.22 * (0.7 + uEnergy * 0.45)) +
-          mix(uColorA, uColorB, 1.0 - sideMix) * (ridgeGlow * uHigh * 0.18);
+        // Topographic contours, faded before they get denser than the pixel grid
+        float contour = s.height * 0.55;
+        float contourPx = max(fwidth(contour), 1e-4);
+        float contourLine = 1.0 - smoothstep(0.0, max(0.022, contourPx * 1.25), abs(fract(contour - 0.5) - 0.5));
+        contourLine *= s.canyon * (1.0 - smoothstep(0.10, 0.32, contourPx));
+        float surge = pow(0.5 + 0.5 * sin(s.height * 0.75 - uTime * 2.6), 4.0);
+        emissive += sideNeon * contourLine * (0.10 + surge * (0.10 + uLow * 0.50 + uKick * 0.35));
 
-        vec3 col = baseRock + min(emissive, vec3(1.25));
+        // Energy veins running down the gullies on the bass
+        float vein = neonLine(s.veinDist, 0.0040, fieldPixel) * smoothstep(0.15, 0.55, s.gully) * s.canyon;
+        emissive += mix(uColorC, sideNeon, 0.35) * vein * (0.05 + surge * 0.12 + uLow * 0.60 + uKick * 0.35);
+        emissive += mix(uColorA, uColorB, 1.0 - sideMix) * halo * crestMask * uHigh * 0.10;
 
-        // Exponential distance fog fading ridges into deep dark obsidian depth
-        float dist = length(cameraPosition - vWorldPos);
-        float fogFactor = 1.0 - exp(-pow(dist * uFogDensity, 2.0));
-        vec3 fogTint = mix(uFogColor, sideNeon * 0.08 + uColorC * 0.05, 0.25);
-        col = mix(col, fogTint, clamp(fogFactor, 0.0, 1.0));
+        vec3 col = lit + min(emissive, vec3(1.25));
 
-        gl_FragColor = vec4(col, 1.0);
+        // Aerial perspective: near fog matches the stage, far fog becomes the sky's own horizon glow
+        float fogDepth = dist * uFogDensity;
+        float valleyMist = (1.0 - smoothstep(-1.0, 7.0, s.height)) * smoothstep(25.0, 85.0, dist) * 0.45;
+        float visibility = exp(-fogDepth * fogDepth) * (1.0 - valleyMist);
+        vec3 fogCol = mix(uFogColor, horizonHaze(-V), smoothstep(12.0, 75.0, dist));
+        col = mix(fogCol, col, visibility);
+
+        // Dissolve into the sky before the mesh runs out
+        float alpha = (1.0 - smoothstep(56.0, 75.0, -vFieldPos.y)) *
+          (1.0 - smoothstep(74.0, 97.0, abs(vFieldPos.x)));
+        gl_FragColor = vec4(col, alpha);
       }
     `,
   });
+  enableOpaquePassBlending(material);
+  return material;
 }
 
 /**
