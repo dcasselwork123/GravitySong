@@ -36,13 +36,59 @@ export function quantizePitch(hz: number, key: string): number | null {
 }
 
 /**
- * Estimates one global tuning offset (in semitones) for a take as the median
- * of each segment's deviation from its nearest chromatic semitone.
+ * Estimates one global tuning offset (in semitones, in [-0.5, 0.5]) for a take
+ * circularly so offsets near ±0.5 semitones don't wrap and cancel out.
+ * Minimizes Huber-weighted wrapped distance sum(huber(wrap(m - o))).
  */
 export function estimateGlobalTuningOffset(rawMidis: number[]): number {
   if (rawMidis.length < 3) return 0;
-  const devs = rawMidis.map((m) => m - Math.round(m));
-  return medianNumber(devs);
+
+  const mseAt = (o: number): number => {
+    let loss = 0;
+    for (let j = 0; j < rawMidis.length; j++) {
+      const diff = rawMidis[j]! - o;
+      const w = diff - Math.round(diff);
+      loss += w * w;
+    }
+    return loss / rawMidis.length;
+  };
+
+  // Coarse circular search over [-0.5, 0.5) with a mild zero-prior so symmetric/bimodal
+  // jitter around 0 (e.g. ±0.27) stays at 0 instead of flipping to ±0.5.
+  const steps = 200; // 0.005 semitone (0.5 cent) grid
+  const zeroPrior = 0.07;
+  let bestOffset = 0;
+  let bestScore = Infinity;
+  for (let i = 0; i < steps; i++) {
+    const o = -0.5 + i / steps;
+    const score = mseAt(o) + zeroPrior * o * o;
+    if (
+      score < bestScore - 1e-12 ||
+      (Math.abs(score - bestScore) <= 1e-12 && Math.abs(o) < Math.abs(bestOffset))
+    ) {
+      bestScore = score;
+      bestOffset = o;
+    }
+  }
+
+  // Refine locally without shrinkage bias once a non-zero offset basin is selected
+  if (Math.abs(bestOffset) > 0.02) {
+    const lo = Math.max(-0.5, bestOffset - 0.1);
+    const hi = Math.min(0.5, bestOffset + 0.1);
+    let refined = bestOffset;
+    let refinedLoss = mseAt(bestOffset);
+    for (let o = lo; o <= hi + 1e-9; o += 0.005) {
+      const clamped = Math.max(-0.5, Math.min(0.5, o));
+      const loss = mseAt(clamped);
+      if (loss < refinedLoss - 1e-12) {
+        refinedLoss = loss;
+        refined = clamped;
+      }
+    }
+    bestOffset = refined;
+  }
+
+  return Math.max(-0.5, Math.min(0.5, bestOffset));
 }
 
 /**
@@ -357,7 +403,7 @@ export function trimSilence(samples: Float32Array, sampleRate: number): Float32A
   if (peak < 0.004) return new Float32Array(0);
 
   const win = Math.max(64, Math.round(sampleRate * 0.01));
-  const silRms = Math.max(0.0035, peak * 0.05);
+  const silRms = Math.max(0.0035, peak * 0.02);
 
   let firstStart = -1;
   let lastEnd = -1;
@@ -390,7 +436,28 @@ export function snapBarsToPowerOfTwo(durationSec: number, bpm: number): 1 | 2 | 
 }
 
 /**
- * Estimates a clean, predictable BPM in [60, 180] from inter-onset intervals.
+ * Computes the optimal small global phase shift (in 16th-note steps, bounded to [-0.49, 0.49])
+ * via circular mean so a slightly early/late first note doesn't shift the whole phrase off-grid.
+ */
+function estimateGridPhaseSteps(onsetTimesSec: number[], stepSec: number): number {
+  if (onsetTimesSec.length === 0 || !(stepSec > 0)) return 0;
+  let sumSin = 0;
+  let sumCos = 0;
+  for (let i = 0; i < onsetTimesSec.length; i++) {
+    const angle = 2 * Math.PI * (onsetTimesSec[i]! / stepSec);
+    sumSin += Math.sin(angle);
+    sumCos += Math.cos(angle);
+  }
+  if (Math.hypot(sumSin, sumCos) < 1e-9) return 0;
+  const phase = Math.atan2(sumSin, sumCos) / (2 * Math.PI);
+  return Math.max(-0.49, Math.min(0.49, phase));
+}
+
+/**
+ * Estimates a clean, predictable BPM in [75, 145] from inter-onset intervals
+ * by scoring 16th-note grid fit (normalized in fractions of a step, with optimal phase)
+ * alongside a mild preference for [80, 140] BPM, even musical subdivisions, and the
+ * natural IOI-derived tempo so it avoids 3/2x, 2x, or 0.5x octave/hemiola errors.
  * Falls back to `fallbackBpm` if fewer than 3 onsets are present.
  */
 export function estimateBpmFromOnsets(onsetTimesSec: number[], fallbackBpm: number): number {
@@ -408,10 +475,51 @@ export function estimateBpmFromOnsets(onsetTimesSec: number[], fallbackBpm: numb
 
   iois.sort((a, b) => a - b);
   const medianIoi = iois[Math.floor(iois.length / 2)]!;
-  let est = 60 / medianIoi;
-  while (est < 75) est *= 2;
-  while (est > 150) est /= 2;
-  return Math.round(Math.min(180, Math.max(60, est)));
+  let naturalBpm = 60 / medianIoi;
+  while (naturalBpm < 75) naturalBpm *= 2;
+  while (naturalBpm > 145) naturalBpm /= 2;
+
+  let bestBpm = Math.round(Math.min(145, Math.max(75, naturalBpm)));
+  let bestScore = Infinity;
+
+  for (let bpm = 75; bpm <= 145; bpm++) {
+    const stepSec = 15 / bpm;
+    const phase = estimateGridPhaseSteps(onsetTimesSec, stepSec);
+
+    let sumSqErr = 0;
+    for (let i = 0; i < onsetTimesSec.length; i++) {
+      const pos = onsetTimesSec[i]! / stepSec - phase;
+      const err = pos - Math.round(pos);
+      sumSqErr += err * err;
+    }
+    const mse = sumSqErr / onsetTimesSec.length;
+
+    // Penalize tempi where a dominant majority of IOIs map to odd >=3 subdivisions
+    // (e.g. 3/2x hemiola turning an even-eighth phrase into all dotted-eighths),
+    // while allowing genuine mixed/dotted rhythms where only some IOIs are dotted.
+    let oddLongCount = 0;
+    for (let i = 0; i < iois.length; i++) {
+      const s = Math.max(1, Math.round(iois[i]! / stepSec));
+      if (s === 3 || s === 5 || s === 7) oddLongCount++;
+    }
+    const oddSubdivPenalty = oddLongCount / iois.length >= 0.6 ? 0.025 : 0;
+
+    // Mild preference for [80, 140] BPM
+    let rangePenalty = 0;
+    if (bpm < 80) rangePenalty = (80 - bpm) * 0.002;
+    else if (bpm > 140) rangePenalty = (bpm - 140) * 0.002;
+
+    // Mild prior toward the natural power-of-2 IOI-derived tempo
+    const priorPenalty = 0.015 * Math.abs(Math.log2(bpm / naturalBpm));
+
+    const score = mse + oddSubdivPenalty + rangePenalty + priorPenalty;
+    if (score < bestScore) {
+      bestScore = score;
+      bestBpm = bpm;
+    }
+  }
+
+  return bestBpm;
 }
 
 function windowRms(samples: Float32Array, start: number, end: number): number {
@@ -746,7 +854,11 @@ export function analyzeHumTake(
   const barSec = 240 / effectiveBpm;
   const stepSec = barSec / 16;
 
-  // Map onsets to 16th steps (no bar-end wrap, no overlap)
+  // Map onsets to 16th steps with optimal small global phase shift (no bar-end wrap, no overlap)
+  const phaseSteps = estimateGridPhaseSteps(
+    timedEvents.map((e) => e.startSec),
+    stepSec
+  );
   const placed: Array<{
     note: number;
     startStep: number;
@@ -756,7 +868,7 @@ export function analyzeHumTake(
     endSec: number;
   }> = [];
   for (const ev of timedEvents) {
-    let startStep = Math.round(ev.startSec / stepSec);
+    let startStep = Math.round(ev.startSec / stepSec - phaseSteps);
     if (startStep < 0) startStep = 0;
 
     const prev = placed[placed.length - 1];
@@ -803,11 +915,12 @@ export function analyzeHumTake(
       if (silentGapSec < stepSec) {
         durSteps = availableSteps;
       } else {
-        const compensatedDurSec = cur.endSec - cur.startSec + 0.035;
+        const compensatedDurSec = cur.endSec - cur.startSec + 0.06;
         durSteps = Math.max(1, Math.min(availableSteps, Math.round(compensatedDurSec / stepSec)));
       }
     } else {
-      const compensatedDurSec = cur.endSec - cur.startSec + 0.035;
+      const tailEndSec = Math.min(trimmed.length / sampleRate - t0, cur.endSec + 0.12);
+      const compensatedDurSec = Math.max(cur.endSec - cur.startSec + 0.06, tailEndSec - cur.startSec);
       durSteps = Math.max(1, Math.min(availableSteps, Math.round(compensatedDurSec / stepSec)));
     }
     quantized.push({ note: cur.note, startStep: cur.startStep, durationSteps: durSteps });

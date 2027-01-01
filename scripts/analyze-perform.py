@@ -104,10 +104,102 @@ def snap_melody_pitch(corrected_midi: float, root: int, scale: list[int]) -> int
     return nearest_chromatic
 
 
+def estimate_global_tuning_offset(raw_midis: list[float]) -> float:
+    if len(raw_midis) < 3:
+        return 0.0
+
+    def mse_at(o: float) -> float:
+        loss = 0.0
+        for m in raw_midis:
+            diff = m - o
+            w = diff - round(diff)
+            loss += w * w
+        return loss / len(raw_midis)
+
+    steps = 200  # 0.005 semitone (0.5 cent) grid over [-0.5, 0.5)
+    zero_prior = 0.07
+    best_offset = 0.0
+    best_score = float("inf")
+    for i in range(steps):
+        o = -0.5 + (i / steps)
+        score = mse_at(o) + zero_prior * o * o
+        if score < best_score - 1e-12 or (abs(score - best_score) <= 1e-12 and abs(o) < abs(best_offset)):
+            best_score = score
+            best_offset = o
+
+    if abs(best_offset) > 0.02:
+        lo = max(-0.5, best_offset - 0.1)
+        hi = min(0.5, best_offset + 0.1)
+        refined = best_offset
+        refined_loss = mse_at(best_offset)
+        o = lo
+        while o <= hi + 1e-9:
+            clamped = max(-0.5, min(0.5, o))
+            loss = mse_at(clamped)
+            if loss < refined_loss - 1e-12:
+                refined_loss = loss
+                refined = clamped
+            o += 0.005
+        best_offset = refined
+
+    return max(-0.5, min(0.5, best_offset))
+
+
+def estimate_grid_phase_steps(onset_times_sec: list[float], step_sec: float) -> float:
+    if not onset_times_sec or not (step_sec > 0.0):
+        return 0.0
+    sum_sin = 0.0
+    sum_cos = 0.0
+    for t in onset_times_sec:
+        ang = 2.0 * math.pi * (t / step_sec)
+        sum_sin += math.sin(ang)
+        sum_cos += math.cos(ang)
+    if math.hypot(sum_sin, sum_cos) < 1e-9:
+        return 0.0
+    phase = math.atan2(sum_sin, sum_cos) / (2.0 * math.pi)
+    return max(-0.49, min(0.49, phase))
+
+
+def estimate_bpm_from_onsets(onset_times_sec: list[float], fallback_bpm: float) -> float:
+    safe_fb = round(min(180.0, max(60.0, fallback_bpm))) if math.isfinite(fallback_bpm) and fallback_bpm > 0 else 122
+    if len(onset_times_sec) < 3:
+        return float(safe_fb)
+    iois = [
+        onset_times_sec[i] - onset_times_sec[i - 1]
+        for i in range(1, len(onset_times_sec))
+        if 0.08 <= (onset_times_sec[i] - onset_times_sec[i - 1]) <= 2.0
+    ]
+    if len(iois) < 2:
+        return float(safe_fb)
+    iois.sort()
+    median_ioi = iois[len(iois) // 2]
+    natural_bpm = 60.0 / median_ioi
+    while natural_bpm < 75.0:
+        natural_bpm *= 2.0
+    while natural_bpm > 145.0:
+        natural_bpm /= 2.0
+
+    best_bpm = int(round(min(145.0, max(75.0, natural_bpm))))
+    best_score = float("inf")
+    for cand in range(75, 146):
+        step_sec = 15.0 / cand
+        phase = estimate_grid_phase_steps(onset_times_sec, step_sec)
+        mse = sum(((t / step_sec - phase) - round(t / step_sec - phase)) ** 2 for t in onset_times_sec) / len(onset_times_sec)
+        odd_long = sum(1 for dt in iois if max(1, int(round(dt / step_sec))) in (3, 5, 7))
+        odd_pen = 0.025 if (odd_long / len(iois)) >= 0.6 else 0.0
+        range_pen = (80 - cand) * 0.002 if cand < 80 else ((cand - 140) * 0.002 if cand > 140 else 0.0)
+        prior_pen = 0.015 * abs(math.log2(cand / natural_bpm))
+        score = mse + odd_pen + range_pen + prior_pen
+        if score < best_score:
+            best_score = score
+            best_bpm = cand
+    return float(best_bpm)
+
+
 def resolve_melody_pitches(raw_midis: list[float], root: int, scale: list[int]) -> list[int]:
     if not raw_midis:
         return []
-    offset = float(np.median([m - round(m) for m in raw_midis])) if len(raw_midis) >= 3 else 0.0
+    offset = estimate_global_tuning_offset(raw_midis)
     corrected = [m - offset for m in raw_midis]
     notes = [snap_melody_pitch(m, root, scale) for m in corrected]
     for i in range(len(corrected) - 1):
@@ -202,7 +294,7 @@ def trim_silence(x: np.ndarray, sr: int = SR) -> np.ndarray:
     if peak < 1e-4:
         return np.zeros(0, dtype=np.float32)
     win = max(64, int(round(sr * 0.01)))
-    sil_rms = max(0.015, peak * 0.05)
+    sil_rms = max(0.010, peak * 0.02)
     first_start = -1
     last_end = -1
     for start in range(0, len(x), win):
@@ -424,9 +516,10 @@ def analyze_hum(x: np.ndarray, bpm: float, key_str: str) -> dict:
     bars = snap_bars_power_of_two(take_dur, safe_bpm)
     total_steps = bars * 16
 
+    phase_steps = estimate_grid_phase_steps([t[3] for t in timed], step_sec)
     placed: list[tuple[int, int, int, int, float, float]] = []
     for (n, s_idx, e_idx, start_sec, end_sec) in timed:
-        start_step = max(0, int(round(start_sec / step_sec)))
+        start_step = max(0, int(round(start_sec / step_sec - phase_steps)))
         prev = placed[-1] if placed else None
         if start_step >= total_steps:
             if prev is None or prev[1] < total_steps - 1:
@@ -449,9 +542,11 @@ def analyze_hum(x: np.ndarray, bpm: float, key_str: str) -> dict:
             if silent_gap_sec < step_sec:
                 dur_steps = avail
             else:
-                dur_steps = max(1, min(avail, int(round((end_sec - start_sec + 0.035) / step_sec))))
+                dur_steps = max(1, min(avail, int(round((end_sec - start_sec + 0.06) / step_sec))))
         else:
-            dur_steps = max(1, min(avail, int(round((end_sec - start_sec + 0.035) / step_sec))))
+            tail_end_sec = min(len(trimmed) / SR - t0, end_sec + 0.12)
+            comp_dur = max(end_sec - start_sec + 0.06, tail_end_sec - start_sec)
+            dur_steps = max(1, min(avail, int(round(comp_dur / step_sec))))
         quantized.append([n, start_step, dur_steps])
 
     if not quantized:

@@ -2794,6 +2794,9 @@ export default defineConfig({
     port: 5173,
     strictPort: true,
     allowedHosts: ["localhost", "127.0.0.1", "<your-machine>.<tailnet>.ts.net", ".ts.net"],
+    watch: {
+      ignored: ["**/src/audio/fixtures/**", "**/public/samples/takes/**"],
+    },
   },
   build: {
     target: "es2022",

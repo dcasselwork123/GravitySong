@@ -82,6 +82,23 @@ function loadWavLeftChannel(filename: string): { samples: Float32Array; sampleRa
   return { samples, sampleRate };
 }
 
+/** Parses non-rest note events with their 16th-step onset and duration from a Strudel `note("...")` clip. */
+function extractNoteEvents(clip: string): Array<{ midi: number; startStep: number; durationSteps: number }> {
+  const m = clip.match(/^note\("([^"]+)"\)/);
+  if (!m) return [];
+  const events: Array<{ midi: number; startStep: number; durationSteps: number }> = [];
+  let step = 0;
+  for (const tok of m[1]!.split(/\s+/).filter(Boolean)) {
+    const wMatch = tok.match(/@(\d+)$/);
+    const dur = wMatch ? Number(wMatch[1]) : 1;
+    if (!tok.startsWith("~")) {
+      events.push({ midi: Number(tok.split("@")[0]), startStep: step, durationSteps: dur });
+    }
+    step += dur;
+  }
+  return events;
+}
+
 /** Parses non-rest note tokens from a Strudel `note("...")` clip. */
 function extractNoteTokens(clip: string): string[] {
   const m = clip.match(/^note\("([^"]+)"\)/);
@@ -318,7 +335,9 @@ describe("performCapture hum/instrument transcription", () => {
     // Consistently +38 cents sharp across 4 notes, with note 3 slightly sharper (+54 cents)
     // Without global offset correction, note 3 (64.54) would round to 65 instead of 64.
     const rawPitches = [60.38, 62.38, 64.54, 67.36];
-    expect(estimateGlobalTuningOffset([60.38, 62.38, 64.54, 67.36])).toBeCloseTo(0.37, 2);
+    const offset = estimateGlobalTuningOffset(rawPitches);
+    expect(offset).toBeGreaterThanOrEqual(0.36);
+    expect(offset).toBeLessThanOrEqual(0.43);
 
     const specs: SynthNoteSpec[] = rawPitches.map((midi, i) => ({
       midi,
@@ -442,5 +461,118 @@ describe("performCapture hum/instrument transcription", () => {
         expect(Math.abs(actualPitches[i]! - expectedContour[i]!)).toBeLessThanOrEqual(1);
       }
     }
+  });
+
+  it("estimates global tuning offset circularly near +/-40 cents where linear median wraps and fails", () => {
+    // Singer +40 cents sharp on average, with half the notes drifting past +50c (wrapping to -0.4x in linear space)
+    const sharpMidis = [46.40, 51.45, 53.55, 58.58, 55.42, 53.52, 49.56, 46.38, 48.44, 52.48];
+    const sharpOffset = estimateGlobalTuningOffset(sharpMidis);
+    expect(sharpOffset).toBeGreaterThanOrEqual(0.35);
+    expect(sharpOffset).toBeLessThanOrEqual(0.49);
+    expect(resolveMelodyPitches(sharpMidis, "C major")).toEqual([46, 51, 53, 58, 55, 53, 49, 46, 48, 52]);
+
+    // Symmetric case: singer -40 cents flat with half the notes drifting past -50c (wrapping to +0.4x)
+    const flatMidis = [60 - 0.40, 62 - 0.45, 64 - 0.55, 67 - 0.58, 69 - 0.42, 72 - 0.54];
+    const flatOffset = estimateGlobalTuningOffset(flatMidis);
+    expect(flatOffset).toBeLessThanOrEqual(-0.35);
+    expect(flatOffset).toBeGreaterThanOrEqual(-0.49);
+    expect(resolveMelodyPitches(flatMidis, "C major")).toEqual([60, 62, 64, 67, 69, 72]);
+  });
+
+  it("preserves mixed/dotted rhythms (quarter + dotted eighth + sixteenth + eighth at ~100 BPM) without flattening to @2", () => {
+    // 100 BPM -> 16th step = 0.15s, 1 bar = 2.40s
+    // Rhythm: quarter (@4: 0.00-0.60), dotted eighth (@3: 0.60-1.05), sixteenth (@1: 1.05-1.20),
+    //         eighth (@2: 1.20-1.50), quarter (@4: 1.50-2.10), eighth (@2: 2.10-2.40)
+    const step = 15 / 100; // 0.15s
+    const pattern: Array<{ midi: number; startStep: number; durSteps: number }> = [
+      { midi: 60, startStep: 0, durSteps: 4 },
+      { midi: 62, startStep: 4, durSteps: 3 },
+      { midi: 64, startStep: 7, durSteps: 1 },
+      { midi: 65, startStep: 8, durSteps: 2 },
+      { midi: 67, startStep: 10, durSteps: 4 },
+      { midi: 72, startStep: 14, durSteps: 2 },
+    ];
+    const specs: SynthNoteSpec[] = pattern.map((p) => ({
+      midi: p.midi,
+      startSec: 0.15 + p.startStep * step,
+      durationSec: p.durSteps * step - 0.03,
+    }));
+    const audio = synthNotes(specs, 2.75);
+    const res = analyzeHumTake(audio, SR, 122, "C major", { estimateTempo: true });
+
+    expect(isValidPerformClip(res.clip)).toBe(true);
+    expect(res.bpm).toBeGreaterThanOrEqual(95);
+    expect(res.bpm).toBeLessThanOrEqual(105);
+    expect(res.bars).toBe(1);
+
+    const events = extractNoteEvents(res.clip);
+    expect(events).toHaveLength(6);
+    expect(events.map((e) => e.midi)).toEqual(pattern.map((p) => p.midi));
+    expect(events.map((e) => e.durationSteps)).toEqual([4, 3, 1, 2, 4, 2]);
+  });
+
+  it("transcribes all 3 real Mr. Sandman takes accurately and consistently from a blank song", () => {
+    const cases = [
+      {
+        file: "voice-sandman-take1.wav",
+        expectedCount: 13,
+        groundTruth: [46, 51, 53, 58, 55, 53, 49, 46, 48, 52, 55, 58, 57],
+      },
+      {
+        file: "voice-sandman-take2.wav",
+        expectedCount: 13,
+        groundTruth: [45, 49, 53, 56, 54, 52, 49, 45, 47, 51, 54, 57, 56],
+      },
+      {
+        file: "voice-sandman-take3.wav",
+        expectedCount: 12,
+        groundTruth: [47, 52, 57, 54, 51, 47, 45, 47, 50, 53, 58, 56],
+      },
+    ];
+
+    const contours: number[][] = [];
+
+    for (const tc of cases) {
+      const { samples, sampleRate } = loadWavLeftChannel(tc.file);
+      const res = analyzeHumTake(samples, sampleRate, 122, "C major", { estimateTempo: true });
+
+      expect(isValidPerformClip(res.clip)).toBe(true);
+      expect(res.bpm).toBeGreaterThanOrEqual(80);
+      expect(res.bpm).toBeLessThanOrEqual(120);
+      expect(res.bars).toBe(2);
+      expect(res.clip).toMatch(/\.slow\(2\)$/);
+
+      const events = extractNoteEvents(res.clip);
+      expect(events).toHaveLength(tc.expectedCount);
+      expect(res.noteCount).toBe(tc.expectedCount);
+      expect(totalTokenWeight(res.clip)).toBe(32);
+
+      // Pitches match ground truth within at most ±1 semitone
+      for (let i = 0; i < tc.groundTruth.length; i++) {
+        expect(Math.abs(events[i]!.midi - tc.groundTruth[i]!)).toBeLessThanOrEqual(1);
+      }
+
+      // Onset step positions within ±1 sixteenth of the even-eighth grid (0, 2, 4, ...)
+      // and no collapsed 16th-note glitch on note 2
+      for (let i = 0; i < events.length; i++) {
+        expect(Math.abs(events[i]!.startStep - i * 2)).toBeLessThanOrEqual(1);
+      }
+      expect(events[1]!.durationSteps).toBeGreaterThanOrEqual(2);
+      // Final held eighth note gets @2 rather than collapsing to @1
+      expect(events[events.length - 1]!.durationSteps).toBeGreaterThanOrEqual(2);
+
+      // Contour sign sequence (+1 rise, -1 fall, 0 repeat)
+      const signs: number[] = [];
+      for (let i = 1; i < events.length; i++) {
+        signs.push(Math.sign(events[i]!.midi - events[i - 1]!.midi));
+      }
+      contours.push(signs);
+    }
+
+    // Consistency across takes: take1 and take2 share the exact 13-note rise-fall-rise contour
+    expect(contours[0]).toEqual([1, 1, 1, -1, -1, -1, -1, 1, 1, 1, 1, -1]);
+    expect(contours[1]).toEqual(contours[0]);
+    // take3 matches the 12-note suffix contour (starting from note 2 of the arpeggio)
+    expect(contours[2]).toEqual(contours[0]!.slice(1));
   });
 });
