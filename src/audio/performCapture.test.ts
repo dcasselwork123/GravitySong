@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
@@ -50,9 +50,33 @@ function synthNotes(notes: SynthNoteSpec[], totalSec: number, sr = SR): Float32A
   return buf;
 }
 
+const PRIVATE_VOICE_DIR = resolve(__dirname, "../../test-fixtures-private");
+const TRACKED_FIXTURE_DIR = resolve(__dirname, "fixtures");
+
+/** Prefer the gitignored private folder; fall back to src/audio/fixtures if a local copy is still there. */
+function voiceFixturePath(filename: string): string | null {
+  for (const dir of [PRIVATE_VOICE_DIR, TRACKED_FIXTURE_DIR]) {
+    const p = resolve(dir, filename);
+    if (existsSync(p)) return p;
+  }
+  return null;
+}
+
+function hasVoiceFixture(filename: string): boolean {
+  return voiceFixturePath(filename) !== null;
+}
+
+const SANDMAN_FIXTURES = [
+  "voice-sandman-take1.wav",
+  "voice-sandman-take2.wav",
+  "voice-sandman-take3.wav",
+] as const;
+
 /** Decodes a 16-bit PCM WAV file and returns its left channel normalized to [-1, 1]. */
 function loadWavLeftChannel(filename: string): { samples: Float32Array; sampleRate: number } {
-  const buf = readFileSync(resolve(__dirname, "fixtures", filename));
+  const path = voiceFixturePath(filename);
+  if (!path) throw new Error("Missing voice fixture " + filename);
+  const buf = readFileSync(path);
   const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
   let sampleRate = 48000;
   let numChannels = 1;
@@ -409,7 +433,7 @@ describe("performCapture hum/instrument transcription", () => {
     expect(extractNoteTokens(clip)).toHaveLength(1);
   });
 
-  it("transcribes real voice fixture voice-melody-13notes.wav faithfully across C minor, G minor and C major", () => {
+  it.skipIf(!hasVoiceFixture("voice-melody-13notes.wav"))("transcribes real voice fixture voice-melody-13notes.wav faithfully across C minor, G minor and C major", () => {
     const { samples, sampleRate } = loadWavLeftChannel("voice-melody-13notes.wav");
     const expectedPitches = [45, 48, 53, 56, 54, 51, 48, 45, 46, 50, 55, 57, 57];
 
@@ -438,7 +462,7 @@ describe("performCapture hum/instrument transcription", () => {
     }
   });
 
-  it("transcribes real voice fixture voice-melody-take1.wav without dropped notes or octave errors across keys", () => {
+  it.skipIf(!hasVoiceFixture("voice-melody-take1.wav"))("transcribes real voice fixture voice-melody-take1.wav without dropped notes or octave errors across keys", () => {
     const { samples, sampleRate } = loadWavLeftChannel("voice-melody-take1.wav");
     const expectedContour = [46, 49, 52, 57, 54, 52, 49, 46, 47, 51, 54, 58, 56];
 
@@ -511,7 +535,7 @@ describe("performCapture hum/instrument transcription", () => {
     expect(events.map((e) => e.durationSteps)).toEqual([4, 3, 1, 2, 4, 2]);
   });
 
-  it("transcribes all 3 real Mr. Sandman takes accurately and consistently from a blank song", () => {
+  it.skipIf(!SANDMAN_FIXTURES.every(hasVoiceFixture))("transcribes all 3 real Mr. Sandman takes accurately and consistently from a blank song", () => {
     const cases = [
       {
         file: "voice-sandman-take1.wav",

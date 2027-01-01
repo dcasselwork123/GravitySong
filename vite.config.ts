@@ -1154,6 +1154,13 @@ function isPrivateLanIp(host: string): boolean {
   return false;
 }
 
+function extraAllowedHosts(): string[] {
+  return (process.env.DISCO_ALLOWED_HOSTS ?? "")
+    .split(",")
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+}
+
 function stripPort(hostHeader: string): string {
   const trimmed = hostHeader.trim().toLowerCase();
   if (trimmed.startsWith("[")) {
@@ -1166,7 +1173,8 @@ function stripPort(hostHeader: string): string {
 function isTrustedHost(hostname: string, lanMode: boolean): boolean {
   const h = hostname.trim().toLowerCase();
   if (h === "localhost" || h === "127.0.0.1" || h === "::1") return true;
-  if (h === "<your-machine>.<tailnet>.ts.net" || h.endsWith(".ts.net")) return true;
+  if (h.endsWith(".ts.net")) return true;
+  if (extraAllowedHosts().includes(h)) return true;
   if (lanMode && (isTailnetIp(h) || isPrivateLanIp(h))) return true;
   return false;
 }
@@ -2793,7 +2801,7 @@ export default defineConfig({
     host: lanMode ? "0.0.0.0" : "127.0.0.1",
     port: 5173,
     strictPort: true,
-    allowedHosts: ["localhost", "127.0.0.1", "<your-machine>.<tailnet>.ts.net", ".ts.net"],
+    allowedHosts: ["localhost", "127.0.0.1", ".ts.net", ...extraAllowedHosts()],
     watch: {
       ignored: [
         "**/src/audio/fixtures/**",

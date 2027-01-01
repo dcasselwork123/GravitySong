@@ -83,7 +83,7 @@ tailscale serve --bg --https=8446 http://127.0.0.1:5173
 # open https://<machine>.<tailnet>.ts.net:8446/ and /remote.html
 ```
 
-Disable only this mapping with `tailscale serve --https=8446 off`. Do not change other Tailscale serve ports. On the owner's desktop, the studio is `https://<your-machine>.<tailnet>.ts.net:8446/`. The phone must have Tailscale on.
+Disable only this mapping with `tailscale serve --https=8446 off`. Do not change other Tailscale serve ports. The studio URL is `https://<your-machine>.<tailnet>.ts.net:8446/`. The phone must have Tailscale on. Vite accepts any `*.ts.net` host. Set `DISCO_ALLOWED_HOSTS` to a comma-separated list only if you need extra hostnames.
 
 Vite hot-reloads source edits. Changes to `vite.config.ts` need a dev server restart. Stop only processes you started for this app.
 
@@ -132,13 +132,14 @@ Everything below is excluded by `.gitignore`. Do not commit generated audio, mod
 | `.env`, `.env.local` | Local settings. |
 | `references/`, `exports/`, `.swarm/`, `*.zip`, `*.wgt`, `__pycache__/`, `ASTRA_PROMPT.md` | Local scratch, exports, and build output; not needed to run the app. |
 
-Audio test fixtures needed by the test suite are tracked in `src/audio/fixtures/`. Some older Strudel drum and instrument sounds are fetched online from `github:tidalcycles/dirt-samples` by `src/audio/engine.ts`.
+Personal voice recordings used by the transcription tests are kept locally in `test-fixtures-private/` and are gitignored. Those tests skip when the files are missing. Some older Strudel drum and instrument sounds are fetched online from `github:tidalcycles/dirt-samples` by `src/audio/engine.ts`.
 
 ## Optional configuration
 
 - Server environment variables must be set in the shell before starting Vite. The Vite config reads `process.env`; it does not load server variables from `.env.local`.
   - `CLAUDE_BIN`, `AGY_BIN`: override the CLI executable paths.
   - `CLAUDE_ALLOWED_ORIGINS`: comma-separated extra allowed browser origins.
+  - `DISCO_ALLOWED_HOSTS`: comma-separated extra hostnames Vite should accept. Tailscale hosts (`*.ts.net`) are already allowed.
   - `YUE2_API_URL` (default `http://127.0.0.1:8791`), `YUE2_ROOT` (default `./yue2-studio`), `YUE_SERVER_URL` (default `http://127.0.0.1:18087`).
 - **YuE2** is a separate optional full-song generator that must be installed manually. See `docs/YUE2-SUPERSTUDIO-GUIDE.md`. The bridge lives in `vite.config.ts` and `src/audio/yue2Superstudio.ts`.
 - The studio first tries a local Whisper service at `127.0.0.1:8795/transcribe` (`/api/couch/transcribe`) for recorded voice clips. That service is external to this repo. The studio and phone remote also use the browser's speech recognition (`src/gemini/claudeBridge.ts`, `public/remote.html`).

@@ -35,3 +35,7 @@ tools/singer/voices/*.mp3
 tools/singer/voices/*.wav
 tools/singer/voices/*.json
 tools/singer/__pycache__/
+
+# Private voice test recordings (not committed)
+test-fixtures-private/
+src/audio/fixtures/voice-*.wav
