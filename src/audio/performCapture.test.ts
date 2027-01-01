@@ -11,7 +11,10 @@ import {
   snapBarsToPowerOfTwo,
 } from "./performCapture";
 import { isValidPerformClip } from "./clipValidator";
-import { buildInstrumentTrackPattern, isBlankSongCanvas } from "../composer/recordedTracks";
+import { buildBeatboxTrackPattern, buildInstrumentTrackPattern, isBlankSongCanvas } from "../composer/recordedTracks";
+import { DRUM_KITS } from "./instruments";
+import { swapKitSounds } from "../composer/instrumentCommands";
+import { encodeMonoWav } from "../remote/wavEncoder";
 
 const SR = 48000;
 
@@ -598,5 +601,175 @@ describe("performCapture hum/instrument transcription", () => {
     expect(contours[1]).toEqual(contours[0]);
     // take3 matches the 12-note suffix contour (starting from note 2 of the arpeggio)
     expect(contours[2]).toEqual(contours[0]!.slice(1));
+  });
+});
+
+/** Deterministic LCG PRNG for reproducible synthetic beatbox tests. */
+function createRng(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (1664525 * state + 1013904223) >>> 0;
+    return (state / 0xffffffff) * 2 - 1;
+  };
+}
+
+interface SyntheticBeatboxHit {
+  kind: "bd" | "sd" | "hh";
+  step: number;
+}
+
+/**
+ * Synthesizes a realistic 2-bar beatbox WAV buffer at 120 BPM (mono PCM):
+ * - Kick: downward pitch sweep ~120 -> 45 Hz with fast decay
+ * - Snare: ~120 ms noise burst with mid-body tone (~200 Hz)
+ * - Hi-hat: ~30 ms high-passed noise click
+ */
+function synthesizeBeatboxWav(
+  sampleRate: number,
+  bpm = 120,
+  bars = 2
+): { wavBuffer: ArrayBuffer; samples: Float32Array; expectedHits: SyntheticBeatboxHit[] } {
+  const rng = createRng(0x5eed1234);
+  const barSec = 240 / bpm;
+  const stepSec = barSec / 16;
+  const leadInSec = 0.08;
+  const totalSec = leadInSec + bars * barSec + 0.2;
+  const buf = new Float32Array(Math.ceil(totalSec * sampleRate));
+
+  const expectedHits: SyntheticBeatboxHit[] = [];
+  for (let bar = 0; bar < bars; bar++) {
+    const base = bar * 16;
+    // Kick on beats 1 and 3
+    expectedHits.push({ kind: "bd", step: base + 0 });
+    expectedHits.push({ kind: "bd", step: base + 8 });
+    // Snare on beats 2 and 4
+    expectedHits.push({ kind: "sd", step: base + 4 });
+    expectedHits.push({ kind: "sd", step: base + 12 });
+    // Hi-hat on offbeat eighths (beats 1&, 2&, 3&, 4&)
+    expectedHits.push({ kind: "hh", step: base + 2 });
+    expectedHits.push({ kind: "hh", step: base + 6 });
+    expectedHits.push({ kind: "hh", step: base + 10 });
+    expectedHits.push({ kind: "hh", step: base + 14 });
+  }
+  expectedHits.sort((a, b) => a.step - b.step);
+
+  for (const hit of expectedHits) {
+    const startIdx = Math.round((leadInSec + hit.step * stepSec) * sampleRate);
+    if (hit.kind === "bd") {
+      // Kick: downward pitch sweep 120 -> 45 Hz, fast ~95ms decay
+      const len = Math.round(0.11 * sampleRate);
+      let phase = 0;
+      for (let i = 0; i < len && startIdx + i < buf.length; i++) {
+        const t = i / sampleRate;
+        const freq = 45 + 75 * Math.exp(-t / 0.025);
+        phase += (2 * Math.PI * freq) / sampleRate;
+        const env = Math.min(1, i / (0.002 * sampleRate)) * Math.exp(-t / 0.035);
+        buf[startIdx + i]! += 0.85 * env * Math.sin(phase);
+      }
+    } else if (hit.kind === "sd") {
+      // Snare: ~120ms noise burst (band-limited around 1-3.5 kHz) + 210 Hz body tone
+      const len = Math.round(0.12 * sampleRate);
+      let lp = 0;
+      let hpPrevIn = 0;
+      let hpOut = 0;
+      const lpAlpha = (2 * Math.PI * 2800) / (sampleRate + 2 * Math.PI * 2800);
+      const hpAlpha = 1 / (1 + (2 * Math.PI * 400) / sampleRate);
+      for (let i = 0; i < len && startIdx + i < buf.length; i++) {
+        const t = i / sampleRate;
+        const white = rng();
+        hpOut = hpAlpha * (hpOut + white - hpPrevIn);
+        hpPrevIn = white;
+        lp = lp + lpAlpha * (hpOut - lp);
+        const noiseEnv = Math.min(1, i / (0.002 * sampleRate)) * Math.exp(-t / 0.045);
+        const bodyEnv = Math.min(1, i / (0.002 * sampleRate)) * Math.exp(-t / 0.03);
+        const body = Math.sin(2 * Math.PI * 210 * t);
+        buf[startIdx + i]! += 0.65 * noiseEnv * lp + 0.42 * bodyEnv * body;
+      }
+    } else {
+      // Hi-hat: ~30ms high-passed noise click (> 5.5 kHz)
+      const len = Math.round(0.032 * sampleRate);
+      let prev1 = 0;
+      let hp1 = 0;
+      let prev2 = 0;
+      let hp2 = 0;
+      const hpAlpha = 1 / (1 + (2 * Math.PI * 5500) / sampleRate);
+      for (let i = 0; i < len && startIdx + i < buf.length; i++) {
+        const t = i / sampleRate;
+        const white = rng();
+        hp1 = hpAlpha * (hp1 + white - prev1);
+        prev1 = white;
+        hp2 = hpAlpha * (hp2 + hp1 - prev2);
+        prev2 = hp1;
+        const env = Math.min(1, i / (0.001 * sampleRate)) * Math.exp(-t / 0.011);
+        buf[startIdx + i]! += 0.5 * env * hp2;
+      }
+    }
+  }
+
+  const wavBuffer = encodeMonoWav(buf, sampleRate);
+  // Decode back from 16-bit PCM WAV just like Studio does after phone upload
+  const view = new DataView(wavBuffer);
+  const decoded = new Float32Array((wavBuffer.byteLength - 44) / 2);
+  for (let i = 0; i < decoded.length; i++) {
+    decoded[i] = view.getInt16(44 + i * 2, true) / 32768;
+  }
+  return { wavBuffer, samples: decoded, expectedHits };
+}
+
+function parseBeatboxLayers(clip: string): { bd: number[]; sd: number[]; hh: number[] } {
+  const layers = [...clip.matchAll(/s\("([^"]+)"\)/g)].map((m) => m[1]!.split(/\s+/));
+  const stepsFor = (arr: string[] | undefined, token: string): number[] =>
+    (arr ?? []).flatMap((tok, idx) => (tok === token ? [idx] : []));
+  return {
+    bd: stepsFor(layers[0], "bd"),
+    sd: stepsFor(layers[1], "sd"),
+    hh: stepsFor(layers[2], "hh"),
+  };
+}
+
+describe("performCapture synthetic beatbox WAV analysis and kit swapping", () => {
+  it("classifies kicks, snares, and hi-hats accurately on a 2-bar 120 BPM synthetic beatbox WAV (22050 Hz phone rate) and applies TR-909 kit", () => {
+    const { samples, expectedHits } = synthesizeBeatboxWav(22050, 120, 2);
+    const res = analyzeBeatboxTake(samples, 22050, 120);
+
+    expect(isValidPerformClip(res.clip)).toBe(true);
+    expect(res.bars).toBe(2);
+    expect(res.clip).toMatch(/\.slow\(2\)$/);
+
+    const parsed = parseBeatboxLayers(res.clip);
+    const expectedBd = expectedHits.filter((h) => h.kind === "bd").map((h) => h.step);
+    const expectedSd = expectedHits.filter((h) => h.kind === "sd").map((h) => h.step);
+    const expectedHh = expectedHits.filter((h) => h.kind === "hh").map((h) => h.step);
+
+    // Log counts for diagnostics during test runs
+    expect(parsed.bd).toEqual(expectedBd);
+    expect(parsed.sd).toEqual(expectedSd);
+    expect(parsed.hh).toEqual(expectedHh);
+
+    // Verify phone Drums pipeline: buildBeatboxTrackPattern -> swapKitSounds(TR-909)
+    const trackPattern = buildBeatboxTrackPattern(res.clip);
+    expect(trackPattern).toBe(res.clip);
+
+    const kit909 = DRUM_KITS.find((k) => k.id === "kit_909")!;
+    expect(kit909).toBeDefined();
+    const swapped = swapKitSounds(trackPattern, kit909);
+    expect(swapped).toContain("kit909_bd");
+    expect(swapped).toContain("kit909_sd");
+    expect(swapped).toContain("kit909_hh");
+    expect(swapped).not.toMatch(/\b(?:bd|sd|hh)\b/);
+    expect(swapped).toMatch(/\.gain\(0\.72\)\.slow\(2\)$/);
+  });
+
+  it("also classifies synthetic beatbox WAV accurately at 48000 Hz studio PC rate", () => {
+    const { samples, expectedHits } = synthesizeBeatboxWav(48000, 120, 2);
+    const res = analyzeBeatboxTake(samples, 48000, 120);
+
+    expect(isValidPerformClip(res.clip)).toBe(true);
+    expect(res.bars).toBe(2);
+
+    const parsed = parseBeatboxLayers(res.clip);
+    expect(parsed.bd).toEqual(expectedHits.filter((h) => h.kind === "bd").map((h) => h.step));
+    expect(parsed.sd).toEqual(expectedHits.filter((h) => h.kind === "sd").map((h) => h.step));
+    expect(parsed.hh).toEqual(expectedHits.filter((h) => h.kind === "hh").map((h) => h.step));
   });
 });

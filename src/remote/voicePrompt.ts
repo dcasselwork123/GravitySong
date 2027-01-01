@@ -1,4 +1,11 @@
 import { encodeStereoWav } from "../export/dawExport";
+import {
+  beginMicCapture,
+  endMicCapture,
+  ensurePlayAndRecord,
+  formatMicCaptureError,
+  isAudioSessionCategoryError,
+} from "./audioSession";
 
 export type VoicePrompterMode = "speech-recognition" | "whisper-fallback";
 export type VoicePrompterState = "idle" | "listening" | "transcribing";
@@ -176,6 +183,23 @@ export function createVoicePrompter(
   let recordedChunks: Blob[] = [];
   let maxDurationTimer: ReturnType<typeof setTimeout> | null = null;
   let transcribeAbort: AbortController | null = null;
+  let micSessionHeld = false;
+
+  function acquireMicSession(): void {
+    if (!micSessionHeld) {
+      micSessionHeld = true;
+      beginMicCapture();
+    } else {
+      ensurePlayAndRecord();
+    }
+  }
+
+  function releaseMicSession(): void {
+    if (micSessionHeld) {
+      micSessionHeld = false;
+      endMicCapture();
+    }
+  }
 
   function setState(nextState: VoicePrompterState, nextMode: VoicePrompterMode | null): void {
     state = nextState;
@@ -293,6 +317,7 @@ export function createVoicePrompter(
       typeof navigator.mediaDevices.getUserMedia !== "function" ||
       typeof MediaRecorder === "undefined"
     ) {
+      releaseMicSession();
       setState("idle", null);
       callbacks.onError?.(
         "Voice recording is unavailable in this browser context (HTTPS required on phone)."
@@ -300,10 +325,24 @@ export function createVoicePrompter(
       return;
     }
 
+    // Must run synchronously before getUserMedia inside the user gesture.
+    acquireMicSession();
+
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      let stream: MediaStream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      } catch (err) {
+        if (isAudioSessionCategoryError(err)) {
+          ensurePlayAndRecord();
+          stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        } else {
+          throw err;
+        }
+      }
       if (cancelled) {
         for (const track of stream.getTracks()) track.stop();
+        releaseMicSession();
         return;
       }
       mediaStream = stream;
@@ -324,6 +363,7 @@ export function createVoicePrompter(
       recorder.onerror = () => {
         clearFallbackTimer();
         releaseMediaStream();
+        releaseMicSession();
         mediaRecorder = null;
         if (!cancelled) {
           setState("idle", null);
@@ -334,6 +374,7 @@ export function createVoicePrompter(
       recorder.onstop = () => {
         clearFallbackTimer();
         releaseMediaStream();
+        releaseMicSession();
         mediaRecorder = null;
         const chunks = recordedChunks;
         recordedChunks = [];
@@ -361,16 +402,10 @@ export function createVoicePrompter(
       }, maxFallbackDurationMs);
     } catch (err) {
       releaseMediaStream();
+      releaseMicSession();
       mediaRecorder = null;
       setState("idle", null);
-      const isDenied =
-        err instanceof DOMException &&
-        (err.name === "NotAllowedError" || err.name === "PermissionDeniedError");
-      callbacks.onError?.(
-        isDenied
-          ? "Microphone permission denied. Allow mic access or type your prompt."
-          : "Could not access microphone. Check browser permissions."
-      );
+      callbacks.onError?.(formatMicCaptureError(err).message);
     }
   }
 
@@ -418,6 +453,7 @@ export function createVoicePrompter(
       if (cancelled) return;
       if (ev.error === "aborted") {
         cleanupRecognition();
+        releaseMicSession();
         setState("idle", null);
         return;
       }
@@ -433,6 +469,7 @@ export function createVoicePrompter(
         return;
       }
       cleanupRecognition();
+      releaseMicSession();
       setState("idle", null);
       callbacks.onError?.(describeSpeechError(ev.error));
     };
@@ -440,6 +477,7 @@ export function createVoicePrompter(
     rec.onend = () => {
       cleanupRecognition();
       if (cancelled || fallingBack) return;
+      releaseMicSession();
       const transcript = (finalBuffer || lastInterim).trim();
       setState("idle", null);
       if (transcript) {
@@ -448,6 +486,8 @@ export function createVoicePrompter(
     };
 
     try {
+      // Must switch iOS AudioSession to play-and-record before starting SpeechRecognition.
+      acquireMicSession();
       setState("listening", "speech-recognition");
       rec.start();
     } catch {
@@ -477,6 +517,7 @@ export function createVoicePrompter(
           recognition.stop();
         } catch {
           cleanupRecognition();
+          releaseMicSession();
           setState("idle", null);
         }
         return;
@@ -488,6 +529,7 @@ export function createVoicePrompter(
             mediaRecorder.stop();
           } catch {
             releaseMediaStream();
+            releaseMicSession();
             mediaRecorder = null;
             setState("idle", null);
           }
@@ -528,6 +570,7 @@ export function createVoicePrompter(
       }
       recordedChunks = [];
       releaseMediaStream();
+      releaseMicSession();
       if (state !== "idle") {
         setState("idle", null);
       }

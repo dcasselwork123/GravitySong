@@ -3186,17 +3186,28 @@ async function handleApplyRecordedTake(choice: TakePickerChoice): Promise<void> 
     const analyzed = analyzeBeatboxTake(mono, take.sampleRate, state.bpm, {
       estimateTempo: freshSong,
     });
-    const pattern = buildBeatboxTrackPattern(analyzed.clip);
+    let pattern = buildBeatboxTrackPattern(analyzed.clip);
     if (!pattern) {
       hud.setStatus("No drum hits detected — try beatboxing closer to the mic.", "warn");
       return;
     }
+    const activeKitId = getActiveDrumKitId();
+    const activeKit = activeKitId
+      ? DRUM_KITS.find((k) => k.id === activeKitId) ?? null
+      : null;
+    if (activeKit) {
+      pattern = swapKitSounds(pattern, activeKit);
+    }
     const ok = await applyRecordedLayer("beatbox", pattern, {
-      summary: "Added beatbox drums",
+      summary: activeKit ? `Added beatbox drums (${activeKit.name})` : "Added beatbox drums",
       bpm: freshSong ? analyzed.bpm : undefined,
     });
     if (ok) {
-      tvBroadcaster.showToast("🥁 BEATBOX DRUMS QUEUED", "Lands on next bar", "#fbbf24");
+      tvBroadcaster.showToast(
+        "🥁 BEATBOX DRUMS QUEUED",
+        activeKit ? `${activeKit.name} · lands on next bar` : "Lands on next bar",
+        "#fbbf24"
+      );
     }
   }
 }

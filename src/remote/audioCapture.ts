@@ -1,4 +1,11 @@
 import {
+  beginMicCapture,
+  endMicCapture,
+  ensurePlayAndRecord,
+  formatMicCaptureError,
+  isAudioSessionCategoryError,
+} from "./audioSession";
+import {
   DEFAULT_TAKE_SAMPLE_RATE,
   computeRms,
   concatFloat32Chunks,
@@ -41,20 +48,28 @@ function getAudioContextCtor(): AudioContextCtor | null {
   return win.AudioContext ?? win.webkitAudioContext ?? null;
 }
 
-function formatMicError(err: unknown): Error {
-  if (err instanceof DOMException) {
-    if (err.name === "NotAllowedError" || err.name === "PermissionDeniedError") {
-      return new Error("Microphone permission denied. Allow mic access in browser settings and retry.");
+function isPermissionDeniedError(err: unknown): boolean {
+  const name =
+    err instanceof Error
+      ? err.name
+      : typeof err === "object" && err !== null && "name" in err
+        ? String((err as { name?: unknown }).name ?? "")
+        : "";
+  return name === "NotAllowedError" || name === "PermissionDeniedError";
+}
+
+async function getUserMediaWithSessionRetry(
+  constraints: MediaStreamConstraints
+): Promise<MediaStream> {
+  try {
+    return await navigator.mediaDevices.getUserMedia(constraints);
+  } catch (err) {
+    if (isAudioSessionCategoryError(err)) {
+      ensurePlayAndRecord();
+      return await navigator.mediaDevices.getUserMedia(constraints);
     }
-    if (err.name === "NotFoundError" || err.name === "DevicesNotFoundError") {
-      return new Error("No microphone found on this device.");
-    }
-    if (err.name === "NotReadableError" || err.name === "TrackStartError") {
-      return new Error("Microphone is busy in another app. Close other audio apps and retry.");
-    }
+    throw err;
   }
-  if (err instanceof Error) return err;
-  return new Error(String(err));
 }
 
 async function requestMicStream(): Promise<MediaStream> {
@@ -64,7 +79,7 @@ async function requestMicStream(): Promise<MediaStream> {
     );
   }
   try {
-    return await navigator.mediaDevices.getUserMedia({
+    return await getUserMediaWithSessionRetry({
       audio: {
         echoCancellation: false,
         noiseSuppression: false,
@@ -72,16 +87,13 @@ async function requestMicStream(): Promise<MediaStream> {
       },
     });
   } catch (err) {
-    if (
-      err instanceof DOMException &&
-      (err.name === "NotAllowedError" || err.name === "PermissionDeniedError")
-    ) {
-      throw formatMicError(err);
+    if (isPermissionDeniedError(err) || isAudioSessionCategoryError(err)) {
+      throw formatMicCaptureError(err);
     }
     try {
-      return await navigator.mediaDevices.getUserMedia({ audio: true });
+      return await getUserMediaWithSessionRetry({ audio: true });
     } catch (fallbackErr) {
-      throw formatMicError(fallbackErr);
+      throw formatMicCaptureError(fallbackErr);
     }
   }
 }
@@ -113,6 +125,7 @@ function pickSupportedRecorderMime(): string | undefined {
 export class PhoneAudioCapturer {
   private readonly opts: PhoneAudioCapturerOptions;
   private recording = false;
+  private micSessionHeld = false;
   private startMs = 0;
   private mode: "pcm" | "recorder" | null = null;
 
@@ -144,11 +157,36 @@ export class PhoneAudioCapturer {
     return Math.max(0, (performance.now() - this.startMs) / 1000);
   }
 
+  private acquireMicSession(): void {
+    if (!this.micSessionHeld) {
+      this.micSessionHeld = true;
+      beginMicCapture();
+    } else {
+      ensurePlayAndRecord();
+    }
+  }
+
+  private releaseMicSession(): void {
+    if (this.micSessionHeld) {
+      this.micSessionHeld = false;
+      endMicCapture();
+    }
+  }
+
   async start(): Promise<void> {
     if (this.recording) return;
 
-    this.cleanup();
-    const stream = await requestMicStream();
+    // Must run synchronously inside the user-gesture handler before any await.
+    this.acquireMicSession();
+    this.cleanup(false);
+
+    let stream: MediaStream;
+    try {
+      stream = await requestMicStream();
+    } catch (err) {
+      this.cleanup(true);
+      throw err;
+    }
     this.stream = stream;
 
     const AudioCtxCtor = getAudioContextCtor();
@@ -172,12 +210,12 @@ export class PhoneAudioCapturer {
         this.startMs = performance.now();
         return;
       } catch (err) {
-        this.cleanup();
-        throw formatMicError(err);
+        this.cleanup(true);
+        throw formatMicCaptureError(err);
       }
     }
 
-    this.cleanup();
+    this.cleanup(true);
     throw new Error("This browser does not support Web Audio or MediaRecorder capture.");
   }
 
@@ -389,7 +427,7 @@ export class PhoneAudioCapturer {
     this.audioCtx = null;
   }
 
-  private cleanup(): void {
+  private cleanup(releaseSession = true): void {
     this.teardownAudioGraph();
     if (this.stream) {
       for (const track of this.stream.getTracks()) {
@@ -400,6 +438,9 @@ export class PhoneAudioCapturer {
     this.mediaRecorder = null;
     this.recorderStopPromise = null;
     this.mode = null;
+    if (releaseSession) {
+      this.releaseMicSession();
+    }
   }
 }
 

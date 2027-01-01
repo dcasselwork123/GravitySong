@@ -916,6 +916,13 @@ export function mountRecordTab(
         timerEl.textContent = formatTimer(capturer.getDurationSec());
       }, 150);
     } catch (err) {
+      clearTimer();
+      recordBtn.classList.remove("is-recording");
+      recordBtnText.textContent = "Tap to Record";
+      timerEl.classList.remove("is-recording");
+      meterFill.style.width = "0%";
+      isBusy = false;
+      syncPostActionsUI();
       const msg = err instanceof Error ? err.message : String(err);
       setBanner(msg, "error", false);
       ctx.showToast(msg, "error");

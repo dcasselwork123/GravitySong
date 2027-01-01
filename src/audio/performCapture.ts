@@ -301,7 +301,7 @@ export function stabilizeHumGrid(
 }
 
 export function classifyBeat(centroidHz: number, lowFraction: number, zcr = 0): "bd" | "sd" | "hh" {
-  if (lowFraction >= 0.44 || centroidHz < 360) return "bd";
+  if (centroidHz < 360 || (lowFraction >= 0.44 && centroidHz <= 1100)) return "bd";
   if (centroidHz > 3600 || (zcr > 0.22 && lowFraction < 0.14)) return "hh";
   return "sd";
 }
@@ -954,9 +954,10 @@ export function analyzeBeatboxTake(
 ): AnalyzedClipResult {
   const safeBpm = Number.isFinite(bpm) && bpm > 0 ? bpm : 122;
   const empty: AnalyzedClipResult = { clip: "", bpm: safeBpm, bars: 1, noteCount: 0 };
-  const frameSize = 1024;
-  const hop = 256;
-  if (samples.length < frameSize || sampleRate <= 0) return empty;
+  if (sampleRate <= 0) return empty;
+  const frameSize = sampleRate >= 32000 ? 1024 : 512;
+  const hop = frameSize >> 2;
+  if (samples.length < frameSize) return empty;
 
   const trimmed = trimSilence(samples, sampleRate);
   if (trimmed.length === 0) return empty;
@@ -969,47 +970,110 @@ export function analyzeBeatboxTake(
   }
 
   const binHz = sampleRate / frameSize;
-  const rawHits: Array<{ timeSec: number; hit: "bd" | "sd" | "hh" }> = [];
-  const prevMag = new Float32Array(frameSize >> 1);
-  let floor = 0.004;
-  let fluxFloor = 0.05;
-  let lastHitSec = -1;
+  const hopSec = hop / sampleRate;
+
+  // Pass 1: per-frame RMS, magnitude spectrum, and onset strength (spectral flux + RMS rise)
+  const frameStarts: number[] = [];
+  const rmsArr: number[] = [];
+  const odfArr: number[] = [];
+  const mags: Float32Array[] = [];
+  const prevDb = new Float32Array(frameSize >> 1);
+  let prevRms = 0;
+  let globalPeakRms = 0;
 
   for (let start = 0; start + frameSize <= buf.length; start += hop) {
     const slice = buf.subarray(start, start + frameSize);
     let sumSq = 0;
     for (let i = 0; i < frameSize; i++) sumSq += slice[i]! * slice[i]!;
     const rms = Math.sqrt(sumSq / frameSize);
-    const mag = fftMagnitudes(slice);
+    if (rms > globalPeakRms) globalPeakRms = rms;
 
+    const mag = fftMagnitudes(slice);
     let flux = 0;
     for (let i = 1; i < mag.length; i++) {
       const db = Math.max(0, 20 * Math.log10(mag[i]! + 1e-6) + 100) / 100;
-      const d = db - prevMag[i]!;
+      const d = db - prevDb[i]!;
       if (d > 0) flux += d;
-      prevMag[i] = db;
+      prevDb[i] = db;
     }
     flux /= mag.length;
 
-    const nowSec = start / sampleRate;
-    const onsetHit = rms > Math.max(0.012, floor * 1.85) || flux > Math.max(0.015, fluxFloor * 2.1);
-    if (onsetHit && nowSec - lastHitSec > 0.062) {
-      let power = 1e-12;
-      let weighted = 0;
-      let low = 0;
-      for (let i = 0; i < mag.length; i++) {
-        const energy = mag[i]! * mag[i]!;
-        const freq = i * binHz;
-        power += energy;
-        weighted += energy * freq;
-        if (freq < 240) low += energy;
+    const rmsRise = Math.max(0, rms - prevRms);
+    prevRms = rms;
+
+    frameStarts.push(start);
+    rmsArr.push(rms);
+    mags.push(mag);
+    // Combine spectral flux (sensitive to hi-hats/consonants) with positive RMS rise (kicks/snares)
+    odfArr.push(flux + rmsRise * 0.6);
+  }
+
+  if (frameStarts.length === 0 || globalPeakRms < 0.008) return empty;
+
+  // Pass 2: local-maximum peak picking with adaptive local baseline and refractory period
+  const localHalfWin = Math.max(4, Math.round(0.12 / hopSec));
+  const minRefractorySec = 0.075;
+  const minHitRms = Math.max(0.01, globalPeakRms * 0.045);
+
+  const rawHits: Array<{ timeSec: number; hit: "bd" | "sd" | "hh" }> = [];
+  let lastHitSec = -1;
+
+  for (let f = 0; f < odfArr.length; f++) {
+    const cur = odfArr[f]!;
+    const prev = f > 0 ? odfArr[f - 1]! : 0;
+    const next = f + 1 < odfArr.length ? odfArr[f + 1]! : 0;
+    const isPeak = cur >= prev && (f === odfArr.length - 1 || cur > next);
+    if (!isPeak) continue;
+
+    // Adaptive local mean in surrounding window
+    const lo = Math.max(0, f - localHalfWin);
+    const hi = Math.min(odfArr.length - 1, f + localHalfWin);
+    let sum = 0;
+    for (let k = lo; k <= hi; k++) sum += odfArr[k]!;
+    const localMean = sum / Math.max(1, hi - lo + 1);
+
+    if (cur <= Math.max(0.018, localMean * 1.9)) continue;
+
+    // Verify energy in attack window [f, f+2] and pick the peak-energy frame for classification
+    const bodyEnd = Math.min(rmsArr.length - 1, f + 2);
+    let bestFrame = f;
+    let bestRms = rmsArr[f]!;
+    for (let k = f + 1; k <= bodyEnd; k++) {
+      if (rmsArr[k]! > bestRms) {
+        bestRms = rmsArr[k]!;
+        bestFrame = k;
       }
-      const hit = classifyBeat(weighted / power, low / power, zeroCrossingRate(slice));
-      rawHits.push({ timeSec: nowSec, hit });
-      lastHitSec = nowSec;
     }
-    floor += (rms - floor) * 0.18;
-    fluxFloor += (flux - fluxFloor) * 0.18;
+    if (bestRms < minHitRms) continue;
+    // Reject decaying tail bumps (e.g. kick pitch sweep or release edge): a true onset
+    // must rise above the immediately preceding frame energy.
+    if (f > 0) {
+      const preRms = Math.min(rmsArr[f - 1]!, f > 1 ? rmsArr[f - 2]! : rmsArr[f - 1]!);
+      if (bestRms <= preRms * 1.35) continue;
+    }
+
+    const nowSec = frameStarts[f]! / sampleRate;
+    if (lastHitSec >= 0 && nowSec - lastHitSec < minRefractorySec) continue;
+
+    const mag = mags[bestFrame]!;
+    const bodyStart = frameStarts[bestFrame]!;
+    const bodySlice = buf.subarray(bodyStart, bodyStart + frameSize);
+
+    let power = 1e-12;
+    let weighted = 0;
+    let low = 0;
+    for (let i = 0; i < mag.length; i++) {
+      const energy = mag[i]! * mag[i]!;
+      const freq = i * binHz;
+      power += energy;
+      weighted += energy * freq;
+      if (freq < 180) low += energy;
+    }
+    // Normalize ZCR to 48 kHz equivalent so thresholds work identically at 22.05 kHz and 48 kHz
+    const normZcr = zeroCrossingRate(bodySlice) * (sampleRate / 48000);
+    const hit = classifyBeat(weighted / power, low / power, normZcr);
+    rawHits.push({ timeSec: nowSec, hit });
+    lastHitSec = nowSec;
   }
 
   if (rawHits.length === 0) return empty;
@@ -1030,10 +1094,15 @@ export function analyzeBeatboxTake(
   const bars = snapBarsToPowerOfTwo(takeDurationSec, effectiveBpm);
   const totalSteps = bars * 16;
   const barSec = 240 / effectiveBpm;
+  const stepSec = barSec / 16;
+  const phaseSteps = estimateGridPhaseSteps(
+    relHits.map((h) => h.timeSec),
+    stepSec
+  );
 
   const drumGrid = new Map<number, Set<string>>();
   for (const h of relHits) {
-    const rawStep = Math.round((h.timeSec / barSec) * 16);
+    const rawStep = Math.round(h.timeSec / stepSec - phaseSteps);
     const step = Math.max(0, Math.min(totalSteps - 1, rawStep));
     const set = drumGrid.get(step) ?? new Set<string>();
     set.add(h.hit);

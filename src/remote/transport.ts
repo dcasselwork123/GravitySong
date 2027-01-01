@@ -65,6 +65,7 @@ interface PendingCommand {
   readonly cmdId: string;
   readonly cmd: string;
   lastAttemptSentAt: number;
+  receivedAcked: boolean;
   settled: boolean;
   attemptTimer: ReturnType<typeof setTimeout> | null;
   retryTimer: ReturnType<typeof setTimeout> | null;
@@ -338,6 +339,12 @@ export function createRemoteTransport(
 
     if (ack.status === "received" || ack.status === "progress") {
       entry.resetAttemptTimer();
+      if (ack.status === "received" && !entry.receivedAcked) {
+        entry.receivedAcked = true;
+        rttMs = Math.max(0, now() - entry.lastAttemptSentAt);
+        lastError = null;
+        emitConnection();
+      }
       try {
         entry.onProgress?.(ack);
       } catch {
@@ -346,8 +353,9 @@ export function createRemoteTransport(
       return;
     }
 
-    // Final ack ("ok" or "error")
-    rttMs = Math.max(0, now() - entry.lastAttemptSentAt);
+    // Final ack ("ok" or "error"): do NOT overwrite rttMs here because
+    // long-running commands (take analysis, AI prompts, singing) would inflate
+    // the displayed network latency.
     lastError = null;
     settlePending(entry);
     emitConnection();
@@ -596,6 +604,7 @@ export function createRemoteTransport(
         cmdId,
         cmd,
         lastAttemptSentAt: now(),
+        receivedAcked: false,
         settled: false,
         attemptTimer: null,
         retryTimer: null,
@@ -637,6 +646,7 @@ export function createRemoteTransport(
       async function dispatchAttempt(): Promise<void> {
         if (entry.settled) return;
         entry.lastAttemptSentAt = now();
+        entry.receivedAcked = false;
         armAttemptTimeout();
 
         const envelope: RemoteCommandEnvelope = {

@@ -312,7 +312,20 @@ describe("createRemoteTransport", () => {
       clientId: "phone-ack",
     });
 
-    // Progress ack should NOT resolve yet
+    // Studio sends immediate "received" ack -> measures real network RTT
+    vi.advanceTimersByTime(15);
+    es.emitMessage({
+      type: "cmd-ack",
+      cmdId: "cmd-101",
+      clientId: "phone-ack",
+      status: "received",
+      at: Date.now(),
+    });
+    expect(transport.getSnapshot().rttMs).toBe(25);
+    expect(transport.getSnapshot().pendingCount).toBe(1);
+
+    // Progress ack should NOT resolve or overwrite RTT
+    vi.advanceTimersByTime(400);
     es.emitMessage({
       type: "cmd-ack",
       cmdId: "cmd-101",
@@ -321,9 +334,10 @@ describe("createRemoteTransport", () => {
       message: "Composing...",
       at: Date.now(),
     });
-    expect(progressAcks).toHaveLength(1);
-    expect(progressAcks[0]?.status).toBe("progress");
+    expect(progressAcks).toHaveLength(2);
+    expect(progressAcks[1]?.status).toBe("progress");
     expect(transport.getSnapshot().pendingCount).toBe(1);
+    expect(transport.getSnapshot().rttMs).toBe(25);
 
     // Ack for a different clientId must be ignored
     es.emitMessage({
@@ -335,8 +349,8 @@ describe("createRemoteTransport", () => {
     });
     expect(transport.getSnapshot().pendingCount).toBe(1);
 
-    // Matching final ack resolves and updates RTT
-    vi.advanceTimersByTime(45);
+    // Matching final ack arriving seconds later resolves WITHOUT inflating RTT
+    vi.advanceTimersByTime(5200);
     es.emitMessage({
       type: "cmd-ack",
       cmdId: "cmd-101",
@@ -350,7 +364,44 @@ describe("createRemoteTransport", () => {
     expect(result.status).toBe("ok");
     expect(result.message).toBe("Done");
     expect(transport.getSnapshot().pendingCount).toBe(0);
-    expect(transport.getSnapshot().rttMs).toBe(55);
+    expect(transport.getSnapshot().rttMs).toBe(25);
+
+    transport.disconnect();
+  });
+
+  it("ignores final ok/error acks for RTT when no received ack arrived", async () => {
+    const fetchFn: FetchLike = async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ ok: true, delivered: true, studioOnline: true, queued: false }),
+    });
+
+    const transport = createRemoteTransport({
+      clientId: "phone-final-only",
+      createId: () => "cmd-slow",
+      EventSourceCtor: FakeEventSource,
+      fetchFn,
+      windowTarget: null,
+      documentTarget: null,
+    });
+
+    transport.connect();
+    const es = FakeEventSource.instances[0]!;
+    es.emitOpen();
+
+    const promise = transport.sendCommand("add-recorded-drums", { index: 0 }, { timeoutMs: 10_000 });
+    await vi.advanceTimersByTimeAsync(5245);
+    es.emitMessage({
+      type: "cmd-ack",
+      cmdId: "cmd-slow",
+      clientId: "phone-final-only",
+      status: "ok",
+      at: Date.now(),
+    });
+
+    const result = await promise;
+    expect(result.status).toBe("ok");
+    expect(transport.getSnapshot().rttMs).toBeNull();
 
     transport.disconnect();
   });

@@ -1,4 +1,5 @@
 import type { RemoteTransportClient, TransportSnapshot } from "./protocol";
+import { requestPlaybackSession, setListenActive } from "./audioSession";
 
 export type WebRtcListenPhase =
   | "idle"
@@ -32,14 +33,6 @@ export interface WebRtcListenController {
   getVideoElement(): HTMLVideoElement;
   getAudioElement(): HTMLAudioElement;
   destroy(): void;
-}
-
-interface SafariAudioSession {
-  type: string;
-}
-
-interface NavigatorWithAudioSession extends Navigator {
-  audioSession?: SafariAudioSession;
 }
 
 interface WebKitAirPlayVideoElement extends HTMLVideoElement {
@@ -205,15 +198,9 @@ export function createWebRtcListenController(
   }
 
   // Synchronously unlock the audio element and set iOS audio session during the user gesture.
+  // Never force "playback" if a microphone capture is currently active.
   function unlockAudioElement(): void {
-    const nav = navigator as NavigatorWithAudioSession;
-    if (nav.audioSession) {
-      try {
-        nav.audioSession.type = "playback";
-      } catch {
-        // ignore
-      }
-    }
+    requestPlaybackSession();
     listenAudio.muted = false;
     listenAudio.srcObject = new MediaStream();
     try {
@@ -228,6 +215,7 @@ export function createWebRtcListenController(
 
   function resumeAudio(): void {
     if (!listenAudio.srcObject) return;
+    requestPlaybackSession();
     listenAudio.muted = airplayWireless;
     listenAudio
       .play()
@@ -271,6 +259,7 @@ export function createWebRtcListenController(
     hasVideo = false;
     pendingListenIce = [];
     listenActive = false;
+    setListenActive(false);
     listenerId = null;
 
     if (finalMsg !== undefined) {
@@ -301,6 +290,7 @@ export function createWebRtcListenController(
     audioPlayBlocked = false;
     hasVideo = false;
     listenActive = true;
+    setListenActive(true);
     listenStream = new MediaStream();
     audioOnlyStream = new MediaStream();
     listenerId = generateListenerId();
