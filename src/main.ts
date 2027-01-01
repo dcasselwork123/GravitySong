@@ -3,6 +3,7 @@ import { createLiveAudioEngine } from "./audio/engine";
 import {
   concatChunks,
   createVocalRecorder,
+  saveRawTakeDebug,
   saveVocalTake,
   type CapturedTake,
 } from "./audio/vocalRecorder";
@@ -40,8 +41,8 @@ import { GEMINI_DEFAULTS, USAGE_GUARDRAILS } from "./gemini/schema";
 import { LIVE_SCENE } from "./live/scene";
 import { parseCouchConductorCommand } from "./audio/yue2Superstudio";
 import {
-  analyzeBeatboxBuffer,
-  analyzeHumBuffer,
+  analyzeBeatboxTake,
+  analyzeHumTake,
   beginCapture,
 } from "./audio/performCapture";
 import { isValidPerformClip } from "./audio/clipValidator";
@@ -90,6 +91,7 @@ import {
   buildSungTrackPattern,
   buildVocalTrackPattern,
   extractMarkedRecordedTracks,
+  isBlankSongCanvas,
   isRecordedInstrument,
   preserveRecordedTracksInResponse,
   type RecordedInstrument,
@@ -426,8 +428,14 @@ function handleRemoteCommand(command: RemoteCommand): void {
           try {
             hud.setStatus(`Analyzing phone ${sound} take...`);
             const { samples, sampleRate } = await loadRecordedTakeMono(index, manifestUrl);
-            const clip = analyzeHumBuffer(samples, sampleRate, state.bpm, state.key);
-            const pattern = buildInstrumentTrackPattern(clip, sound);
+            const freshSong = isBlankSongCanvas(
+              state.strudelCode,
+              Object.keys(currentRig.tracks).length
+            );
+            const analyzed = analyzeHumTake(samples, sampleRate, state.bpm, state.key, {
+              estimateTempo: freshSong,
+            });
+            const pattern = buildInstrumentTrackPattern(analyzed.clip, sound);
             if (!pattern) {
               hud.setStatus(
                 "No melody notes detected from phone take — try humming closer to the mic.",
@@ -437,6 +445,7 @@ function handleRemoteCommand(command: RemoteCommand): void {
             }
             const ok = await applyRecordedLayer("melody", pattern, {
               summary: `Phone ${sound} melody`,
+              bpm: freshSong ? analyzed.bpm : undefined,
             });
             if (ok) {
               tvBroadcaster.showToast(
@@ -495,8 +504,14 @@ function handleRemoteCommand(command: RemoteCommand): void {
           try {
             hud.setStatus("Analyzing phone drum take...");
             const { samples, sampleRate } = await loadRecordedTakeMono(index, manifestUrl);
-            const clip = analyzeBeatboxBuffer(samples, sampleRate, state.bpm);
-            const pattern = buildBeatboxTrackPattern(clip);
+            const freshSong = isBlankSongCanvas(
+              state.strudelCode,
+              Object.keys(currentRig.tracks).length
+            );
+            const analyzed = analyzeBeatboxTake(samples, sampleRate, state.bpm, {
+              estimateTempo: freshSong,
+            });
+            const pattern = buildBeatboxTrackPattern(analyzed.clip);
             if (!pattern) {
               hud.setStatus(
                 "No drum hits detected from phone take — try beatboxing closer to the mic.",
@@ -506,6 +521,7 @@ function handleRemoteCommand(command: RemoteCommand): void {
             }
             const ok = await applyRecordedLayer("beatbox", pattern, {
               summary: "Phone beatbox drums",
+              bpm: freshSong ? analyzed.bpm : undefined,
             });
             if (ok) {
               tvBroadcaster.showToast(
@@ -1695,17 +1711,27 @@ let pendingCapturedTake: CapturedTake | null = null;
 async function applyRecordedLayer(
   name: RecordedTrackName,
   pattern: string,
-  opts: { summary: string; sampleUrl?: string }
+  opts: { summary: string; sampleUrl?: string; bpm?: number }
 ): Promise<boolean> {
+  const blankCanvas = isBlankSongCanvas(state.strudelCode, Object.keys(currentRig.tracks).length);
   if (
     !currentRig.customCode &&
     Object.keys(currentRig.tracks).length === 0 &&
-    state.strudelCode.trim().length > 0
+    state.strudelCode.trim().length > 0 &&
+    !blankCanvas
   ) {
     syncRigToCustomCode(state);
   }
   const prevRig = currentRig;
-  const nextRig = addRecordedTrackToRig(currentRig, name, pattern);
+  let baseRig = currentRig;
+  if (blankCanvas && opts.bpm && Number.isFinite(opts.bpm)) {
+    baseRig = {
+      ...currentRig,
+      bpm: Math.round(Math.min(180, Math.max(60, opts.bpm))),
+      customCode: undefined,
+    };
+  }
+  const nextRig = addRecordedTrackToRig(baseRig, name, pattern);
   const strudelCode = compileRigToStrudel(nextRig);
   const sampleUrls = opts.sampleUrl
     ? Array.from(new Set([...state.sampleUrls, opts.sampleUrl]))
@@ -1782,6 +1808,7 @@ async function handleApplyRecordedTake(choice: TakePickerChoice): Promise<void> 
   }
 
   if (choice.kind === "vocal") {
+    saveRawTakeDebug(take, "vocal");
     hud.setStatus("Saving vocal take...");
     try {
       const saved = await saveVocalTake(take);
@@ -1811,15 +1838,20 @@ async function handleApplyRecordedTake(choice: TakePickerChoice): Promise<void> 
   }
 
   const mono = concatChunks(take.left);
+  const freshSong = isBlankSongCanvas(state.strudelCode, Object.keys(currentRig.tracks).length);
   if (choice.kind === "instrument") {
-    const clip = analyzeHumBuffer(mono, take.sampleRate, state.bpm, state.key);
-    const pattern = buildInstrumentTrackPattern(clip, choice.instrument);
+    saveRawTakeDebug(take, "instrument");
+    const analyzed = analyzeHumTake(mono, take.sampleRate, state.bpm, state.key, {
+      estimateTempo: freshSong,
+    });
+    const pattern = buildInstrumentTrackPattern(analyzed.clip, choice.instrument);
     if (!pattern) {
       hud.setStatus("No melody notes detected — try humming a bit closer to the mic.", "warn");
       return;
     }
     const ok = await applyRecordedLayer("melody", pattern, {
       summary: `Added ${choice.instrument} melody`,
+      bpm: freshSong ? analyzed.bpm : undefined,
     });
     if (ok) {
       tvBroadcaster.showToast(
@@ -1832,14 +1864,18 @@ async function handleApplyRecordedTake(choice: TakePickerChoice): Promise<void> 
   }
 
   if (choice.kind === "drums") {
-    const clip = analyzeBeatboxBuffer(mono, take.sampleRate, state.bpm);
-    const pattern = buildBeatboxTrackPattern(clip);
+    saveRawTakeDebug(take, "drums");
+    const analyzed = analyzeBeatboxTake(mono, take.sampleRate, state.bpm, {
+      estimateTempo: freshSong,
+    });
+    const pattern = buildBeatboxTrackPattern(analyzed.clip);
     if (!pattern) {
       hud.setStatus("No drum hits detected — try beatboxing closer to the mic.", "warn");
       return;
     }
     const ok = await applyRecordedLayer("beatbox", pattern, {
       summary: "Added beatbox drums",
+      bpm: freshSong ? analyzed.bpm : undefined,
     });
     if (ok) {
       tvBroadcaster.showToast("🥁 BEATBOX DRUMS QUEUED", "Lands on next bar", "#fbbf24");

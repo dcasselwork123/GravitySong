@@ -54,6 +54,29 @@ export async function saveVocalTake(take: CapturedTake): Promise<SavedVocalTake 
   };
 }
 
+/**
+ * Fire-and-forget raw take saver for debugging (public/samples/takes/take-<ts>-<kind>.wav).
+ * Never throws or blocks adding a track, and does not affect public/samples/vocals/strudel.json.
+ */
+export function saveRawTakeDebug(
+  take: CapturedTake,
+  kind: "vocal" | "instrument" | "drums"
+): void {
+  if (take.left.length === 0) return;
+  try {
+    const wav = encodeStereoWav(take.left, take.right, take.sampleRate);
+    void fetch(`/api/takes/save?kind=${encodeURIComponent(kind)}`, {
+      method: "POST",
+      headers: { "Content-Type": "audio/wav" },
+      body: new Blob([wav.buffer as ArrayBuffer], { type: "audio/wav" }),
+    }).catch(() => {
+      // ignore debug save errors
+    });
+  } catch {
+    // ignore debug save errors
+  }
+}
+
 export interface VocalRecorder {
   start(): Promise<void>;
   stop(): CapturedTake | null;

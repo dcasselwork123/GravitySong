@@ -349,6 +349,59 @@ function tvSignalingPlugin(): Plugin {
           }
         });
       });
+
+      // Raw studio take debug saver -> saves WAVs into public/samples/takes/take-<ts>-<kind>.wav
+      // without touching public/samples/vocals/strudel.json or vocal:N numbering.
+      server.middlewares.use("/api/takes/save", (req: IncomingMessage, res: ServerResponse) => {
+        if (!checkOptionalOrigin(req, res)) return;
+        res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+        if (req.method === "OPTIONS") {
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+        if (req.method !== "POST") {
+          res.writeHead(405);
+          res.end();
+          return;
+        }
+        const url = new URL(req.url ?? "", "http://localhost");
+        const rawKind = (url.searchParams.get("kind") ?? "").toLowerCase();
+        const safeKind =
+          rawKind === "instrument" || rawKind === "drums" || rawKind === "vocal"
+            ? rawKind
+            : "take";
+        const chunks: Buffer[] = [];
+        req.on("data", (chunk: Buffer) => {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        });
+        req.on("end", () => {
+          try {
+            const takesDir = resolve(process.cwd(), "public", "samples", "takes");
+            mkdirSync(takesDir, { recursive: true });
+            const filename = `take-${Date.now()}-${safeKind}.wav`;
+            const wavBuf = Buffer.concat(chunks);
+            writeFileSync(resolve(takesDir, filename), wavBuf);
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify({
+                ok: true,
+                kind: safeKind,
+                filename,
+                url: `/samples/takes/${filename}`,
+              })
+            );
+          } catch (err) {
+            res.writeHead(500, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify({
+                ok: false,
+                error: err instanceof Error ? err.message : String(err),
+              })
+            );
+          }
+        });
+      });
     },
   };
 }
