@@ -7,6 +7,7 @@ export const LITERAL_ACTION_ADDENDUM = `LITERAL MODE — STRICT MINIMAL EDITS ON
 - Change ONLY what the user explicitly asked for.
 - Keep all existing tracks, tempo, key, chords, and visuals untouched unless the user specifically names them.
 - NEVER add extra unrequested tracks, effects, chord changes, tempo/key changes, or visual changes.
+- Singing: when the user asks for sung English words/lyrics, emit the sing(lyrics, voice?, bars?) action (default voice "female") without modifying other tracks.
 - Do NOT use fallback_full_code unless the user explicitly asks for custom 3D geometry, a multi-section arrangement, or Strudel syntax actions cannot express.
 - Mini-notation: NEVER use "|" inside pattern strings; for multi-bar phrases use "<a b c d>" (angle brackets alternate each cycle) or plain spaces.
 - Disambiguation: "drum and bass line", "drums and bass", "drum & bass line", or "drum and bassline" mean TWO separate add_track actions (one drum layer + one bassline layer), NOT switching style to drum-and-bass — unless the user clearly asks for the DnB / drum-and-bass genre.
@@ -17,6 +18,7 @@ export const LITERAL_PRODUCER_ADDENDUM = `LITERAL MODE — OVERRIDES PRODUCER EX
 - Keep ALL existing layers, const declarations, patterns, tempo (bpm), key, sections, and visuals UNTOUCHED unless the user specifically asks to modify or remove them.
 - NEVER add unrequested extra layers (no bonus kick2, ghost snares, open hats, perc, pads, arps, or counter-melodies), NEVER introduce arrange(...) or new sections, NEVER add unrequested FX, and OMIT "visualCode" and "visuals" unless the user explicitly asks for a visual change.
 - Always include the "intent" object { "action", "detail" } in the JSON response.
+- Singing: the studio supports local English singing synthesis via the sing action — never refuse a singing request.
 - Mini-notation: NEVER use "|" inside mini-notation strings; for multi-bar phrases use "<a b c d>" (angle brackets alternate each cycle) or plain spaces.
 - Disambiguation: "drum and bass line", "drums and bass", "drum & bass line", or "drum and bassline" mean adding TWO layers (a drum layer + a bassline layer) to the current track at its current BPM and key — NOT converting the track to the drum-and-bass (DnB) genre — unless the user clearly asks for the DnB / drum-and-bass genre.
 - Exception: if strudelCode is currently empty OR the user explicitly asks to make/start a new beat or song (e.g. "make a chill beat"), you may create a new simple beat, but keep it minimal (no unrequested arrange() sections and omit visualCode unless asked).`;

@@ -697,6 +697,13 @@ function darkenRig(rig: StudioRig): StudioRig {
 
 // ─── Composer Actions (Goal b) ────────────────────────────────────────────────
 
+export interface SingAction {
+  action: "sing";
+  lyrics: string;
+  voice?: "female" | "male";
+  bars?: number;
+}
+
 export type ComposerAction =
   | { action: "set_style"; style: string; bpm?: number; key?: string }
   | { action: "set_progression"; chords: string[]; bars?: number }
@@ -707,7 +714,45 @@ export type ComposerAction =
   | { action: "set_key"; key: string }
   | { action: "set_visuals"; archetype?: SceneArchetype; palette?: [string, string, string]; intensity?: number; bloom?: number; cameraSpeed?: number }
   | { action: "transcribe_hum"; track?: string; notes: string[]; patch?: string }
+  | SingAction
   | { action: "fallback_full_code"; reason?: string };
+
+export type StudioAction = ComposerAction;
+
+/**
+ * Parses and validates a raw "sing" action object.
+ * Defaults voice to "female", clamps bars to 1..8, trims lyrics, and rejects empty lyrics.
+ */
+export function parseSingAction(raw: unknown): SingAction | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  if (obj.action !== "sing") return null;
+  if (typeof obj.lyrics !== "string") return null;
+  const lyrics = obj.lyrics.trim();
+  if (!lyrics) return null;
+
+  const voice: "female" | "male" = obj.voice === "male" ? "male" : "female";
+  let bars: number | undefined;
+  if (typeof obj.bars === "number" && Number.isFinite(obj.bars)) {
+    bars = Math.min(8, Math.max(1, Math.round(obj.bars)));
+  }
+
+  return bars !== undefined
+    ? { action: "sing", lyrics, voice, bars }
+    : { action: "sing", lyrics, voice };
+}
+
+/**
+ * Extracts validated SingAction items from a raw action array.
+ */
+export function extractSingActions(rawActions: unknown[]): SingAction[] {
+  const out: SingAction[] = [];
+  for (const item of rawActions) {
+    const parsed = parseSingAction(item);
+    if (parsed) out.push(parsed);
+  }
+  return out;
+}
 
 export interface ActionsResponse {
   actions: ComposerAction[];
@@ -804,6 +849,14 @@ export function applyComposerActions(
         const noteStr = act.notes.join(" ");
         r.tracks[trackName] = `note("${noteStr}").s("${patch}").room(0.4).delay(0.2).gain(0.38)`;
         intentParts.push(`hum→${trackName}`);
+        break;
+      }
+      case "sing": {
+        // Handled asynchronously by the client via /api/sing
+        const parsedSing = parseSingAction(act);
+        if (parsedSing) {
+          intentParts.push(`sing: "${parsedSing.lyrics}"`);
+        }
         break;
       }
     }
@@ -905,4 +958,4 @@ function buildInstrumentPattern(
 
 // ─── COMPACT_ACTION_SYSTEM_PROMPT ─────────────────────────────────────────────
 
-export const COMPACT_ACTION_SYSTEM_PROMPT = "Live music studio JSON controller. Return ONLY: {\"actions\":[...],\"summary\":\"short\"}\nActions: set_style(style,bpm?,key?), set_progression(chords[],bars?), set_instrument(track,patch,effects?[]), add_track(track,patch?,pattern?,effects?[]), remove_track(track), set_tempo(bpm?,delta?), set_key(key), set_visuals(archetype?,palette?,intensity?,bloom?,cameraSpeed?), transcribe_hum(track?,notes[],patch?), fallback_full_code(reason?)\nPatches: sawtooth triangle square sine supersaw organ rhodes piano guitar bass pad sax tambourine shaker\nEffects: leslie phaser reverb delay lpf swing distortion\nArchetypes: disco_ball neon_tunnel liquid_horizon cosmic_nebula wireframe_grid velvet_lounge\nUse fallback_full_code ONLY for custom 3D Three.js geometry, full multi-section songs, or custom Strudel syntax actions cannot express.\nDrum add_track: set pattern to full Strudel expr: s(\"bd*4\") kick, s(\"~ sd ~ sd\") snare, s(\"hh*8\") hats, s(\"~ cp ~ cp\") clap. Use 808oh not oh, rs not rim.\nMelodic add_track: use note(\"b4 d5 f#5\").s(\"sawtooth\") (never put pitch names inside s(...)).\nExample: {\"actions\":[{\"action\":\"add_track\",\"track\":\"tambourine\",\"patch\":\"tambourine\",\"effects\":[\"swing\"]}],\"summary\":\"Added tambourine\"}";
+export const COMPACT_ACTION_SYSTEM_PROMPT = "Live music studio JSON controller. Return ONLY: {\"actions\":[...],\"summary\":\"short\"}\nActions: set_style(style,bpm?,key?), set_progression(chords[],bars?), set_instrument(track,patch,effects?[]), add_track(track,patch?,pattern?,effects?[]), remove_track(track), set_tempo(bpm?,delta?), set_key(key), set_visuals(archetype?,palette?,intensity?,bloom?,cameraSpeed?), transcribe_hum(track?,notes[],patch?), sing(lyrics,voice?,bars?), fallback_full_code(reason?)\nSing: for sung English lyrics emit sing(lyrics,voice?,bars?), default voice \"female\".\nPatches: sawtooth triangle square sine supersaw organ rhodes piano guitar bass pad sax tambourine shaker\nEffects: leslie phaser reverb delay lpf swing distortion\nArchetypes: disco_ball neon_tunnel liquid_horizon cosmic_nebula wireframe_grid velvet_lounge\nUse fallback_full_code ONLY for custom 3D Three.js, multi-section songs, or syntax actions cannot express.\nDrums: pattern s(\"bd*4\") kick, s(\"~ sd ~ sd\") snare, s(\"hh*8\") hats, s(\"~ cp ~ cp\") clap; use 808oh not oh, rs not rim.\nMelodic: note(\"b4 d5 f#5\").s(\"sawtooth\") (never put pitches in s()).\nEx: {\"actions\":[{\"action\":\"add_track\",\"track\":\"tambourine\",\"patch\":\"tambourine\",\"effects\":[\"swing\"]}],\"summary\":\"Added tambourine\"}";

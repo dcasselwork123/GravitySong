@@ -3,7 +3,14 @@ import type { GeminiLiveCodeResponse } from "../types/session";
 import type { StudioRig } from "./actions";
 
 export const RECORDED_TRACK_NAMES = ["vocal", "melody", "beatbox"] as const;
-export type RecordedTrackName = (typeof RECORDED_TRACK_NAMES)[number];
+export type SungTrackName = `sung-${number}`;
+export type RecordedTrackName = (typeof RECORDED_TRACK_NAMES)[number] | SungTrackName;
+
+const SUNG_TRACK_NAME_RE = /^sung-\d+$/;
+
+export function isSungTrackName(name: string): name is SungTrackName {
+  return SUNG_TRACK_NAME_RE.test(name);
+}
 
 export const RECORDED_INSTRUMENTS = ["synth", "bass", "sax", "keys", "gtr"] as const;
 export type RecordedInstrument = (typeof RECORDED_INSTRUMENTS)[number];
@@ -19,7 +26,7 @@ export const RECORDED_INSTRUMENT_LABELS: Record<RecordedInstrument, string> = {
 };
 
 export function isRecordedTrackName(name: string): name is RecordedTrackName {
-  return (RECORDED_TRACK_NAMES as readonly string[]).includes(name);
+  return (RECORDED_TRACK_NAMES as readonly string[]).includes(name) || isSungTrackName(name);
 }
 
 export function isRecordedInstrument(value: string): value is RecordedInstrument {
@@ -51,6 +58,15 @@ export function buildVocalTrackPattern(
     pitch === "deeper" ? ".speed(0.85)" : pitch === "higher" ? ".speed(1.18)" : "";
   const pattern = `s("vocal:${safeIdx}").loopAt(${bars})${speedPart}.hpf(180).room(0.35).gain(0.85)`;
   return { pattern, bars };
+}
+
+/**
+ * Builds a looping Strudel pattern for a locally synthesized SoulX-Singer vocal track.
+ */
+export function buildSungTrackPattern(index: number, bars: number): string {
+  const safeIdx = Math.max(0, Math.floor(Number.isFinite(index) ? index : 0));
+  const safeBars = Math.min(8, Math.max(1, Math.round(Number.isFinite(bars) ? bars : 1)));
+  return `s("sung:${safeIdx}").loopAt(${safeBars}).gain(0.95).room(0.2)`;
 }
 
 /**
@@ -92,10 +108,10 @@ export function buildBeatboxTrackPattern(clip: string): string {
 // ─── Marked Block Helpers (// disco-rec:<name> begin ... end) ─────────────────
 
 function markerBlockRegex(name?: RecordedTrackName): RegExp {
-  const group = name ? name : "(vocal|melody|beatbox)";
+  const group = name ? name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") : "(vocal|melody|beatbox|sung-\\d+)";
   return new RegExp(
     `([ \\t]*)\\/\\/\\s*disco-rec:${group}\\s+begin\\r?\\n([\\s\\S]*?)\\r?\\n[ \\t]*\\/\\/\\s*disco-rec:${
-      name ? name : "\\2"
+      name ? name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") : "\\2"
     }\\s+end`,
     "g"
   );
@@ -168,8 +184,9 @@ export function upsertMarkedRecordedTrack(
  */
 export function removeMarkedRecordedTrack(code: string, name: RecordedTrackName): string {
   if (!code) return "";
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const removeRe = new RegExp(
-    `[ \\t]*\\/\\/\\s*disco-rec:${name}\\s+begin\\r?\\n[\\s\\S]*?\\r?\\n[ \\t]*\\/\\/\\s*disco-rec:${name}\\s+end\\r?\\n?`,
+    `[ \\t]*\\/\\/\\s*disco-rec:${escaped}\\s+begin\\r?\\n[\\s\\S]*?\\r?\\n[ \\t]*\\/\\/\\s*disco-rec:${escaped}\\s+end\\r?\\n?`,
     "g"
   );
   let next = code.replace(removeRe, "");
@@ -234,7 +251,7 @@ function promptAsksToRemoveTrack(prompt: string, name: RecordedTrackName): boole
   if (/\b(?:clear|reset|blank\s+canvas|start\s+over)\b/.test(t)) return true;
   const removeVerb = /\b(?:remove|drop|cut|delete|mute|kill|stop|get\s+rid\s+of|no\s+more|without)\b/.test(t);
   if (!removeVerb) return false;
-  if (name === "vocal") return /\b(?:vocals?|voice|singing)\b/.test(t);
+  if (name === "vocal" || isSungTrackName(name)) return /\b(?:vocals?|voice|singing|sung|singer)\b/.test(t);
   if (name === "melody") return /\b(?:melody|hum(?:med)?|recorded\s+instrument)\b/.test(t);
   if (name === "beatbox") return /\b(?:beatbox|recorded\s+drums?)\b/.test(t);
   return false;
@@ -256,9 +273,10 @@ export function preserveRecordedTracksInResponse(
   const existing: Partial<Record<RecordedTrackName, string>> = {
     ...extractMarkedRecordedTracks(prevCode),
   };
-  for (const name of RECORDED_TRACK_NAMES) {
-    const pat = prevRig.tracks[name];
-    if (pat && !existing[name]) existing[name] = pat;
+  for (const [name, pat] of Object.entries(prevRig.tracks)) {
+    if (pat && isRecordedTrackName(name) && !existing[name]) {
+      existing[name] = pat;
+    }
   }
 
   const presentNames = Object.keys(existing) as RecordedTrackName[];
@@ -273,10 +291,11 @@ export function preserveRecordedTracksInResponse(
     if (!pattern) continue;
     if (alreadyMarked[name]) continue;
     if (promptAsksToRemoveTrack(userPrompt, name)) continue;
-    // If AI kept vocal:N inline without markers, don't duplicate it
+    // If AI kept vocal:N or sung:N inline without markers, don't duplicate it
     if (name === "vocal" && /\bvocal:\d+\b/.test(nextCode)) continue;
+    if (isSungTrackName(name) && /\bsung:\d+\b/.test(nextCode)) continue;
     nextCode = upsertMarkedRecordedTrack(nextCode, name, pattern, response.bpm ?? prevRig.bpm);
-    if (name === "vocal") preservedVocal = true;
+    if (name === "vocal" || isSungTrackName(name)) preservedVocal = true;
   }
 
   if (nextCode === response.strudelCode) return response;
@@ -298,9 +317,10 @@ export function preserveRecordedTracksInResponse(
 function resolveRecordedTracksMap(rig: StudioRig): Partial<Record<RecordedTrackName, string>> {
   const fromCode = rig.customCode ? extractMarkedRecordedTracks(rig.customCode) : {};
   const merged: Partial<Record<RecordedTrackName, string>> = { ...fromCode };
-  for (const name of RECORDED_TRACK_NAMES) {
-    const pat = rig.tracks[name];
-    if (pat && !merged[name]) merged[name] = pat;
+  for (const [name, pat] of Object.entries(rig.tracks)) {
+    if (pat && isRecordedTrackName(name) && !merged[name]) {
+      merged[name] = pat;
+    }
   }
   return merged;
 }
@@ -377,11 +397,23 @@ function changePatternSound(pattern: string, targetKey: string): string {
   return next;
 }
 
+function findLatestSungTrack(
+  active: Partial<Record<RecordedTrackName, string>>
+): SungTrackName | null {
+  const sungNames = Object.keys(active)
+    .filter((k): k is SungTrackName => isSungTrackName(k))
+    .sort((a, b) => Number(a.slice(5)) - Number(b.slice(5)));
+  return sungNames.length > 0 ? sungNames[sungNames.length - 1]! : null;
+}
+
 function detectTargetTrack(
   t: string,
   active: Partial<Record<RecordedTrackName, string>>
 ): RecordedTrackName | null {
+  const latestSung = findLatestSungTrack(active);
+  if (latestSung && /\b(?:singing|sung|singer)\b/.test(t)) return latestSung;
   if (active.vocal && /\b(?:vocals?|voice|singing)\b/.test(t)) return "vocal";
+  if (latestSung && /\b(?:vocals?|voice)\b/.test(t)) return latestSung;
   if (active.melody && /\b(?:melody|hum(?:med)?|recorded\s+instrument|instrument)\b/.test(t)) return "melody";
   if (active.beatbox && /\b(?:beatbox|recorded\s+drums?)\b/.test(t)) return "beatbox";
   return null;

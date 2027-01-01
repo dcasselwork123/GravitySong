@@ -4,6 +4,8 @@ import {
   applyComposerActions,
   compileRigToStrudel,
   defaultRig,
+  extractSingActions,
+  parseSingAction,
   tryLocalFastCommand,
   type ComposerAction,
   type StudioRig,
@@ -302,10 +304,42 @@ describe("COMPACT_ACTION_SYSTEM_PROMPT", () => {
   });
 
   it("lists all required action names", () => {
-    const required = ["set_style", "set_progression", "set_instrument", "add_track", "remove_track", "set_tempo", "set_key", "set_visuals", "transcribe_hum", "fallback_full_code"];
+    const required = ["set_style", "set_progression", "set_instrument", "add_track", "remove_track", "set_tempo", "set_key", "set_visuals", "transcribe_hum", "sing", "fallback_full_code"];
     for (const name of required) {
       expect(COMPACT_ACTION_SYSTEM_PROMPT).toContain(name);
     }
+  });
+});
+
+describe("sing action parsing and validation", () => {
+  it("defaults voice to female and trims lyrics", () => {
+    expect(parseSingAction({ action: "sing", lyrics: "  make it happen  " })).toEqual({
+      action: "sing",
+      lyrics: "make it happen",
+      voice: "female",
+    });
+  });
+
+  it("supports explicit male voice and clamps bars to 1..8", () => {
+    expect(parseSingAction({ action: "sing", lyrics: "feel the bass", voice: "male", bars: 2 })).toEqual({
+      action: "sing",
+      lyrics: "feel the bass",
+      voice: "male",
+      bars: 2,
+    });
+    expect(parseSingAction({ action: "sing", lyrics: "hold on", bars: 20 })?.bars).toBe(8);
+    expect(parseSingAction({ action: "sing", lyrics: "hold on", bars: 0 })?.bars).toBe(1);
+  });
+
+  it("rejects empty or invalid lyrics and non-sing actions", () => {
+    expect(parseSingAction({ action: "sing", lyrics: "   " })).toBeNull();
+    expect(parseSingAction({ action: "sing" })).toBeNull();
+    expect(parseSingAction({ action: "add_track", track: "drums" })).toBeNull();
+    expect(extractSingActions([
+      { action: "sing", lyrics: "" },
+      { action: "sing", lyrics: "shine on", voice: "male" },
+      { action: "set_tempo", bpm: 128 },
+    ])).toEqual([{ action: "sing", lyrics: "shine on", voice: "male" }]);
   });
 });
 

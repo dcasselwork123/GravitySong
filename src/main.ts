@@ -69,13 +69,18 @@ import {
   applyComposerActions,
   compileRigToStrudel,
   defaultRig,
+  extractSingActions,
+  parseSingAction,
   tryLocalFastCommand,
+  type SingAction,
   type StudioRig,
 } from "./composer/actions";
+import { buildSingScore } from "./composer/singScore";
 import {
   addRecordedTrackToRig,
   buildBeatboxTrackPattern,
   buildInstrumentTrackPattern,
+  buildSungTrackPattern,
   buildVocalTrackPattern,
   extractMarkedRecordedTracks,
   isRecordedInstrument,
@@ -977,6 +982,174 @@ function drainCommandQueue(): void {
   }
 }
 
+const SING_INTENT_HINT_RE = /\b(?:sing|singing|sung|singer|vocals?\s+(?:saying|singing))\b/i;
+
+function shouldTryActionPath(text: string): boolean {
+  if (!currentRig.customCode) return true;
+  return SING_INTENT_HINT_RE.test(text);
+}
+
+async function executeSingAction(
+  act: SingAction,
+  playback: number
+): Promise<boolean> {
+  const parsed = parseSingAction(act);
+  if (!parsed) {
+    hud.setStatus("Singing request had empty lyrics.", "warn");
+    return false;
+  }
+
+  hud.setStatus("singing…");
+  tvBroadcaster.showToast(
+    "🎤 SINGING…",
+    `"${parsed.lyrics}" (${parsed.voice})`,
+    "#f472b6"
+  );
+
+  const score = buildSingScore({
+    lyrics: parsed.lyrics,
+    voice: parsed.voice,
+    key: state.key,
+    bpm: state.bpm,
+    bars: parsed.bars,
+  });
+
+  try {
+    const res = await fetch("/api/sing", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        lyrics: score.lyrics,
+        voice: score.voice,
+        key: score.key,
+        bpm: score.bpm,
+        bars: score.bars,
+        syllables: score.syllables,
+        addReverb: true,
+      }),
+      signal: AbortSignal.timeout(125_000),
+    });
+
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      notInstalled?: boolean;
+      error?: string;
+      sampleToken?: string;
+      trackName?: string;
+      index?: number;
+      filename?: string;
+      manifestUrl?: string;
+      durationSec?: number;
+      bars?: number;
+      device?: string;
+      renderMs?: number;
+      cached?: boolean;
+    };
+
+    if (playback !== transportVersion) return false;
+
+    if (
+      !res.ok ||
+      !data.ok ||
+      typeof data.index !== "number" ||
+      !data.trackName ||
+      !data.manifestUrl
+    ) {
+      const errMsg =
+        data.error ||
+        (data.notInstalled
+          ? "Local singing engine not installed. Run tools/singer/setup.ps1 inside the project folder."
+          : `Singing synthesis failed (${res.status})`);
+      hud.setStatus(errMsg, "error");
+      hud.pushEvent({
+        t: elapsedTimestamp(),
+        event: "system.info",
+        source: "system",
+        transcript: errMsg,
+      });
+      return false;
+    }
+
+    await audio.init();
+    await audio.loadSampleUrls([data.manifestUrl], true);
+    if (playback !== transportVersion) return false;
+
+    const bars = typeof data.bars === "number" ? data.bars : score.bars;
+    const pattern = buildSungTrackPattern(data.index, bars);
+    const deviceLabel = data.device === "cuda" ? "GPU" : "CPU";
+    const timingLabel = data.cached
+      ? "cached"
+      : `${((data.renderMs ?? 0) / 1000).toFixed(1)}s on ${deviceLabel}`;
+    const statusMsg = `Sung: '${score.lyrics}' (${score.voice}, ${timingLabel})`;
+
+    const ok = await applyRecordedLayer(
+      data.trackName as RecordedTrackName,
+      pattern,
+      {
+        summary: statusMsg,
+        sampleUrl: data.manifestUrl,
+      }
+    );
+    if (ok) {
+      hud.setStatus(statusMsg);
+      tvBroadcaster.showToast(
+        `🎤 SUNG: "${score.lyrics}"`,
+        `${score.voice} · ${timingLabel} · ${bars} bar${bars === 1 ? "" : "s"}`,
+        "#f472b6"
+      );
+      tvBroadcaster.broadcastRemoteState({ lastVocal: data.sampleToken });
+    }
+    return ok;
+  } catch (err) {
+    if (playback !== transportVersion) return false;
+    const msg = err instanceof Error ? err.message : String(err);
+    hud.setStatus(`Singing error: ${msg}`, "error");
+    hud.pushEvent({
+      t: elapsedTimestamp(),
+      event: "system.info",
+      source: "system",
+      transcript: `Singing error: ${msg}`,
+    });
+    return false;
+  }
+}
+
+async function executeActionBatch(
+  rawActions: Array<Record<string, unknown>>,
+  event: "voice.prompt" | "text.prompt",
+  playback: number
+): Promise<boolean> {
+  const safeActions = sanitizeLiteralActions(rawActions, aiMode);
+  const singActions = extractSingActions(safeActions);
+  const nonSingActions = safeActions.filter((a) => a["action"] !== "sing");
+
+  if (currentRig.customCode && singActions.length === 0) {
+    return false;
+  }
+
+  if (nonSingActions.length > 0 && !currentRig.customCode) {
+    const composed = applyComposerActions(
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      nonSingActions as any,
+      state,
+      currentRig
+    );
+    if (composed.needsFullCode) {
+      return false;
+    }
+    const prevRig = currentRig;
+    currentRig = composed.newRig;
+    await applyResponse(composed.response, event, "local", undefined, false, prevRig);
+  }
+
+  for (const singAct of singActions) {
+    if (playback !== transportVersion) return true;
+    await executeSingAction(singAct, playback);
+  }
+
+  return nonSingActions.length > 0 || singActions.length > 0;
+}
+
 // Goal (a/b): core command processor with local fast path, action path, then full code
 async function processCommand(
   text: string,
@@ -1017,26 +1190,17 @@ async function processCommand(
         agyFailed = true;
       } else {
         try {
-          // Goals (b/c): try fast action path first (skip when editing customCode)
-          if (!currentRig.customCode) {
+          // Goals (b/c): try fast action path first (also runs in customCode mode for sing requests)
+          if (shouldTryActionPath(text)) {
             try {
               const actResult = await promptAntigravityActions(text, state, currentRig);
               if (playback !== transportVersion) return;
 
               if (!actResult.hasFallback) {
-                const safeActions = sanitizeLiteralActions(actResult.actions, aiMode);
-                const composed = applyComposerActions(
-                  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-                  safeActions as any,
-                  state,
-                  currentRig
-                );
-                if (!composed.needsFullCode) {
-                  const prevRig = currentRig;
-                  currentRig = composed.newRig;
+                const handled = await executeActionBatch(actResult.actions, event, playback);
+                if (handled) {
                   agyRequestCount += 1;
                   lastAgyLatencyMs = actResult.latencyMs;
-                  await applyResponse(composed.response, event, "local", undefined, false, prevRig);
                   refreshUsageHud();
                   return;
                 }
@@ -1095,25 +1259,16 @@ async function processCommand(
 
       // Antigravity failed — fall back to Claude if available
       if (agyFailed && claudeCliAvailable) {
-        if (!currentRig.customCode) {
+        if (shouldTryActionPath(text)) {
           try {
             const actResult = await promptClaudeActions(text, state, currentRig);
             if (playback !== transportVersion) return;
 
             if (!actResult.hasFallback) {
-              const safeActions = sanitizeLiteralActions(actResult.actions, aiMode);
-              const composed = applyComposerActions(
-                // eslint-disable-next-line @typescript-eslint/no-explicit-any
-                safeActions as any,
-                state,
-                currentRig
-              );
-              if (!composed.needsFullCode) {
-                const prevRig = currentRig;
-                currentRig = composed.newRig;
+              const handled = await executeActionBatch(actResult.actions, event, playback);
+              if (handled) {
                 claudeRequestCount += 1;
                 lastClaudeLatencyMs = actResult.latencyMs;
-                await applyResponse(composed.response, event, "local", undefined, false, prevRig);
                 refreshUsageHud();
                 return;
               }
@@ -1146,26 +1301,17 @@ async function processCommand(
 
     // ── Claude path (primary when aiBackend === "claude") ─────────────────────
     if (!payGemini && claudeCliAvailable && aiBackend === "claude") {
-      // Goals (b/c): try fast action path first (skip when editing customCode)
-      if (!currentRig.customCode) {
+      // Goals (b/c): try fast action path first (also runs in customCode mode for sing requests)
+      if (shouldTryActionPath(text)) {
         try {
           const actResult = await promptClaudeActions(text, state, currentRig);
           if (playback !== transportVersion) return;
 
           if (!actResult.hasFallback) {
-            const safeActions = sanitizeLiteralActions(actResult.actions, aiMode);
-            const composed = applyComposerActions(
-              // eslint-disable-next-line @typescript-eslint/no-explicit-any
-              safeActions as any,
-              state,
-              currentRig
-            );
-            if (!composed.needsFullCode) {
-              const prevRig = currentRig;
-              currentRig = composed.newRig;
+            const handled = await executeActionBatch(actResult.actions, event, playback);
+            if (handled) {
               claudeRequestCount += 1;
               lastClaudeLatencyMs = actResult.latencyMs;
-              await applyResponse(composed.response, event, "local", undefined, false, prevRig);
               refreshUsageHud();
               return;
             }

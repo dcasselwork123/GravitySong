@@ -3,6 +3,7 @@ import {
   addRecordedTrackToRig,
   buildBeatboxTrackPattern,
   buildInstrumentTrackPattern,
+  buildSungTrackPattern,
   buildVocalTrackPattern,
   computeWholeBars,
   extractMarkedRecordedTracks,
@@ -237,5 +238,30 @@ describe("follow-up local edits on recorded tracks (rig mode & customCode mode)"
     rig = removeRecordedTrackFromRig(rig, "vocal");
     expect(rig.customCode).not.toContain("disco-rec:vocal");
     expect(rig.tracks.vocal).toBeUndefined();
+  });
+
+  it("supports sung-N tracks with disco-rec:sung-N markers and local follow-up edits", () => {
+    const sungPat = buildSungTrackPattern(0, 2);
+    expect(sungPat).toBe('s("sung:0").loopAt(2).gain(0.95).room(0.2)');
+
+    let rig: StudioRig = { ...defaultRig(), tracks: { drums: 's("bd*4").gain(0.9)' } };
+    rig = addRecordedTrackToRig(rig, "sung-1", sungPat);
+
+    const compiled = compileRigToStrudel(rig);
+    expect(compiled).toContain("// disco-rec:sung-1 begin");
+    expect(compiled).toContain("// disco-rec:sung-1 end");
+    expect(extractMarkedRecordedTracks(compiled)["sung-1"]).toBe(sungPat);
+
+    const quieter = tryLocalFastCommand("make the vocal quieter", state, rig);
+    expect(quieter).not.toBeNull();
+    expect(quieter!.response.strudelCode).toContain('s("sung:0")');
+    const gainMatch = quieter!.response.strudelCode.match(/sung:0"\)[\s\S]*?\.gain\(([0-9.]+)\)/);
+    expect(gainMatch).not.toBeNull();
+    expect(parseFloat(gainMatch![1]!)).toBeLessThan(0.95);
+
+    const removed = tryLocalFastCommand("remove the singing", state, rig);
+    expect(removed).not.toBeNull();
+    expect(removed!.newRig.tracks["sung-1"]).toBeUndefined();
+    expect(removed!.response.strudelCode).not.toContain("sung:0");
   });
 });
