@@ -1,11 +1,20 @@
 import * as THREE from "three";
-import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
 import { EffectComposer } from "three/examples/jsm/postprocessing/EffectComposer.js";
 import { OutputPass } from "three/examples/jsm/postprocessing/OutputPass.js";
 import { RenderPass } from "three/examples/jsm/postprocessing/RenderPass.js";
 import { UnrealBloomPass } from "three/examples/jsm/postprocessing/UnrealBloomPass.js";
 import type { AudioMeterSnapshot } from "../audio/engine";
 import type { SceneArchetype, VisualConfig } from "../types/session";
+import {
+  DECK_TILE_UNITS,
+  PbrMaterialKit,
+  STEEL_TILE_UNITS,
+  applyWorldScaleUVs,
+  createNeonGlowMaterial,
+  createNeonMaterial,
+  driveNeon,
+  driveNeonGlow,
+} from "./pbrMaterials";
 import {
   QualityController,
   loadVisualQualityMode,
@@ -100,8 +109,7 @@ export function createStageController(): StageController {
   let renderer: THREE.WebGLRenderer | null = null;
   let composer: EffectComposer | null = null;
   let bloomPass: UnrealBloomPass | null = null;
-  let pmremGenerator: THREE.PMREMGenerator | null = null;
-  let envRenderTarget: THREE.WebGLRenderTarget | null = null;
+  let pbrKit: PbrMaterialKit | null = null;
   let typographyRig: WorldTypographyRig | null = null;
   let pendingTypography: LiveTypographyInput | null = null;
   let scene: THREE.Scene | null = null;
@@ -280,10 +288,8 @@ export function createStageController(): StageController {
       }
     }
 
-    if (scene) {
-      scene.environment =
-        cfg.usePmremEnv && envRenderTarget ? envRenderTarget.texture : null;
-    }
+    pbrKit?.applyTier(cfg.tier, cfg.usePmremEnv);
+    if (scene) scene.environment = pbrKit?.environment ?? null;
 
     if (erosionMat?.uniforms.uOctaves) {
       erosionMat.uniforms.uOctaves.value = cfg.fbmOctaves;
@@ -334,16 +340,11 @@ export function createStageController(): StageController {
     );
     camera.position.set(0, 2.3, 12.2);
 
-    // Procedural PMREM PBR Environment kept restrained so obsidian gunmetal catches crisp neon reflections
-    if (renderer) {
-      pmremGenerator = new THREE.PMREMGenerator(renderer);
-      pmremGenerator.compileEquirectangularShader();
-      const envScene = new RoomEnvironment();
-      envRenderTarget = pmremGenerator.fromScene(envScene, 0.04);
-      envScene.dispose();
-      scene.environment = envRenderTarget.texture;
-      scene.environmentIntensity = 0.4;
-    }
+    // Studio PMREM + tiered PBR surfaces; applyQualityTier() binds the maps and environment
+    const kit = new PbrMaterialKit(renderer);
+    pbrKit = kit;
+    kit.setPalette(t0, t1, t2);
+    scene.environmentIntensity = 0.4;
 
     ambientLight = new THREE.AmbientLight("#140d28", 0.35);
     scene.add(ambientLight);
@@ -390,18 +391,11 @@ export function createStageController(): StageController {
     envRoot.add(waveSurface);
 
     // D) PBR BEAT SABER STAGE ARCHITECTURE (Dark obsidian glossy runway, neon rails, arches, 24-band saber pillars)
-    const runwayGeo = trackGeo(new THREE.BoxGeometry(6.2, 0.24, 68));
+    const runwayGeo = trackGeo(
+      applyWorldScaleUVs(new THREE.BoxGeometry(6.2, 0.24, 68), DECK_TILE_UNITS, "z")
+    );
     runwayMat = trackMat(
-      new THREE.MeshPhysicalMaterial({
-        color: 0x06060d,
-        metalness: 0.92,
-        roughness: 0.14,
-        clearcoat: 1.0,
-        clearcoatRoughness: 0.1,
-        envMapIntensity: 0.42,
-        emissive: c2,
-        emissiveIntensity: 0.04,
-      })
+      kit.createSurface("deck", { emissive: c2, emissiveIntensity: 0.01 })
     );
     const runwayMesh = new THREE.Mesh(runwayGeo, runwayMat);
     runwayMesh.position.set(0, -3.44, -22);
@@ -409,24 +403,8 @@ export function createStageController(): StageController {
 
     // Flanking glowing Beat Saber neon rails (left red, right electric cyan)
     const railGeo = trackGeo(new THREE.BoxGeometry(0.14, 0.18, 68));
-    leftRailMat = trackMat(
-      new THREE.MeshStandardMaterial({
-        color: 0x12050d,
-        metalness: 0.85,
-        roughness: 0.16,
-        emissive: c0,
-        emissiveIntensity: 1.35,
-      })
-    );
-    rightRailMat = trackMat(
-      new THREE.MeshStandardMaterial({
-        color: 0x05121a,
-        metalness: 0.85,
-        roughness: 0.16,
-        emissive: c1,
-        emissiveIntensity: 1.35,
-      })
-    );
+    leftRailMat = trackMat(createNeonMaterial(c0));
+    rightRailMat = trackMat(createNeonMaterial(c1));
     const leftRail = new THREE.Mesh(railGeo, leftRailMat);
     leftRail.position.set(-3.16, -3.28, -22);
     envRoot.add(leftRail);
@@ -437,31 +415,20 @@ export function createStageController(): StageController {
 
     // Framing PBR Metallic Monolith Arches receding down the corridor
     stageArches = [];
-    const archMetalMat = trackMat(
-      new THREE.MeshStandardMaterial({
-        color: 0x090812,
-        metalness: 0.92,
-        roughness: 0.2,
-        envMapIntensity: 0.42,
-      })
+    const archMetalMat = trackMat(kit.createSurface("steel"));
+    const archPillarGeo = trackGeo(
+      applyWorldScaleUVs(new THREE.BoxGeometry(0.55, 8.6, 0.55), STEEL_TILE_UNITS, "y")
     );
-    const archPillarGeo = trackGeo(new THREE.BoxGeometry(0.55, 8.6, 0.55));
-    const archBeamGeo = trackGeo(new THREE.BoxGeometry(11.6, 0.5, 0.55));
+    const archBeamGeo = trackGeo(
+      applyWorldScaleUVs(new THREE.BoxGeometry(11.6, 0.5, 0.55), STEEL_TILE_UNITS, "x")
+    );
     const archNeonSideGeo = trackGeo(new THREE.BoxGeometry(0.11, 8.2, 0.14));
     const archNeonTopGeo = trackGeo(new THREE.BoxGeometry(10.8, 0.11, 0.14));
 
     for (let i = 0; i < 5; i++) {
       const archGroup = new THREE.Group();
       const zPos = -5 - i * 10.5;
-      const neonMat = trackMat(
-        new THREE.MeshStandardMaterial({
-          color: 0x0c0c14,
-          metalness: 0.7,
-          roughness: 0.2,
-          emissive: i % 2 === 0 ? c0 : c1,
-          emissiveIntensity: 1.25,
-        })
-      );
+      const neonMat = trackMat(createNeonMaterial(i % 2 === 0 ? c0 : c1));
 
       const leftCol = new THREE.Mesh(archPillarGeo, archMetalMat);
       leftCol.position.set(-5.6, 0.8, 0);
@@ -498,7 +465,9 @@ export function createStageController(): StageController {
 
     // 24 Beat Saber FFT Light-Bar Pillars flanking the corridor (12 left red, 12 right cyan)
     saberPillars = [];
-    const saberBaseGeo = trackGeo(new THREE.BoxGeometry(0.42, 0.28, 0.42));
+    const saberBaseGeo = trackGeo(
+      applyWorldScaleUVs(new THREE.BoxGeometry(0.42, 0.28, 0.42), STEEL_TILE_UNITS, "y")
+    );
     const saberCoreGeo = trackGeo(new THREE.BoxGeometry(0.16, 1.0, 0.16));
     saberCoreGeo.translate(0, 0.5, 0); // scale upward cleanly from base
 
@@ -512,15 +481,7 @@ export function createStageController(): StageController {
       baseMesh.position.set(x, -3.32, z);
       envRoot.add(baseMesh);
 
-      const coreMat = trackMat(
-        new THREE.MeshStandardMaterial({
-          color: 0x14141f,
-          metalness: 0.5,
-          roughness: 0.18,
-          emissive: side === "left" ? c0 : c1,
-          emissiveIntensity: 1.35,
-        })
-      );
+      const coreMat = trackMat(createNeonMaterial(side === "left" ? c0 : c1));
       const coreMesh = new THREE.Mesh(saberCoreGeo, coreMat);
       coreMesh.position.set(x, -3.18, z);
       coreMesh.scale.y = 1.4;
@@ -582,18 +543,9 @@ export function createStageController(): StageController {
 
     // 1. DISCO BALL / NEBULA FOCAL CENTERPIECE (PBR chrome + neon orbital rings)
     discoGroup = new THREE.Group();
-    const ballGeo = trackGeo(new THREE.IcosahedronGeometry(1.75, 3));
+    const ballGeo = trackGeo(new THREE.SphereGeometry(1.75, 64, 40));
     const ballMat = trackMat(
-      new THREE.MeshPhysicalMaterial({
-        color: 0x1c1c2e,
-        metalness: 0.96,
-        roughness: 0.08,
-        clearcoat: 1.0,
-        envMapIntensity: 0.5,
-        flatShading: true,
-        emissive: c2,
-        emissiveIntensity: 0.18,
-      })
+      kit.createSurface("mirrorBall", { emissive: c2, emissiveIntensity: 0.03 })
     );
     discoBall = new THREE.Mesh(ballGeo, ballMat);
     discoBall.position.set(0, 1.35, -3.5);
@@ -602,14 +554,7 @@ export function createStageController(): StageController {
     discoRings = [];
     for (let i = 0; i < 3; i++) {
       const rGeo = trackGeo(new THREE.TorusGeometry(2.65 + i * 0.78, 0.042, 12, 84));
-      const rMat = trackMat(
-        new THREE.MeshBasicMaterial({
-          color: i === 0 ? c0 : i === 1 ? c1 : c2,
-          transparent: true,
-          opacity: 0.75,
-          blending: THREE.AdditiveBlending,
-        })
-      );
+      const rMat = trackMat(createNeonGlowMaterial(i === 0 ? c0 : i === 1 ? c1 : c2, 0.75));
       const ring = new THREE.Mesh(rGeo, rMat);
       ring.position.set(0, 1.35, -3.5);
       ring.rotation.x = Math.PI * 0.35 + i * 0.4;
@@ -624,14 +569,7 @@ export function createStageController(): StageController {
     tunnelRings = [];
     const tRingGeo = trackGeo(new THREE.TorusGeometry(4.8, 0.075, 10, 48));
     for (let i = 0; i < 16; i++) {
-      const mat = trackMat(
-        new THREE.MeshBasicMaterial({
-          color: i % 2 === 0 ? c0 : c1,
-          transparent: true,
-          opacity: 0.85,
-          blending: THREE.AdditiveBlending,
-        })
-      );
+      const mat = trackMat(createNeonGlowMaterial(i % 2 === 0 ? c0 : c1, 0.85));
       const ring = new THREE.Mesh(tRingGeo, mat);
       ring.position.z = -i * 3.4 + 4;
       ring.position.y = 1.0;
@@ -662,13 +600,10 @@ export function createStageController(): StageController {
     const boxGeo = trackGeo(new THREE.BoxGeometry(0.95, 1, 0.95));
     for (let i = 0; i < 16; i++) {
       const mat = trackMat(
-        new THREE.MeshStandardMaterial({
-          color: 0x100820,
+        kit.createSurface("monolith", {
           emissive: i % 2 === 0 ? c0 : c1,
           emissiveIntensity: 1.05,
           wireframe: i % 3 === 0,
-          metalness: 0.88,
-          roughness: 0.18,
         })
       );
       const mesh = new THREE.Mesh(boxGeo, mat);
@@ -690,13 +625,10 @@ export function createStageController(): StageController {
     const orbGeo = trackGeo(new THREE.SphereGeometry(0.85, 24, 24));
     for (let i = 0; i < 10; i++) {
       const mat = trackMat(
-        new THREE.MeshPhysicalMaterial({
+        kit.createSurface("orb", {
           color: i % 3 === 0 ? c0 : i % 3 === 1 ? c1 : c2,
           emissive: i % 2 === 0 ? c0 : c1,
-          emissiveIntensity: 0.55,
-          roughness: 0.1,
-          metalness: 0.45,
-          clearcoat: 1.0,
+          emissiveIntensity: 0.35,
           transparent: true,
           opacity: 0.88,
         })
@@ -889,6 +821,8 @@ export function createStageController(): StageController {
     currentBloom += (targetConfig.bloom - currentBloom) * 0.05;
     currentCameraSpeed += (targetConfig.cameraSpeed - currentCameraSpeed) * 0.05;
     const intensity = currentIntensity;
+    // Matches renderFrame(): only the composer path has HDR + tone mapping for over-range neon
+    const neonHdr = !isHidden && quality.getTierConfig().useBloom;
 
     c0.lerp(t0, 0.05);
     c1.lerp(t1, 0.05);
@@ -992,34 +926,28 @@ export function createStageController(): StageController {
     // Update PBR Beat Saber Runway, Rails & Arches
     if (runwayMat) {
       runwayMat.emissive.copy(c2);
-      runwayMat.emissiveIntensity = 0.04 + energy * 0.06 + combinedPulse * 0.06;
+      runwayMat.emissiveIntensity = 0.01 + energy * 0.03 + combinedPulse * 0.04;
     }
     if (leftRailMat) {
-      leftRailMat.emissive.copy(c0);
-      leftRailMat.emissiveIntensity = Math.min(
-        1.8,
-        1.15 + kick * 0.45 + combinedPulse * 0.25
-      );
+      const drive = Math.min(1.8, 1.15 + kick * 0.45 + combinedPulse * 0.25);
+      driveNeon(leftRailMat, c0, drive, neonHdr);
     }
     if (rightRailMat) {
-      rightRailMat.emissive.copy(c1);
-      rightRailMat.emissiveIntensity = Math.min(
-        1.8,
-        1.15 + high * 0.4 + mid * 0.2 + combinedPulse * 0.25
-      );
+      const drive = Math.min(1.8, 1.15 + high * 0.4 + mid * 0.2 + combinedPulse * 0.25);
+      driveNeon(rightRailMat, c1, drive, neonHdr);
     }
 
     const archTravel = (t * (4.5 + (meter.bpm / 120) * 3.5)) % 10.5;
     stageArches.forEach((arch, idx) => {
       arch.group.position.z = arch.baseZ + archTravel;
       const isLeftCol = (idx + meter.beatIndex) % 2 === 0;
-      arch.neonMat.emissive.copy(isLeftCol ? c0 : c1);
-      arch.neonMat.emissiveIntensity = Math.min(
+      const drive = Math.min(
         1.75,
         1.05 +
           (isLeftCol ? kick * 0.45 : high * 0.4 + mid * 0.2) +
           combinedPulse * 0.25
       );
+      driveNeon(arch.neonMat, isLeftCol ? c0 : c1, drive, neonHdr);
     });
 
     // Update 24-band Beat Saber FFT Light-Bar Pillars (1.1–1.8 emissive range for crisp neon)
@@ -1030,11 +958,11 @@ export function createStageController(): StageController {
       const val = Math.max(idleWave, bandVal);
       const targetH = 0.8 + val * (5.6 * intensity) + kick * 0.85;
       p.core.scale.y += (targetH - p.core.scale.y) * 0.35;
-      p.coreMat.emissive.copy(p.side === "left" ? c0 : c1);
-      p.coreMat.emissiveIntensity = Math.min(
+      const drive = Math.min(
         1.8,
         1.1 + val * 0.52 + (p.side === "left" ? kick * 0.22 : high * 0.22)
       );
+      driveNeon(p.coreMat, p.side === "left" ? c0 : c1, drive, neonHdr);
     }
 
     // Update Sweeping Volumetric Laser Beams (skip work when hidden)
@@ -1127,14 +1055,14 @@ export function createStageController(): StageController {
       discoBall.scale.setScalar(scale);
       const bMat = discoBall.material as THREE.MeshPhysicalMaterial;
       bMat.emissive.copy(c2);
-      bMat.emissiveIntensity = 0.18 + energy * 0.38 + transitionPulse * 0.4;
+      bMat.emissiveIntensity = 0.03 + energy * 0.12 + transitionPulse * 0.2;
 
       discoRings.forEach((ring, i) => {
         ring.rotation.z = t * (0.28 + i * 0.14) * (i % 2 === 0 ? 1 : -1);
         ring.rotation.x = Math.PI * 0.35 + Math.sin(t * 0.5 + i) * 0.4;
         ring.scale.setScalar(1 + mid * 0.22 + kick * 0.1);
         const rMat = ring.material as THREE.MeshBasicMaterial;
-        rMat.color.copy(i === 0 ? c0 : i === 1 ? c1 : c2);
+        driveNeonGlow(rMat, i === 0 ? c0 : i === 1 ? c1 : c2, 1.35, neonHdr);
         rMat.opacity = 0.42 + energy * 0.52;
       });
     }
@@ -1146,7 +1074,12 @@ export function createStageController(): StageController {
         if (ring.position.z > 8) ring.position.z -= 16 * 3.4;
         ring.rotation.z += 0.008 * (i % 2 === 0 ? 1 : -1);
         ring.scale.setScalar(1 + kick * 0.14);
-        (ring.material as THREE.MeshBasicMaterial).color.copy(i % 2 === 0 ? c0 : c1);
+        driveNeonGlow(
+          ring.material as THREE.MeshBasicMaterial,
+          i % 2 === 0 ? c0 : c1,
+          1.25 + kick * 0.4,
+          neonHdr
+        );
       });
     }
 
@@ -1272,6 +1205,9 @@ export function createStageController(): StageController {
       t0.set(nextConfig.palette[0]);
       t1.set(nextConfig.palette[1]);
       t2.set(nextConfig.palette[2]);
+      // Re-capture studio reflections in the new palette (no-op when unchanged)
+      pbrKit?.setPalette(t0, t1, t2);
+      if (scene) scene.environment = pbrKit?.environment ?? null;
       setArchetypeVisibility(nextConfig.archetype);
       if (paletteChanged) {
         transitionPulse = Math.min(1.5, Math.max(transitionPulse, 0.95));
@@ -1312,10 +1248,8 @@ export function createStageController(): StageController {
       composer?.dispose();
       composer = null;
       bloomPass = null;
-      envRenderTarget?.dispose();
-      envRenderTarget = null;
-      pmremGenerator?.dispose();
-      pmremGenerator = null;
+      pbrKit?.dispose();
+      pbrKit = null;
       for (const g of disposableGeos) g.dispose();
       for (const m of disposableMats) m.dispose();
       disposableGeos.length = 0;
