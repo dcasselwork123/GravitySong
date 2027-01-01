@@ -1,5 +1,8 @@
 import * as THREE from "three";
 
+// Each shader ends with the tonemapping/colorspace chunks: they are no-ops inside EffectComposer
+// (OutputPass handles it) and keep the direct-to-canvas Low tier color-correct.
+
 /**
  * Shared GLSL hash + 2D value noise + domain-warped hydraulic erosion fBM snippet.
  */
@@ -150,6 +153,8 @@ export function createAtmosphericSkyMaterial(
         vec3 col = (rayleigh + mie + auroraCol + stars) * mix(0.18, 1.0, belowMask);
         col = min(col, vec3(0.55));
         gl_FragColor = vec4(col, 1.0);
+        #include <tonemapping_fragment>
+        #include <colorspace_fragment>
       }
     `,
   });
@@ -300,6 +305,8 @@ export function createErosionTerrainMaterial(
         col = mix(col, fogTint, clamp(fogFactor, 0.0, 1.0));
 
         gl_FragColor = vec4(col, 1.0);
+        #include <tonemapping_fragment>
+        #include <colorspace_fragment>
       }
     `,
   });
@@ -433,6 +440,8 @@ export function createWaveShaderMaterial(
         float dist = length(vWorldPos.xz - vec2(0.0, -10.0));
         float alpha = smoothstep(58.0, 16.0, dist) * 0.92;
         gl_FragColor = vec4(col, alpha);
+        #include <tonemapping_fragment>
+        #include <colorspace_fragment>
       }
     `,
   });
@@ -484,6 +493,8 @@ export function createVolumetricBeamMaterial(color: THREE.Color): THREE.ShaderMa
         float alpha = clamp((edge * 0.45 + coreBeam) * lengthwise * shimmer * uIntensity, 0.0, 0.34);
         vec3 col = uColor * (0.95 + coreBeam * 0.35);
         gl_FragColor = vec4(col, alpha);
+        #include <tonemapping_fragment>
+        #include <colorspace_fragment>
       }
     `,
   });
@@ -561,6 +572,8 @@ export function createVolumetricFogPlaneMaterial(
         float vig = smoothstep(1.0, 0.18, max(abs(vUv.x * 2.0 - 1.0), abs(vUv.y * 2.0 - 1.0)));
         float alpha = clamp(boost * vig, 0.0, 0.14);
         gl_FragColor = vec4(col, alpha);
+        #include <tonemapping_fragment>
+        #include <colorspace_fragment>
       }
     `,
   });
