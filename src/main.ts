@@ -1,4 +1,10 @@
 import "./style.css";
+import {
+  DRUM_KITS,
+  getInstrument,
+  resolveDrumKit,
+  resolveInstrument,
+} from "./audio/instruments";
 import { createLiveAudioEngine } from "./audio/engine";
 import {
   concatChunks,
@@ -56,9 +62,15 @@ import {
   commitScene,
   travelHistory,
 } from "./state/reducer";
-import type { GeminiLiveCodeResponse, SessionState } from "./types/session";
+import {
+  SCENE_ARCHETYPES,
+  type GeminiLiveCodeResponse,
+  type SceneArchetype,
+  type SessionState,
+  type StreamEvent,
+} from "./types/session";
 import { createHudController, type SavedFavorite, type TakePickerChoice } from "./ui/hud";
-import { cycleVisualQualityMode } from "./visuals/quality";
+import { cycleVisualQualityMode, type VisualQualityMode } from "./visuals/quality";
 import { createStageController } from "./visuals/stage";
 import {
   createTvBroadcaster,
@@ -66,6 +78,11 @@ import {
   type TvOverlayMode,
 } from "./stream/tvBroadcaster";
 import { createVoiceCapture, type RecordedClip } from "./voice/capture";
+import {
+  findKitInPatterns,
+  hasDrumSounds,
+  swapKitSounds,
+} from "./composer/instrumentCommands";
 import {
   applyComposerActions,
   compileRigToStrudel,
@@ -287,16 +304,196 @@ const client = createLiveCoderClient({
   model: settings.model,
   sessionCap: settings.sessionCap,
 });
-const hud = createHudController();
+const rawHud = createHudController();
+let lastStatusMessage = "";
+let lastStatusLevel: "info" | "warn" | "error" = "info";
+const studioRecentEvents: StreamEvent[] = [];
+let singBusy = false;
+let pcMutedState = false;
+let tvBroadcasterReady = false;
+
+const hud: typeof rawHud = {
+  ...rawHud,
+  setStatus(message, level = "info") {
+    lastStatusMessage = message;
+    lastStatusLevel = level;
+    rawHud.setStatus(message, level);
+    if (tvBroadcasterReady) {
+      tvBroadcaster.broadcastHudStatus(message, level);
+    }
+  },
+  pushEvent(ev) {
+    studioRecentEvents.push(ev);
+    if (studioRecentEvents.length > 12) {
+      studioRecentEvents.shift();
+    }
+    rawHud.pushEvent(ev);
+  },
+};
+
+function getActiveDrumKitId(): string | undefined {
+  const patterns = [
+    ...Object.values(currentRig.tracks).filter((p): p is string => Boolean(p)),
+    ...(state.strudelCode ? [state.strudelCode] : []),
+  ];
+  return findKitInPatterns(patterns)?.id;
+}
+
+function isValidSceneArchetype(val: unknown): val is SceneArchetype {
+  return typeof val === "string" && (SCENE_ARCHETYPES as readonly string[]).includes(val);
+}
+
+function isValidVisualQualityMode(val: unknown): val is VisualQualityMode {
+  return val === "auto" || val === "low" || val === "medium" || val === "high";
+}
+
+function setPcMutedSynced(muted: boolean): void {
+  pcMutedState = muted;
+  audio.setLocalOutputMuted(muted);
+  hud.setPhoneMuteState(muted);
+  tvBroadcaster.setPcMuted(muted);
+  tvBroadcaster.broadcastRemoteState();
+}
+
+function performToggleBackend(): { ok: boolean; message: string; backend: AiBackend } {
+  if (aiBackend === "claude") {
+    if (!agyCli.available) {
+      const msg = "Antigravity CLI not installed — cannot switch backend";
+      hud.setStatus(msg, "warn");
+      return { ok: false, message: msg, backend: aiBackend };
+    }
+    aiBackend = "antigravity";
+    saveBackend(aiBackend);
+    hud.setBackendState(aiBackend, agyCli);
+    hud.setAiModeState(aiMode);
+    const msg = "Switched to Antigravity (gemini-helium-medium, $0 quota cost)";
+    hud.setStatus(msg);
+    refreshUsageHud();
+    tvBroadcaster.broadcastRemoteState();
+    return { ok: true, message: msg, backend: aiBackend };
+  }
+  aiBackend = "claude";
+  saveBackend(aiBackend);
+  hud.setBackendState(aiBackend, agyCli);
+  hud.setAiModeState(aiMode);
+  const msg = claudeCliAvailable
+    ? "Switched to Claude Code ($0 API cost)"
+    : "Switched to Claude Code (not detected yet)";
+  hud.setStatus(msg);
+  refreshUsageHud();
+  tvBroadcaster.broadcastRemoteState();
+  return { ok: true, message: msg, backend: aiBackend };
+}
+
+function performToggleAiMode(): { aiMode: AiMode; message: string } {
+  aiMode = aiMode === "creative" ? "literal" : "creative";
+  saveAiMode(aiMode);
+  hud.setAiModeState(aiMode);
+  const message =
+    aiMode === "literal"
+      ? "AI Mode: Literal — changes only what you ask, keeps existing layers untouched."
+      : "AI Mode: Creative — full producer & 3D world mode.";
+  hud.setStatus(message);
+  tvBroadcaster.broadcastRemoteState();
+  return { aiMode, message };
+}
+
+function performSetVisualQuality(next: VisualQualityMode): {
+  mode: VisualQualityMode;
+  activeTier: string;
+  fps: number;
+  message: string;
+} {
+  stage.setQualityMode(next);
+  const stats = stage.getQualityStats();
+  hud.setVisualQualityState(stats.mode, stats.activeTier, stats.fps);
+  const message = `3D Graphics Quality set to ${stats.mode.toUpperCase()} (active: ${stats.activeTier})`;
+  hud.setStatus(message);
+  tvBroadcaster.broadcastRemoteState();
+  return {
+    mode: stats.mode,
+    activeTier: stats.activeTier,
+    fps: Math.round(stats.fps),
+    message,
+  };
+}
+
+function performCycleVisualQuality() {
+  const current = stage.getQualityStats().mode;
+  return performSetVisualQuality(cycleVisualQualityMode(current));
+}
+
+function performTogglePlayAll(): { playAll: boolean; message: string } {
+  sectionsStore = togglePlayAll(sectionsStore);
+  playAllSectionStartBar = audio.getMeterSnapshot().currentBar;
+  syncSectionsUiAndRemote();
+  const message = sectionsStore.playAll
+    ? `Play All ON — cycling ${sectionsStore.sections.length} sections (${sectionsStore.playAllBars} bars each)`
+    : "Play All OFF — looping active section";
+  hud.setStatus(message);
+  return { playAll: sectionsStore.playAll, message };
+}
+
+async function performToggleTvBroadcast(): Promise<{ streaming: boolean; message: string }> {
+  if (tvManuallyStarted) {
+    tvBroadcaster.stop(); // closes TV peer only; signaling (SSE) stays alive
+    tvManuallyStarted = false;
+    hud.setTvBroadcastState(false);
+    stage.setBroadcastActive(false);
+    tvBroadcaster.broadcastRemoteState();
+    return { streaming: false, message: "TV Broadcast stopped." };
+  }
+  await audio.init();
+  tvBroadcaster.start(); // idempotent — signaling already running
+  tvManuallyStarted = true;
+  hud.setTvBroadcastState(true);
+  stage.setBroadcastActive(true);
+  tvBroadcaster.broadcastRemoteState();
+  return { streaming: true, message: "TV Broadcast armed." };
+}
+
+function asRecord(val: unknown): Record<string, unknown> | null {
+  return typeof val === "object" && val !== null && !Array.isArray(val)
+    ? (val as Record<string, unknown>)
+    : null;
+}
 
 function handleRemoteCommand(command: RemoteCommand): void {
+  const ack = (
+    status: "received" | "progress" | "ok" | "error",
+    message?: string,
+    data?: Record<string, unknown>
+  ): void => {
+    if (!command.cmdId) return;
+    tvBroadcaster.sendCommandAck({
+      cmdId: command.cmdId,
+      clientId: command.clientId,
+      cmd: command.cmd,
+      status,
+      message,
+      data,
+    });
+  };
+
+  ack("received");
+
   switch (command.cmd) {
+    case "ping": {
+      ack("ok", "pong", { serverTime: Date.now() });
+      break;
+    }
+    case "request-state": {
+      tvBroadcaster.broadcastRemoteState();
+      ack("ok", "State broadcasted");
+      break;
+    }
     case "cycle-overlay": {
       const order: TvOverlayMode[] = ["stream", "code", "cinema"];
       const idx = order.indexOf(tvBroadcaster.getOverlayMode());
       const next = order[(idx + 1) % order.length] ?? "stream";
       tvBroadcaster.setOverlayMode(next);
       hud.setTvOverlayMode(next);
+      ack("ok", `Overlay: ${next}`, { overlayMode: next });
       break;
     }
     case "set-overlay": {
@@ -304,7 +501,35 @@ function handleRemoteCommand(command: RemoteCommand): void {
       if (val === "stream" || val === "code" || val === "cinema") {
         tvBroadcaster.setOverlayMode(val);
         hud.setTvOverlayMode(val);
+        ack("ok", `Overlay: ${val}`, { overlayMode: val });
+      } else {
+        ack("error", "Invalid overlay mode");
       }
+      break;
+    }
+    case "stop": {
+      hush();
+      tvBroadcaster.showToast("🔇 HUSHED", "Press PLAY / SPACE to resume", "#fbbf24");
+      hud.setStatus("Hushed from remote.");
+      ack("ok", "Hushed", { isPlaying: false });
+      break;
+    }
+    case "arm-audio": {
+      void audio
+        .init()
+        .then(async () => {
+          hud.setStatus("TV Audio ARMED — ready for live edits!");
+          if (state.strudelCode && !audio.isPlaying()) {
+            await audio.evaluateCode(state.strudelCode, state.bpm);
+          }
+          tvBroadcaster.broadcastRemoteState();
+          ack("ok", "Audio armed", { isPlaying: audio.isPlaying() });
+        })
+        .catch((err) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          hud.setStatus(`Arm audio failed: ${msg}`, "error");
+          ack("error", msg);
+        });
       break;
     }
     case "toggle-play": {
@@ -313,42 +538,92 @@ function handleRemoteCommand(command: RemoteCommand): void {
         tvBroadcaster.showToast("🔇 HUSHED", "Press PLAY / SPACE to resume", "#fbbf24");
         tvBroadcaster.broadcastRemoteState();
         hud.setStatus("Hushed from remote.");
+        ack("ok", "Hushed", { isPlaying: false });
       } else if (state.strudelCode) {
-        void audio.evaluateCode(state.strudelCode, state.bpm).then(() => {
-          tvBroadcaster.showToast("▶ BACK LIVE", `${state.genre} · ${state.bpm} BPM`, "#34d399");
-          tvBroadcaster.broadcastRemoteState();
-          hud.setStatus(`Resumed: ${state.genre} @ ${state.bpm} BPM`);
-        });
+        void audio
+          .evaluateCode(state.strudelCode, state.bpm)
+          .then((res) => {
+            if (res.ok) {
+              tvBroadcaster.showToast("▶ BACK LIVE", `${state.genre} · ${state.bpm} BPM`, "#34d399");
+              tvBroadcaster.broadcastRemoteState();
+              hud.setStatus(`Resumed: ${state.genre} @ ${state.bpm} BPM`);
+              ack("ok", "Resumed playback", { isPlaying: true });
+            } else {
+              ack("error", res.error ?? "Failed to resume playback");
+            }
+          })
+          .catch((err) => {
+            ack("error", err instanceof Error ? err.message : String(err));
+          });
+      } else {
+        ack("error", "No pattern loaded yet");
       }
       break;
     }
     case "vibe": {
-      if (typeof command.value === "string" && command.value.trim()) {
-        void handleText(command.value.trim());
+      const prompt = typeof command.value === "string" ? command.value.trim() : "";
+      if (!prompt) {
+        ack("error", "Empty prompt");
+        break;
       }
+      ack("progress", `Processing "${prompt.slice(0, 48)}"...`);
+      void handleText(prompt)
+        .then(() => {
+          ack("ok", `Applied: ${prompt.slice(0, 60)}`);
+        })
+        .catch((err) => {
+          ack("error", err instanceof Error ? err.message : String(err));
+        });
       break;
     }
     case "reload-live-scene": {
-      void applyResponse(latestLiveScene, "audio.swap", "gemini").then((ok) => {
-        if (ok) syncRigToCustomCode(state);
-      });
+      void applyResponse(latestLiveScene, "audio.swap", "gemini")
+        .then((ok) => {
+          if (ok) {
+            syncRigToCustomCode(state);
+            ack("ok", "Reloaded live scene");
+          } else {
+            ack("error", "Failed to reload live scene");
+          }
+        })
+        .catch((err) => {
+          ack("error", err instanceof Error ? err.message : String(err));
+        });
       break;
     }
     case "undo": {
-      void handleUndo();
+      void handleUndo()
+        .then((ok) => {
+          if (ok) ack("ok", "Undid last change");
+          else ack("error", "Nothing to undo");
+        })
+        .catch((err) => {
+          ack("error", err instanceof Error ? err.message : String(err));
+        });
       break;
     }
     case "redo": {
-      void handleRedo();
+      void handleRedo()
+        .then((ok) => {
+          if (ok) ack("ok", "Redid change");
+          else ack("error", "Nothing to redo");
+        })
+        .catch((err) => {
+          ack("error", err instanceof Error ? err.message : String(err));
+        });
       break;
     }
     case "bpm-delta": {
-      const delta = typeof command.value === "number" ? command.value : 0;
-      if (!delta || !state.strudelCode) break;
-      const nextBpm = Math.min(200, Math.max(60, state.bpm + delta));
+      const delta = typeof command.value === "number" ? command.value : Number(command.value);
+      if (!Number.isFinite(delta) || delta === 0 || !state.strudelCode) {
+        ack("error", !state.strudelCode ? "No active pattern" : "Invalid BPM delta");
+        break;
+      }
+      const nextBpm = Math.min(200, Math.max(60, Math.round(state.bpm + delta)));
       const updatedCode = /setcpm\([^)]+\)/u.test(state.strudelCode)
         ? state.strudelCode.replace(/setcpm\([^)]+\)/u, `setcpm(${nextBpm}/4)`)
         : `setcpm(${nextBpm}/4)\n${state.strudelCode}`;
+      currentRig = { ...currentRig, bpm: nextBpm };
       void applyResponse(
         {
           ...snapshotCurrentAsResponse(`Tempo nudged to ${nextBpm} BPM`),
@@ -363,43 +638,448 @@ function handleRemoteCommand(command: RemoteCommand): void {
         },
         "audio.swap",
         "local"
-      );
+      )
+        .then((ok) => {
+          if (ok) ack("ok", `BPM set to ${nextBpm}`, { bpm: nextBpm });
+          else ack("error", "Failed to update BPM");
+        })
+        .catch((err) => {
+          ack("error", err instanceof Error ? err.message : String(err));
+        });
+      break;
+    }
+    case "set-bpm": {
+      const raw = typeof command.value === "number" ? command.value : Number(command.value);
+      if (!Number.isFinite(raw)) {
+        ack("error", "Invalid BPM value");
+        break;
+      }
+      const nextBpm = Math.min(200, Math.max(60, Math.round(raw)));
+      const updatedCode = state.strudelCode
+        ? /setcpm\([^)]+\)/u.test(state.strudelCode)
+          ? state.strudelCode.replace(/setcpm\([^)]+\)/u, `setcpm(${nextBpm}/4)`)
+          : `setcpm(${nextBpm}/4)\n${state.strudelCode}`
+        : "";
+      currentRig = { ...currentRig, bpm: nextBpm };
+      void applyResponse(
+        {
+          ...snapshotCurrentAsResponse(`Tempo set to ${nextBpm} BPM`),
+          bpm: nextBpm,
+          strudelCode: updatedCode,
+          intent: {
+            action: "compose.set_bpm",
+            genre: state.genre,
+            bpm: nextBpm,
+            detail: `${nextBpm} BPM`,
+          },
+        },
+        "audio.swap",
+        "local"
+      )
+        .then((ok) => {
+          if (ok) ack("ok", `BPM set to ${nextBpm}`, { bpm: nextBpm });
+          else ack("error", "Failed to update BPM");
+        })
+        .catch((err) => {
+          ack("error", err instanceof Error ? err.message : String(err));
+        });
       break;
     }
     case "volume": {
-      const vol = typeof command.value === "number" ? command.value : 1;
+      const raw = typeof command.value === "number" ? command.value : Number(command.value);
+      if (!Number.isFinite(raw)) {
+        ack("error", "Invalid volume");
+        break;
+      }
+      const vol = Math.min(1.5, Math.max(0, raw));
       audio.setMasterVolume(vol);
       tvBroadcaster.showToast(
         `🔊 MASTER VOLUME: ${Math.round(vol * 100)}%`,
         "Adjusted via remote",
         "#60a5fa"
       );
+      tvBroadcaster.broadcastRemoteState();
+      ack("ok", `Volume ${Math.round(vol * 100)}%`, { masterVolume: audio.getMasterVolume() });
+      break;
+    }
+    case "toggle-pc-mute": {
+      const nextMuted = typeof command.value === "boolean" ? command.value : !pcMutedState;
+      setPcMutedSynced(nextMuted);
+      ack("ok", nextMuted ? "PC audio muted" : "PC audio unmuted", { pcMuted: nextMuted });
       break;
     }
     case "save-favorite": {
+      if (!state.strudelCode) {
+        hud.setStatus("Nothing playing to bookmark yet.", "warn");
+        ack("error", "Nothing playing to bookmark yet");
+        break;
+      }
       handleSaveFavorite();
+      ack("ok", "Saved favorite");
+      break;
+    }
+    case "load-favorite": {
+      const id = typeof command.value === "string" ? command.value.trim() : "";
+      const fav = favorites.find((f) => f.id === id);
+      if (!fav) {
+        ack("error", "Favorite not found");
+        break;
+      }
+      void applyResponse(fav.response, "audio.swap", "local")
+        .then((ok) => {
+          if (ok) ack("ok", `Loaded favorite: ${fav.label}`);
+          else ack("error", "Failed to load favorite");
+        })
+        .catch((err) => {
+          ack("error", err instanceof Error ? err.message : String(err));
+        });
       break;
     }
     case "toggle-record-wav": {
       handleToggleRecordWav();
+      ack("ok", audio.isRecording() ? "WAV recording started" : "WAV recording toggled");
       break;
     }
     case "toggle-record-vocal": {
-      void handleToggleRecordVocal();
+      void handleToggleRecordVocal()
+        .then(() => {
+          ack("ok", vocalRecorder.isRecording() ? "Vocal recording started" : "Vocal recording stopped");
+        })
+        .catch((err) => {
+          ack("error", err instanceof Error ? err.message : String(err));
+        });
       break;
     }
     case "record-vocal-bars": {
       const bars = Math.min(32, Math.max(1, Number(command.bars ?? command.value ?? 4)));
       const countInBars = Math.min(4, Math.max(0, Number(command.countInBars ?? 1)));
-      void handleTimedVocalRecord(bars, countInBars);
+      void handleTimedVocalRecord(bars, countInBars)
+        .then(() => {
+          ack("ok", `Started ${bars}-bar vocal capture`, { bars, countInBars });
+        })
+        .catch((err) => {
+          ack("error", err instanceof Error ? err.message : String(err));
+        });
       break;
     }
     case "export-midi": {
+      if (!state.strudelCode) {
+        hud.setStatus("Nothing to export yet — start a groove first!", "warn");
+        ack("error", "Nothing to export yet");
+        break;
+      }
       handleExportMidi();
+      ack("ok", "Exported MIDI");
+      break;
+    }
+    case "export-project": {
+      if (!state.strudelCode && sectionsStore.sections.length === 0) {
+        hud.setStatus("Nothing to export yet — start a groove first!", "warn");
+        ack("error", "Nothing to export yet");
+        break;
+      }
+      handleExportProject();
+      ack("ok", "Exported .strudel.js project");
+      break;
+    }
+    case "toggle-tv-broadcast": {
+      void performToggleTvBroadcast()
+        .then((res) => {
+          ack("ok", res.message, { tvStreaming: res.streaming });
+        })
+        .catch((err) => {
+          ack("error", err instanceof Error ? err.message : String(err));
+        });
+      break;
+    }
+    case "toggle-backend": {
+      const res = performToggleBackend();
+      ack(res.ok ? "ok" : "error", res.message, { backend: res.backend });
+      break;
+    }
+    case "toggle-ai-mode": {
+      const res = performToggleAiMode();
+      ack("ok", res.message, { aiMode: res.aiMode });
+      break;
+    }
+    case "cycle-visual-quality": {
+      const res = performCycleVisualQuality();
+      ack("ok", res.message, {
+        visualQualityMode: res.mode,
+        activeVisualTier: res.activeTier,
+        fps: res.fps,
+      });
+      break;
+    }
+    case "set-visual-quality": {
+      if (!isValidVisualQualityMode(command.value)) {
+        ack("error", "Invalid visual quality mode (expected auto|low|medium|high)");
+        break;
+      }
+      const res = performSetVisualQuality(command.value);
+      ack("ok", res.message, {
+        visualQualityMode: res.mode,
+        activeVisualTier: res.activeTier,
+        fps: res.fps,
+      });
+      break;
+    }
+    case "set-world": {
+      if (!isValidSceneArchetype(command.value)) {
+        ack("error", "Invalid 3D world archetype");
+        break;
+      }
+      const archetype = command.value;
+      currentRig = { ...currentRig, archetype };
+      state = {
+        ...state,
+        visualCode: "",
+        visuals: { ...state.visuals, archetype },
+        visualRevision: state.visualRevision + 1,
+      };
+      stage.updateVisuals(state.visuals);
+      stage.evaluateVisualCode("");
+      stage.triggerTransitionPulse(1.1);
+      hud.renderSession(state);
+      tvBroadcaster.setSession(state);
+      tvBroadcaster.showToast(`🌌 WORLD: ${archetype.toUpperCase()}`, "Switched from remote", state.visuals.palette[0]);
+      hud.setStatus(`Switched 3D world to ${archetype}`);
+      ack("ok", `World set to ${archetype}`, { world: archetype });
+      break;
+    }
+    case "eval-code": {
+      const payload = asRecord(command.value);
+      const code =
+        typeof command.value === "string"
+          ? command.value
+          : typeof payload?.code === "string"
+          ? payload.code
+          : "";
+      if (!code.trim()) {
+        ack("error", "Empty Strudel code");
+        break;
+      }
+      void applyResponse(
+        {
+          ...snapshotCurrentAsResponse("Evaluated code from remote"),
+          strudelCode: code,
+          intent: {
+            action: "compose.eval_code",
+            genre: state.genre,
+            key: state.key,
+            bpm: state.bpm,
+            detail: "Remote code edit",
+          },
+        },
+        "audio.swap",
+        "local"
+      )
+        .then((ok) => {
+          if (ok) {
+            syncRigToCustomCode(state);
+            ack("ok", "Code evaluated");
+          } else {
+            ack("error", "Audio eval error — previous groove kept");
+          }
+        })
+        .catch((err) => {
+          ack("error", err instanceof Error ? err.message : String(err));
+        });
+      break;
+    }
+    case "pick-instrument": {
+      const payload = asRecord(command.value);
+      const instrumentId =
+        typeof command.value === "string"
+          ? command.value.trim()
+          : typeof payload?.instrumentId === "string"
+          ? payload.instrumentId.trim()
+          : "";
+      const mode = payload?.mode === "swap" ? "swap" : "add";
+      const inst = getInstrument(instrumentId) ?? resolveInstrument(instrumentId);
+      if (!inst || inst.family === "drums") {
+        ack("error", `Instrument not found: ${instrumentId || "(empty)"}`);
+        break;
+      }
+      const phrase = mode === "swap" ? `switch to ${inst.name}` : `add ${inst.name}`;
+      void (async () => {
+        try {
+          const fastResult = tryLocalFastCommand(phrase, state, currentRig);
+          if (fastResult) {
+            const prevRig = currentRig;
+            currentRig = fastResult.newRig;
+            const ok = await applyResponse(fastResult.response, "text.prompt", "local", undefined, false, prevRig);
+            if (ok) {
+              ack("ok", `${mode === "swap" ? "Swapped to" : "Added"} ${inst.name}`, {
+                instrumentId: inst.id,
+                mode,
+              });
+            } else {
+              ack("error", `Failed to apply ${inst.name}`);
+            }
+            return;
+          }
+          if (!currentRig.customCode) {
+            const composed = applyComposerActions(
+              [
+                mode === "swap"
+                  ? { action: "set_instrument", track: inst.id, patch: inst.id }
+                  : { action: "add_track", track: inst.id, patch: inst.id },
+              ],
+              state,
+              currentRig
+            );
+            if (!composed.needsFullCode) {
+              const prevRig = currentRig;
+              currentRig = composed.newRig;
+              const ok = await applyResponse(composed.response, "text.prompt", "local", undefined, false, prevRig);
+              if (ok) {
+                ack("ok", `${mode === "swap" ? "Swapped to" : "Added"} ${inst.name}`, {
+                  instrumentId: inst.id,
+                  mode,
+                });
+              } else {
+                ack("error", `Failed to apply ${inst.name}`);
+              }
+              return;
+            }
+          }
+          ack("progress", `Applying ${inst.name}...`);
+          await handleText(phrase);
+          ack("ok", `${mode === "swap" ? "Swapped to" : "Added"} ${inst.name}`, {
+            instrumentId: inst.id,
+            mode,
+          });
+        } catch (err) {
+          ack("error", err instanceof Error ? err.message : String(err));
+        }
+      })();
+      break;
+    }
+    case "pick-drum-kit": {
+      const payload = asRecord(command.value);
+      const kitId =
+        typeof command.value === "string"
+          ? command.value.trim()
+          : typeof payload?.kitId === "string"
+          ? payload.kitId.trim()
+          : "";
+      const kit = DRUM_KITS.find((k) => k.id === kitId) ?? resolveDrumKit(kitId);
+      if (!kit) {
+        ack("error", `Drum kit not found: ${kitId || "(empty)"}`);
+        break;
+      }
+      void (async () => {
+        try {
+          const fastResult = tryLocalFastCommand(`switch drums to ${kit.name}`, state, currentRig);
+          if (fastResult) {
+            const prevRig = currentRig;
+            currentRig = fastResult.newRig;
+            const ok = await applyResponse(fastResult.response, "text.prompt", "local", undefined, false, prevRig);
+            if (ok) {
+              ack("ok", `Switched drums to ${kit.name}`, { kitId: kit.id, kitName: kit.name });
+            } else {
+              ack("error", `Failed to apply ${kit.name}`);
+            }
+            return;
+          }
+          if (state.strudelCode && hasDrumSounds(state.strudelCode)) {
+            const swappedCode = swapKitSounds(state.strudelCode, kit);
+            const ok = await applyResponse(
+              {
+                ...snapshotCurrentAsResponse(`Switched drums to ${kit.name}`),
+                strudelCode: swappedCode,
+                intent: {
+                  action: "compose.switch_drum_kit",
+                  genre: state.genre,
+                  key: state.key,
+                  bpm: state.bpm,
+                  detail: kit.name,
+                },
+              },
+              "audio.swap",
+              "local"
+            );
+            if (ok) {
+              syncRigToCustomCode(state);
+              ack("ok", `Switched drums to ${kit.name}`, { kitId: kit.id, kitName: kit.name });
+            } else {
+              ack("error", `Failed to apply ${kit.name}`);
+            }
+            return;
+          }
+          const baseDrumPattern = swapKitSounds('s("bd*4, ~ sd ~ sd, hh*8").gain(0.85)', kit);
+          const prevRig = currentRig;
+          const nextRig: StudioRig = {
+            ...currentRig,
+            tracks: { ...currentRig.tracks, drums: baseDrumPattern },
+          };
+          const strudelCode = compileRigToStrudel(nextRig);
+          currentRig = nextRig;
+          const ok = await applyResponse(
+            {
+              transcript: `Added ${kit.name}`,
+              intent: { action: "compose.add_layer", detail: kit.name },
+              strudelCode,
+              bpm: nextRig.bpm,
+              key: nextRig.key,
+            },
+            "audio.swap",
+            "local",
+            undefined,
+            false,
+            prevRig
+          );
+          if (ok) {
+            ack("ok", `Added ${kit.name}`, { kitId: kit.id, kitName: kit.name });
+          } else {
+            ack("error", `Failed to apply ${kit.name}`);
+          }
+        } catch (err) {
+          ack("error", err instanceof Error ? err.message : String(err));
+        }
+      })();
+      break;
+    }
+    case "sing": {
+      const payload = asRecord(command.value);
+      const lyrics =
+        typeof command.value === "string"
+          ? command.value.trim()
+          : typeof payload?.lyrics === "string"
+          ? payload.lyrics.trim()
+          : "";
+      if (!lyrics) {
+        ack("error", "Singing request had empty lyrics");
+        break;
+      }
+      const voiceVal = payload?.voice === "male" ? "male" : payload?.voice === "female" ? "female" : undefined;
+      const barsVal =
+        typeof payload?.bars === "number" && Number.isFinite(payload.bars)
+          ? payload.bars
+          : typeof command.bars === "number" && Number.isFinite(command.bars)
+          ? command.bars
+          : undefined;
+      const singAct: SingAction = {
+        action: "sing",
+        lyrics,
+        ...(voiceVal ? { voice: voiceVal } : {}),
+        ...(barsVal !== undefined ? { bars: barsVal } : {}),
+      };
+      const playback = transportVersion;
+      void executeSingAction(singAct, playback, (progressMsg) => {
+        ack("progress", progressMsg);
+      })
+        .then((res) => {
+          ack(res.ok ? "ok" : "error", res.message, res.data);
+        })
+        .catch((err) => {
+          ack("error", err instanceof Error ? err.message : String(err));
+        });
       break;
     }
     case "add-recorded-vocal": {
-      const payload = typeof command.value === "object" && command.value ? command.value : null;
+      const payload = asRecord(command.value);
       const index = typeof payload?.index === "number" ? payload.index : -1;
       const durationSec = typeof payload?.durationSec === "number" && payload.durationSec > 0 ? payload.durationSec : 2;
       const manifestUrl = typeof payload?.manifestUrl === "string" ? payload.manifestUrl : "/samples/vocals/strudel.json";
@@ -410,10 +1090,12 @@ function handleRemoteCommand(command: RemoteCommand): void {
         manifestUrl.includes("..")
       ) {
         hud.setStatus("Rejected invalid phone vocal take.", "warn");
+        ack("error", "Invalid phone vocal take reference");
         break;
       }
       void (async () => {
         try {
+          ack("progress", "Loading vocal take in Studio...");
           await audio.init();
           await audio.loadSampleUrls([manifestUrl], true);
           const { pattern, bars } = buildVocalTrackPattern(index, durationSec, state.bpm);
@@ -428,16 +1110,24 @@ function handleRemoteCommand(command: RemoteCommand): void {
               "#f472b6"
             );
             tvBroadcaster.broadcastRemoteState({ lastVocal: `vocal:${index}` });
+            ack("ok", `Added vocal:${index} (${bars} bar${bars === 1 ? "" : "s"})`, {
+              index,
+              bars,
+              sampleToken: `vocal:${index}`,
+            });
+          } else {
+            ack("error", "Failed to apply vocal take");
           }
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           hud.setStatus(`Phone vocal error: ${msg}`, "error");
+          ack("error", msg);
         }
       })();
       break;
     }
     case "add-recorded-instrument": {
-      const payload = typeof command.value === "object" && command.value ? command.value : null;
+      const payload = asRecord(command.value);
       const rawSound = typeof payload?.sound === "string" ? payload.sound : "synth";
       const sound: RecordedInstrument = isRecordedInstrument(rawSound) ? rawSound : "synth";
       if (typeof payload?.index === "number") {
@@ -450,10 +1140,12 @@ function handleRemoteCommand(command: RemoteCommand): void {
           manifestUrl.includes("..")
         ) {
           hud.setStatus("Rejected invalid phone instrument take.", "warn");
+          ack("error", "Invalid phone instrument take reference");
           break;
         }
         void (async () => {
           try {
+            ack("progress", "Analyzing melody in Studio...");
             hud.setStatus(`Analyzing phone ${sound} take...`);
             const { samples, sampleRate } = await loadRecordedTakeMono(index, manifestUrl);
             const freshSong = isBlankSongCanvas(
@@ -465,27 +1157,36 @@ function handleRemoteCommand(command: RemoteCommand): void {
             });
             const pattern = buildInstrumentTrackPattern(analyzed.clip, sound);
             if (!pattern) {
-              hud.setStatus(
-                "No melody notes detected from phone take — try humming closer to the mic.",
-                "warn"
-              );
+              const noNotesMsg =
+                "No melody notes detected from phone take — try humming closer to the mic.";
+              hud.setStatus(noNotesMsg, "warn");
+              ack("error", noNotesMsg);
               return;
             }
             const ok = await applyRecordedLayer("melody", pattern, {
-              summary: `Phone ${sound} melody`,
+              summary: `Phone ${sound} melody (${analyzed.noteCount} notes)`,
               bpm: freshSong ? analyzed.bpm : undefined,
             });
             if (ok) {
               tvBroadcaster.showToast(
                 `🎹 PHONE ${sound.toUpperCase()} QUEUED`,
-                "Lands on next bar",
+                `${analyzed.noteCount} notes · lands on next bar`,
                 "#38bdf8"
               );
               tvBroadcaster.broadcastRemoteState();
+              ack("ok", `Added ${sound} melody (${analyzed.noteCount} notes)`, {
+                noteCount: analyzed.noteCount,
+                bars: analyzed.bars,
+                bpm: analyzed.bpm,
+                sound,
+              });
+            } else {
+              ack("error", "Failed to apply analyzed melody");
             }
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
             hud.setStatus(`Phone instrument error: ${msg}`, "error");
+            ack("error", msg);
           }
         })();
         break;
@@ -494,28 +1195,41 @@ function handleRemoteCommand(command: RemoteCommand): void {
       const summary = typeof payload?.summary === "string" ? payload.summary : `${sound} melody`;
       if (!clip || !isValidPerformClip(clip)) {
         hud.setStatus("Rejected invalid phone instrument clip.", "warn");
+        ack("error", "Invalid phone instrument clip");
         break;
       }
       const pattern = buildInstrumentTrackPattern(clip, sound);
       if (!pattern) {
         hud.setStatus("Could not build melody from phone clip.", "warn");
+        ack("error", "Could not build melody from phone clip");
         break;
       }
       void applyRecordedLayer("melody", pattern, {
         summary: `Phone ${sound} melody: ${summary}`,
-      }).then((ok) => {
-        if (ok) {
-          tvBroadcaster.showToast(
-            `🎹 PHONE ${sound.toUpperCase()} QUEUED`,
-            `${summary} (lands next bar)`,
-            "#38bdf8"
-          );
-        }
-      });
+      })
+        .then((ok) => {
+          if (ok) {
+            tvBroadcaster.showToast(
+              `🎹 PHONE ${sound.toUpperCase()} QUEUED`,
+              `${summary} (lands next bar)`,
+              "#38bdf8"
+            );
+            ack("ok", `Added ${sound} melody: ${summary}`, { sound });
+          } else {
+            ack("error", "Failed to apply melody clip");
+          }
+        })
+        .catch((err) => {
+          ack("error", err instanceof Error ? err.message : String(err));
+        });
       break;
     }
     case "add-recorded-drums": {
-      const payload = typeof command.value === "object" && command.value ? command.value : null;
+      const payload = asRecord(command.value);
+      const kitQuery = typeof payload?.kit === "string" ? payload.kit.trim() : "";
+      const resolvedKit = kitQuery
+        ? DRUM_KITS.find((k) => k.id === kitQuery) ?? resolveDrumKit(kitQuery)
+        : null;
       if (typeof payload?.index === "number") {
         const index = payload.index;
         const manifestUrl = typeof payload.manifestUrl === "string" ? payload.manifestUrl : "";
@@ -526,10 +1240,12 @@ function handleRemoteCommand(command: RemoteCommand): void {
           manifestUrl.includes("..")
         ) {
           hud.setStatus("Rejected invalid phone drum take.", "warn");
+          ack("error", "Invalid phone drum take reference");
           break;
         }
         void (async () => {
           try {
+            ack("progress", "Analyzing drums in Studio...");
             hud.setStatus("Analyzing phone drum take...");
             const { samples, sampleRate } = await loadRecordedTakeMono(index, manifestUrl);
             const freshSong = isBlankSongCanvas(
@@ -539,29 +1255,43 @@ function handleRemoteCommand(command: RemoteCommand): void {
             const analyzed = analyzeBeatboxTake(samples, sampleRate, state.bpm, {
               estimateTempo: freshSong,
             });
-            const pattern = buildBeatboxTrackPattern(analyzed.clip);
+            let pattern = buildBeatboxTrackPattern(analyzed.clip);
             if (!pattern) {
-              hud.setStatus(
-                "No drum hits detected from phone take — try beatboxing closer to the mic.",
-                "warn"
-              );
+              const noHitsMsg =
+                "No drum hits detected from phone take — try beatboxing closer to the mic.";
+              hud.setStatus(noHitsMsg, "warn");
+              ack("error", noHitsMsg);
               return;
             }
+            if (resolvedKit) {
+              pattern = swapKitSounds(pattern, resolvedKit);
+            }
             const ok = await applyRecordedLayer("beatbox", pattern, {
-              summary: "Phone beatbox drums",
+              summary: resolvedKit
+                ? `Phone beatbox drums (${resolvedKit.name})`
+                : "Phone beatbox drums",
               bpm: freshSong ? analyzed.bpm : undefined,
             });
             if (ok) {
               tvBroadcaster.showToast(
                 "🥁 PHONE BEATBOX QUEUED",
-                "Lands on next bar",
+                resolvedKit ? `${resolvedKit.name} · lands on next bar` : "Lands on next bar",
                 "#fbbf24"
               );
               tvBroadcaster.broadcastRemoteState();
+              ack("ok", `Added beatbox drums (${analyzed.noteCount} hits)`, {
+                hitCount: analyzed.noteCount,
+                bars: analyzed.bars,
+                bpm: analyzed.bpm,
+                ...(resolvedKit ? { kit: resolvedKit.id } : {}),
+              });
+            } else {
+              ack("error", "Failed to apply analyzed drums");
             }
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
             hud.setStatus(`Phone drums error: ${msg}`, "error");
+            ack("error", msg);
           }
         })();
         break;
@@ -570,29 +1300,48 @@ function handleRemoteCommand(command: RemoteCommand): void {
       const summary = typeof payload?.summary === "string" ? payload.summary : "beatbox drums";
       if (!clip || !isValidPerformClip(clip)) {
         hud.setStatus("Rejected invalid phone drum clip.", "warn");
+        ack("error", "Invalid phone drum clip");
         break;
       }
-      const pattern = buildBeatboxTrackPattern(clip);
+      let pattern = buildBeatboxTrackPattern(clip);
       if (!pattern) {
         hud.setStatus("Could not build drums from phone clip.", "warn");
+        ack("error", "Could not build drums from phone clip");
         break;
+      }
+      if (resolvedKit) {
+        pattern = swapKitSounds(pattern, resolvedKit);
       }
       void applyRecordedLayer("beatbox", pattern, {
         summary: `Phone beatbox: ${summary}`,
-      }).then((ok) => {
-        if (ok) {
-          tvBroadcaster.showToast(
-            "🥁 PHONE BEATBOX QUEUED",
-            `${summary} (lands next bar)`,
-            "#fbbf24"
-          );
-        }
-      });
+      })
+        .then((ok) => {
+          if (ok) {
+            tvBroadcaster.showToast(
+              "🥁 PHONE BEATBOX QUEUED",
+              `${summary} (lands next bar)`,
+              "#fbbf24"
+            );
+            ack("ok", `Added beatbox: ${summary}`, {
+              ...(resolvedKit ? { kit: resolvedKit.id } : {}),
+            });
+          } else {
+            ack("error", "Failed to apply drum clip");
+          }
+        })
+        .catch((err) => {
+          ack("error", err instanceof Error ? err.message : String(err));
+        });
       break;
     }
     case "merge-clip": {
-      const payload = typeof command.value === "object" && command.value ? command.value : null;
-      const clip = typeof payload?.clip === "string" ? payload.clip : (typeof command.value === "string" ? command.value : "");
+      const payload = asRecord(command.value);
+      const clip =
+        typeof payload?.clip === "string"
+          ? payload.clip
+          : typeof command.value === "string"
+          ? command.value
+          : "";
       const mode = typeof payload?.mode === "string" ? payload.mode : "perform";
       const summary = typeof payload?.summary === "string" ? payload.summary : clip.slice(0, 42);
       if (clip && mergeClip(clip)) {
@@ -608,47 +1357,220 @@ function handleRemoteCommand(command: RemoteCommand): void {
           lastSummary: summary,
         });
         hud.setStatus(`${icon} Queued phone ${mode}: ${summary}`);
+        ack("ok", `Queued ${mode}: ${summary}`);
+      } else {
+        ack("error", "Invalid or empty clip");
       }
       break;
     }
     case "scene": {
       const name = typeof command.value === "string" ? command.value.trim().toLowerCase() : "";
-      if (name) {
-        const next = queueScene(state, name);
-        if (next === state) {
-          tvBroadcaster.showToast(`⚠ SCENE EMPTY: ${name.toUpperCase()}`, "Tap Save first", "#fbbf24");
-          hud.setStatus(`Empty scene ${name}. Tap Save first.`, "warn");
-        } else {
-          void launch(next, true);
-          tvBroadcaster.showToast(`🎛 SCENE QUEUED: ${name.toUpperCase()}`, "Landing on next bar", "#00e5ff");
-        }
+      if (!name) {
+        ack("error", "Scene name required");
+        break;
+      }
+      const next = queueScene(state, name);
+      if (next === state) {
+        tvBroadcaster.showToast(`⚠ SCENE EMPTY: ${name.toUpperCase()}`, "Tap Save first", "#fbbf24");
+        hud.setStatus(`Empty scene ${name}. Tap Save first.`, "warn");
+        ack("error", `Empty scene: ${name}`);
+      } else {
+        void launch(next, true);
+        tvBroadcaster.showToast(`🎛 SCENE QUEUED: ${name.toUpperCase()}`, "Landing on next bar", "#00e5ff");
+        ack("ok", `Queued scene ${name}`, { scene: name });
       }
       break;
     }
     case "save-scene": {
-      const name = typeof command.value === "string" ? command.value.trim().toLowerCase() : "drop";
-      if (name) {
-        state = saveScene(state, name);
-        syncHistoryHud();
-        tvBroadcaster.showToast(`💾 SAVED SCENE: ${name.toUpperCase()}`, "Instant recall from Phone or TV", "#fbbf24");
-        hud.setStatus(`Saved scene ${name}`);
-      }
+      const name = typeof command.value === "string" && command.value.trim()
+        ? command.value.trim().toLowerCase()
+        : "drop";
+      state = saveScene(state, name);
+      syncHistoryHud();
+      tvBroadcaster.showToast(`💾 SAVED SCENE: ${name.toUpperCase()}`, "Instant recall from Phone or TV", "#fbbf24");
+      hud.setStatus(`Saved scene ${name}`);
+      tvBroadcaster.broadcastRemoteState();
+      ack("ok", `Saved scene ${name}`, { scene: name });
       break;
     }
     case "goto-section": {
       const target = typeof command.value === "string" ? command.value.trim() : "";
-      if (target) {
-        void switchToSection(target);
+      if (!target) {
+        ack("error", "Section target required");
+        break;
       }
+      void switchToSection(target)
+        .then((ok) => {
+          ack(ok ? "ok" : "error", ok ? `Switched to section "${target}"` : `Could not switch to "${target}"`);
+        })
+        .catch((err) => {
+          ack("error", err instanceof Error ? err.message : String(err));
+        });
       break;
     }
     case "new-section": {
-      const name = typeof command.value === "string" && command.value.trim() ? command.value.trim() : undefined;
-      void executeSectionAction({ action: "section", op: "new", ...(name ? { name } : {}) });
+      const payload = asRecord(command.value);
+      const name =
+        typeof command.value === "string" && command.value.trim()
+          ? command.value.trim()
+          : typeof payload?.name === "string" && payload.name.trim()
+          ? payload.name.trim()
+          : undefined;
+      void executeSectionAction({ action: "section", op: "new", ...(name ? { name } : {}) })
+        .then((ok) => {
+          ack(ok ? "ok" : "error", ok ? "Created new section" : "Failed to create section");
+        })
+        .catch((err) => {
+          ack("error", err instanceof Error ? err.message : String(err));
+        });
       break;
     }
-    default:
+    case "rename-section": {
+      const payload = asRecord(command.value);
+      const id = typeof payload?.id === "string" && payload.id.trim() ? payload.id.trim() : undefined;
+      const name =
+        typeof payload?.name === "string"
+          ? payload.name.trim()
+          : typeof command.value === "string"
+          ? command.value.trim()
+          : "";
+      if (!name) {
+        ack("error", "Section name required");
+        break;
+      }
+      if (id) {
+        const res = renameSection(sectionsStore, id, name);
+        if (!res.section) {
+          ack("error", `Section not found: ${id}`);
+          break;
+        }
+        sectionsStore = res.store;
+        syncSectionsUiAndRemote();
+        hud.setStatus(`Renamed section to "${res.section.name}"`);
+        tvBroadcaster.showToast("✎ RENAMED SECTION", res.section.name, "#a78bfa");
+        ack("ok", `Renamed section to "${res.section.name}"`, { id: res.section.id, name: res.section.name });
+      } else {
+        void executeSectionAction({ action: "section", op: "rename", name })
+          .then((ok) => {
+            ack(ok ? "ok" : "error", ok ? `Renamed section to "${name}"` : "Could not rename section");
+          })
+          .catch((err) => {
+            ack("error", err instanceof Error ? err.message : String(err));
+          });
+      }
       break;
+    }
+    case "delete-section": {
+      const payload = asRecord(command.value);
+      const id =
+        typeof payload?.id === "string" && payload.id.trim()
+          ? payload.id.trim()
+          : typeof command.value === "string" && command.value.trim()
+          ? command.value.trim()
+          : undefined;
+      void executeSectionAction({ action: "section", op: "delete", ...(id ? { name: id } : {}) })
+        .then((ok) => {
+          ack(ok ? "ok" : "error", ok ? "Deleted section" : "Section not found");
+        })
+        .catch((err) => {
+          ack("error", err instanceof Error ? err.message : String(err));
+        });
+      break;
+    }
+    case "next-section": {
+      if (sectionsStore.sections.length === 0) {
+        ack("error", "No saved sections");
+        break;
+      }
+      const curIdx = sectionsStore.sections.findIndex((s) => s.id === sectionsStore.activeSectionId);
+      const nextIdx = curIdx >= 0 ? (curIdx + 1) % sectionsStore.sections.length : 0;
+      const target = sectionsStore.sections[nextIdx]!;
+      void switchToSection(target.id)
+        .then((ok) => {
+          ack(ok ? "ok" : "error", ok ? `Section: ${target.name}` : `Could not switch to ${target.name}`, {
+            sectionId: target.id,
+            sectionName: target.name,
+          });
+        })
+        .catch((err) => {
+          ack("error", err instanceof Error ? err.message : String(err));
+        });
+      break;
+    }
+    case "prev-section": {
+      if (sectionsStore.sections.length === 0) {
+        ack("error", "No saved sections");
+        break;
+      }
+      const curIdx = sectionsStore.sections.findIndex((s) => s.id === sectionsStore.activeSectionId);
+      const prevIdx =
+        curIdx >= 0
+          ? (curIdx - 1 + sectionsStore.sections.length) % sectionsStore.sections.length
+          : sectionsStore.sections.length - 1;
+      const target = sectionsStore.sections[prevIdx]!;
+      void switchToSection(target.id)
+        .then((ok) => {
+          ack(ok ? "ok" : "error", ok ? `Section: ${target.name}` : `Could not switch to ${target.name}`, {
+            sectionId: target.id,
+            sectionName: target.name,
+          });
+        })
+        .catch((err) => {
+          ack("error", err instanceof Error ? err.message : String(err));
+        });
+      break;
+    }
+    case "toggle-play-all": {
+      const res = performTogglePlayAll();
+      ack("ok", res.message, { playAll: res.playAll });
+      break;
+    }
+    case "update-settings": {
+      const payload = asRecord(command.value);
+      if (!payload) {
+        ack("error", "Invalid settings payload");
+        break;
+      }
+      const nextProvider =
+        payload.provider === "subscription" || payload.provider === "gemini"
+          ? payload.provider
+          : settings.provider;
+      const nextAutoDuck =
+        typeof payload.autoDuck === "boolean" ? payload.autoDuck : settings.autoDuck;
+      const nextSensitivity =
+        typeof payload.sensitivity === "number" && Number.isFinite(payload.sensitivity)
+          ? Math.min(1, Math.max(0.01, payload.sensitivity))
+          : settings.sensitivity;
+      // Preserve apiKey, model, sessionCap — never leak or overwrite apiKey from remote.
+      settings = {
+        ...settings,
+        provider: nextProvider,
+        autoDuck: nextAutoDuck,
+        sensitivity: nextSensitivity,
+      };
+      saveSettings(settings);
+      client.setConfig({
+        apiKey: settings.provider === "gemini" ? settings.apiKey : "",
+        model: settings.model,
+        sessionCap: settings.sessionCap,
+      });
+      voice.setSensitivity(settings.sensitivity);
+      refreshUsageHud();
+      tvBroadcaster.broadcastRemoteState();
+      hud.setStatus("Updated studio settings from remote.");
+      ack("ok", "Settings updated", {
+        settings: {
+          provider: settings.provider,
+          autoDuck: settings.autoDuck,
+          sensitivity: settings.sensitivity,
+        },
+      });
+      break;
+    }
+    default: {
+      ack("error", `Unknown remote command: ${command.cmd}`);
+      break;
+    }
   }
 }
 
@@ -658,6 +1580,46 @@ const tvBroadcaster = createTvBroadcaster({
   getAudioStream: () => audio.getBroadcastAudioStream(),
   getAudioMeter: () => audio.getMeterSnapshot(),
   getSectionsState: () => buildRemoteSectionsPayload(sectionsStore),
+  getExtraRemoteState: () => {
+    const q = stage.getQualityStats();
+    return {
+      strudelCode: state.strudelCode,
+      canUndo: state.undoStack.length > 0,
+      canRedo: state.redoStack.length > 0,
+      masterVolume: audio.getMasterVolume(),
+      backend: aiBackend,
+      agyAvailable: agyCli.available,
+      agyQuotaPct: agyCli.quotaPct,
+      aiMode,
+      visualQualityMode: q.mode,
+      activeVisualTier: q.activeTier,
+      fps: Math.round(q.fps),
+      activeDrumKit: getActiveDrumKitId(),
+      favorites: favorites.map((f) => ({
+        id: f.id,
+        label: f.label,
+        genre: f.genre,
+        bpm: f.bpm,
+      })),
+      savedSections: sectionsStore.sections.map((s) => ({ id: s.id, name: s.name })),
+      activeSectionId: sectionsStore.activeSectionId,
+      queuedSectionId: sectionsStore.queuedSectionId,
+      playAll: sectionsStore.playAll,
+      playAllBars: sectionsStore.playAllBars,
+      statusMessage: lastStatusMessage,
+      statusLevel: lastStatusLevel,
+      recentEvents: studioRecentEvents.slice(-12),
+      aiBusy: busy,
+      singBusy,
+      lyrics: state.lyrics ?? [],
+      tvStreaming: tvBroadcasterReady ? tvBroadcaster.isStreaming() : false,
+      settings: {
+        provider: settings.provider,
+        autoDuck: settings.autoDuck,
+        sensitivity: settings.sensitivity,
+      },
+    };
+  },
   onConnected: () => {
     if (!audio.isPlaying()) {
       audio.playStudioChime();
@@ -671,16 +1633,13 @@ const tvBroadcaster = createTvBroadcaster({
   onRemoteCommand: handleRemoteCommand,
   onStatus: (msg) => hud.setStatus(msg),
   onPhoneListenerChange: (count) => {
-    const muted = count > 0;
-    audio.setLocalOutputMuted(muted);
-    hud.setPhoneMuteState(muted);
-    tvBroadcaster.setPcMuted(muted);
-    tvBroadcaster.broadcastRemoteState();
+    setPcMutedSynced(count > 0);
   },
   onBroadcastStateChange: (live) => {
     stage.setBroadcastActive(live || tvManuallyStarted);
   },
 });
+tvBroadcasterReady = true;
 audio.onBroadcastAudioStreamChange((nextStream) => {
   tvBroadcaster.replaceAudioStream(nextStream);
 });
@@ -1182,6 +2141,7 @@ async function handleClip(clip: RecordedClip): Promise<void> {
     return;
   }
   busy = true;
+  tvBroadcaster.broadcastRemoteState();
   try {
     const playback = transportVersion;
     const response = await client.sendAudioClip(clip, state);
@@ -1198,6 +2158,7 @@ async function handleClip(clip: RecordedClip): Promise<void> {
     });
   } finally {
     busy = false;
+    tvBroadcaster.broadcastRemoteState();
     drainCommandQueue();
   }
 }
@@ -1282,17 +2243,28 @@ function shouldTryActionPath(text: string): boolean {
   return SING_INTENT_HINT_RE.test(text) || SECTION_INTENT_HINT_RE.test(text);
 }
 
+interface SingExecutionResult {
+  ok: boolean;
+  message: string;
+  data?: Record<string, unknown>;
+}
+
 async function executeSingAction(
   act: SingAction,
-  playback: number
-): Promise<boolean> {
+  playback: number,
+  onProgress?: (message: string) => void
+): Promise<SingExecutionResult> {
   const parsed = parseSingAction(act);
   if (!parsed) {
-    hud.setStatus("Singing request had empty lyrics.", "warn");
-    return false;
+    const msg = "Singing request had empty lyrics.";
+    hud.setStatus(msg, "warn");
+    return { ok: false, message: msg };
   }
 
+  singBusy = true;
+  tvBroadcaster.broadcastRemoteState();
   hud.setStatus("singing…");
+  onProgress?.(`Rendering "${parsed.lyrics}" (${parsed.voice})...`);
   tvBroadcaster.showToast(
     "🎤 SINGING…",
     `"${parsed.lyrics}" (${parsed.voice})`,
@@ -1320,6 +2292,7 @@ async function executeSingAction(
       if (pendingStatus && !shownRestarting) {
         shownRestarting = true;
         hud.setStatus(pendingStatus, "warn");
+        onProgress?.(pendingStatus);
         tvBroadcaster.showToast(
           "🎤 SINGER RESTARTING…",
           "Recovering local singing engine…",
@@ -1368,7 +2341,7 @@ async function executeSingAction(
       cached?: boolean;
     };
 
-    if (playback !== transportVersion) return false;
+    if (playback !== transportVersion) return { ok: false, message: "Singing cancelled" };
 
     if (
       !res.ok ||
@@ -1391,12 +2364,13 @@ async function executeSingAction(
         source: "system",
         transcript: errMsg,
       });
-      return false;
+      return { ok: false, message: errMsg };
     }
 
+    onProgress?.("Loading synthesized vocal into Studio...");
     await audio.init();
     await audio.loadSampleUrls([data.manifestUrl], true);
-    if (playback !== transportVersion) return false;
+    if (playback !== transportVersion) return { ok: false, message: "Singing cancelled" };
 
     const bars = typeof data.bars === "number" ? data.bars : score.bars;
     const pattern = buildSungTrackPattern(data.index, bars);
@@ -1437,10 +2411,20 @@ async function executeSingAction(
         "#f472b6"
       );
       tvBroadcaster.broadcastRemoteState({ lastVocal: data.sampleToken });
+      return {
+        ok: true,
+        message: formatted.statusMsg,
+        data: {
+          sampleToken: data.sampleToken,
+          bars,
+          voice: score.voice,
+          lyrics: score.lyrics,
+        },
+      };
     }
-    return ok;
+    return { ok: false, message: "Failed to apply synthesized vocal layer" };
   } catch (err) {
-    if (playback !== transportVersion) return false;
+    if (playback !== transportVersion) return { ok: false, message: "Singing cancelled" };
     const errMsg = formatSingErrorForHud({
       error: err instanceof Error ? err.message : String(err),
       networkError: true,
@@ -1452,9 +2436,11 @@ async function executeSingAction(
       source: "system",
       transcript: errMsg,
     });
-    return false;
+    return { ok: false, message: errMsg };
   } finally {
     window.clearInterval(healthPollTimer);
+    singBusy = false;
+    tvBroadcaster.broadcastRemoteState();
   }
 }
 
@@ -1508,6 +2494,7 @@ async function processCommand(
   event: "voice.prompt" | "text.prompt"
 ): Promise<void> {
   busy = true;
+  tvBroadcaster.broadcastRemoteState();
   const payGemini = isUsingPaidGemini();
   const preferAgy = !payGemini && aiBackend === "antigravity";
 
@@ -1709,6 +2696,7 @@ async function processCommand(
     });
   } finally {
     busy = false;
+    tvBroadcaster.broadcastRemoteState();
     drainCommandQueue();
   }
 }
@@ -1855,13 +2843,17 @@ const voice = createVoiceCapture({
 });
 voice.setSensitivity(settings.sensitivity);
 
-async function historyEdit(direction: "undo" | "redo") {
+async function historyEdit(direction: "undo" | "redo"): Promise<boolean> {
   const target = travelHistory(state, direction);
-  if (target === state) return hud.setStatus("Nothing to " + direction, "warn");
+  if (target === state) {
+    hud.setStatus("Nothing to " + direction, "warn");
+    return false;
+  }
   const ok = await applyResponse({ transcript: direction, intent: { action: direction }, strudelCode: target.strudelCode },
     "audio.swap", "local", target);
   if (ok) syncRigToCustomCode(state);
   tvBroadcaster.showToast(direction.toUpperCase(), target.genre, "#fbbf24");
+  return ok;
 }
 const handleUndo = () => historyEdit("undo");
 const handleRedo = () => historyEdit("redo");
@@ -1924,6 +2916,7 @@ function handleSaveFavorite(): void {
   favorites = [fav, ...favorites.filter((f) => f.label !== fav.label)].slice(0, 8);
   saveFavorites(favorites);
   hud.renderFavorites(favorites);
+  tvBroadcaster.broadcastRemoteState();
   tvBroadcaster.showToast("★ SAVED FAVORITE", `${fav.label} (${state.key})`, "#fbbf24");
   hud.setStatus(`Saved "${fav.label}" to Favorites!`);
 }
@@ -2327,19 +3320,7 @@ hud.mount(hudRoot, settings, {
     });
   },
   onToggleTvBroadcast: () => {
-    if (tvManuallyStarted) {
-      tvBroadcaster.stop(); // closes TV peer only; signaling (SSE) stays alive
-      tvManuallyStarted = false;
-      hud.setTvBroadcastState(false);
-      stage.setBroadcastActive(false);
-    } else {
-      void audio.init().then(() => {
-        tvBroadcaster.start(); // idempotent — signaling already running
-        tvManuallyStarted = true;
-        hud.setTvBroadcastState(true);
-        stage.setBroadcastActive(true);
-      });
-    }
+    void performToggleTvBroadcast();
   },
   onSetTvOverlayMode: (mode) => {
     tvBroadcaster.setOverlayMode(mode);
@@ -2363,48 +3344,13 @@ hud.mount(hudRoot, settings, {
   onExportMidi: handleExportMidi,
   onExportProject: handleExportProject,
   onToggleBackend: () => {
-    if (aiBackend === "claude") {
-      if (!agyCli.available) {
-        hud.setStatus("Antigravity CLI not installed — cannot switch backend", "warn");
-        return;
-      }
-      aiBackend = "antigravity";
-      saveBackend(aiBackend);
-      hud.setBackendState(aiBackend, agyCli);
-hud.setAiModeState(aiMode);
-      hud.setStatus(`Switched to Antigravity (gemini-helium-medium, $0 quota cost)`);
-    } else {
-      aiBackend = "claude";
-      saveBackend(aiBackend);
-      hud.setBackendState(aiBackend, agyCli);
-hud.setAiModeState(aiMode);
-      hud.setStatus(
-        claudeCliAvailable
-          ? "Switched to Claude Code ($0 API cost)"
-          : "Switched to Claude Code (not detected yet)"
-      );
-    }
-    refreshUsageHud();
+    performToggleBackend();
   },
   onToggleAiMode: () => {
-    aiMode = aiMode === "creative" ? "literal" : "creative";
-    saveAiMode(aiMode);
-    hud.setAiModeState(aiMode);
-    hud.setStatus(
-      aiMode === "literal"
-        ? "AI Mode: Literal — changes only what you ask, keeps existing layers untouched."
-        : "AI Mode: Creative — full producer & 3D world mode."
-    );
+    performToggleAiMode();
   },
   onCycleVisualQuality: () => {
-    const current = stage.getQualityStats().mode;
-    const next = cycleVisualQualityMode(current);
-    stage.setQualityMode(next);
-    const stats = stage.getQualityStats();
-    hud.setVisualQualityState(stats.mode, stats.activeTier, stats.fps);
-    hud.setStatus(
-      `3D Graphics Quality set to ${stats.mode.toUpperCase()} (active: ${stats.activeTier})`
-    );
+    performCycleVisualQuality();
   },
   onSelectSection: (id) => {
     void switchToSection(id);
@@ -2423,14 +3369,7 @@ hud.setAiModeState(aiMode);
     void executeSectionAction({ action: "section", op: "delete", name: id });
   },
   onTogglePlayAll: () => {
-    sectionsStore = togglePlayAll(sectionsStore);
-    playAllSectionStartBar = audio.getMeterSnapshot().currentBar;
-    syncSectionsUiAndRemote();
-    hud.setStatus(
-      sectionsStore.playAll
-        ? `Play All ON — cycling ${sectionsStore.sections.length} sections (${sectionsStore.playAllBars} bars each)`
-        : "Play All OFF — looping active section"
-    );
+    performTogglePlayAll();
   },
   onToggleCouchMode: () => {
     if (!isUsingPaidGemini() && speechSupported) {
@@ -2542,6 +3481,7 @@ hud.setAiModeState(aiMode);
     });
     voice.setSensitivity(next.sensitivity);
     refreshUsageHud();
+    tvBroadcaster.broadcastRemoteState();
     hud.setStatus(
       isUsingPaidGemini()
         ? `Saved! Gemini API connected to ${next.model} (cap: ${next.sessionCap} req).`
@@ -2632,8 +3572,9 @@ void checkClaudeCli().then((health) => {
 void checkAntigravityCli().then((health) => {
   agyCli = health;
   hud.setBackendState(aiBackend, agyCli);
-hud.setAiModeState(aiMode);
+  hud.setAiModeState(aiMode);
   refreshUsageHud();
+  tvBroadcaster.broadcastRemoteState();
   if (health.available && !isUsingPaidGemini() && aiBackend === "antigravity") {
     const quota = health.quotaPct != null ? ` · ${health.quotaPct}% quota left` : "";
     hud.setStatus(
@@ -2662,6 +3603,15 @@ let lastGfxCheckMs = 0;
 function meterLoop(nowMs = performance.now()): void {
   const snap = audio.getMeterSnapshot();
   stage.setAudioMeter(snap);
+  tvBroadcaster.broadcastTelemetry({
+    beatIndex: snap.beatIndex,
+    isPlaying: snap.isPlaying,
+    rms: snap.energy,
+    bass: snap.low,
+    mid: snap.mid,
+    high: snap.high,
+    bpm: snap.bpm,
+  });
   if (nowMs - lastGfxCheckMs > 500) {
     lastGfxCheckMs = nowMs;
     const q = stage.getQualityStats();
