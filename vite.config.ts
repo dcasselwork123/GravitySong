@@ -7,6 +7,7 @@ import { basename, dirname, extname, isAbsolute, normalize, relative, resolve } 
 import { defineConfig, type Plugin } from "vite";
 import { validateSingRequest } from "./src/composer/singScore";
 import { DEFAULT_CLAUDE_EFFORT, DEFAULT_CLAUDE_MODEL, resolveClaudeConfig, type ClaudeEffortLevel } from "./src/gemini/claudeConfig";
+import { createRelayServer, type RelayRole, type SseWriter } from "./src/remote/relayServer";
 import {
   classifySingFailure,
   computeRenderTimeoutMs,
@@ -74,11 +75,6 @@ function runChildProcess(
   });
 }
 
-interface SseClient {
-  role: "studio" | "tv" | "remote";
-  res: ServerResponse;
-}
-
 function findBrowserExecutable(): string | null {
   const candidates = [
     "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
@@ -99,15 +95,7 @@ function findBrowserExecutable(): string | null {
  * to http://localhost:5173/?autobeam=1 so the RTX 5070 studio boots hands-free!
  */
 function tvSignalingPlugin(): Plugin {
-  const clients = new Set<SseClient>();
   let lastAutoLaunchMs = 0;
-
-  function hasRole(role: "studio" | "tv" | "remote"): boolean {
-    for (const c of clients) {
-      if (c.role === role) return true;
-    }
-    return false;
-  }
 
   function safeWrite(res: ServerResponse, chunk: string): boolean {
     if (res.writableEnded || res.destroyed) return false;
@@ -119,19 +107,8 @@ function tvSignalingPlugin(): Plugin {
     }
   }
 
-  function broadcastTo(targetRole: "studio" | "tv" | "remote", payload: unknown): void {
-    const line = `data: ${JSON.stringify(payload)}\n\n`;
-    for (const c of clients) {
-      if (c.role === targetRole) {
-        if (!safeWrite(c.res, line)) {
-          clients.delete(c);
-        }
-      }
-    }
-  }
-
   function maybeAutoWakeStudio(): boolean {
-    if (hasRole("studio")) return false;
+    if (relay.getStatus().studioOnline) return false;
     const now = Date.now();
     if (now - lastAutoLaunchMs < 15_000) return true;
     const browser = findBrowserExecutable();
@@ -155,14 +132,38 @@ function tvSignalingPlugin(): Plugin {
     }
   }
 
+  const relay = createRelayServer({
+    onAutoWakeStudio: maybeAutoWakeStudio,
+  });
+
   return {
     name: "tv-webrtc-signaling",
     configureServer(server) {
+      server.middlewares.use("/api/rtc/status", (req: IncomingMessage, res: ServerResponse) => {
+        res.setHeader("Access-Control-Allow-Origin", "*");
+        if (req.method === "OPTIONS") {
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+        if (req.method && req.method !== "GET") {
+          res.writeHead(405);
+          res.end();
+          return;
+        }
+        res.writeHead(200, {
+          "Content-Type": "application/json",
+          "Cache-Control": "no-store",
+        });
+        res.end(JSON.stringify(relay.getStatus()));
+      });
+
       server.middlewares.use("/api/rtc/events", (req: IncomingMessage, res: ServerResponse) => {
         const url = new URL(req.url ?? "", "http://localhost");
         const rawRole = url.searchParams.get("role");
-        const role: "studio" | "tv" | "remote" =
+        const role: RelayRole =
           rawRole === "tv" ? "tv" : rawRole === "remote" ? "remote" : "studio";
+        const clientId = url.searchParams.get("clientId") ?? undefined;
 
         res.writeHead(200, {
           "Content-Type": "text/event-stream",
@@ -170,70 +171,31 @@ function tvSignalingPlugin(): Plugin {
           Connection: "keep-alive",
           "Access-Control-Allow-Origin": "*",
         });
-        safeWrite(res, `data: ${JSON.stringify({ type: "connected", role })}\n\n`);
 
-        const client: SseClient = { role, res };
-        // Evict any stale duplicate client of studio/tv so two studio tabs
-        // can NEVER race WebRTC offers against the Samsung TV.
-        // Multiple phone remotes are allowed simultaneously.
-        if (role !== "remote") {
-          for (const existing of clients) {
-            if (existing.role === role) {
-              try {
-                existing.res.end();
-              } catch {
-                // ignore
-              }
-              clients.delete(existing);
+        const writer: SseWriter = {
+          write(chunk: string): boolean {
+            return safeWrite(res, chunk);
+          },
+          end(): void {
+            try {
+              res.end();
+            } catch {
+              // ignore
             }
-          }
-        }
-        clients.add(client);
+          },
+        };
 
-        if (role === "tv") {
-          if (hasRole("studio")) {
-            safeWrite(
-              res,
-              `data: ${JSON.stringify({
-                type: "progress",
-                percent: 45,
-                message: "Studio Host online — locking 720p30 HD stream...",
-              })}\n\n`
-            );
-          } else {
-            const woke = maybeAutoWakeStudio();
-            safeWrite(
-              res,
-              `data: ${JSON.stringify({
-                type: "progress",
-                percent: 32,
-                message: woke
-                  ? "Waking GPU Studio automatically..."
-                  : "Waiting for Studio Host (http://localhost:5173)...",
-              })}\n\n`
-            );
-          }
-        } else if (role === "remote") {
-          broadcastTo("studio", { type: "remote-joined" });
-        }
-
-        if (role === "tv" || role === "studio") {
-          broadcastTo(role === "tv" ? "studio" : "tv", { type: "peer-joined", role });
-        }
+        const client = relay.connectClient(role, writer, clientId);
 
         const keepAlive = setInterval(() => {
-          if (!safeWrite(res, ": ping\n\n")) {
+          if (!relay.pingClient(client)) {
             clearInterval(keepAlive);
-            clients.delete(client);
           }
         }, 15_000);
 
         req.on("close", () => {
           clearInterval(keepAlive);
-          const wasPresent = clients.delete(client);
-          if (wasPresent && (role === "tv" || role === "studio") && !hasRole(role)) {
-            broadcastTo(role === "tv" ? "studio" : "tv", { type: "peer-left", role });
-          }
+          relay.disconnectClient(client);
         });
       });
 
@@ -256,17 +218,17 @@ function tvSignalingPlugin(): Plugin {
         });
         req.on("end", () => {
           try {
-            const msg = JSON.parse(raw) as {
-              to?: "studio" | "tv" | "remote";
-              [k: string]: unknown;
-            };
-            if (msg.to === "studio" || msg.to === "tv" || msg.to === "remote") {
-              broadcastTo(msg.to, msg);
+            const parsed: unknown = JSON.parse(raw);
+            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+              res.writeHead(400, { "Content-Type": "application/json" });
+              res.end('{"ok":false}');
+              return;
             }
+            const result = relay.handleSend(parsed as Record<string, unknown>);
             res.writeHead(200, { "Content-Type": "application/json" });
-            res.end('{"ok":true}');
+            res.end(JSON.stringify(result));
           } catch {
-            res.writeHead(400);
+            res.writeHead(400, { "Content-Type": "application/json" });
             res.end('{"ok":false}');
           }
         });
