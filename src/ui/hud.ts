@@ -1,5 +1,6 @@
 import type { RecordedInstrument } from "../composer/recordedTracks";
 import type { AiMode } from "../state/aiMode";
+import type { SectionsStoreState } from "../state/sections";
 import type { TvOverlayMode } from "../stream/tvBroadcaster";
 import type { SessionState, StreamEvent, UsageStats } from "../types/session";
 import {
@@ -44,6 +45,11 @@ export interface HudCallbacks {
   onToggleBackend: () => void;
   onToggleAiMode: () => void;
   onCycleVisualQuality: () => void;
+  onSelectSection: (id: string) => void;
+  onCreateSection: () => void;
+  onRenameSection: (id: string, newName: string) => void;
+  onDeleteSection: (id: string) => void;
+  onTogglePlayAll: () => void;
   onSaveSettings: (settings: {
     apiKey: string;
     model: string;
@@ -69,6 +75,7 @@ export interface HudController {
   ): void;
   renderSession(state: SessionState): void;
   renderFavorites(favorites: SavedFavorite[]): void;
+  renderSections(store: SectionsStoreState): void;
   setHistoryState(canUndo: boolean, canRedo: boolean): void;
   setTvOverlayMode(mode: TvOverlayMode): void;
   setTvBroadcastState(live: boolean): void;
@@ -179,10 +186,15 @@ export function createHudController(): HudController {
   let takePickerTitleEl: HTMLElement | null = null;
   let selectedInstrument: RecordedInstrument = "synth";
   let favContainerEl: HTMLElement | null = null;
+  let sectionsListEl: HTMLElement | null = null;
+  let playAllBtnEl: HTMLButtonElement | null = null;
   let beatDotEls: HTMLElement[] = [];
   let phoneMuteBannerEl: HTMLElement | null = null;
   let rootRef: HTMLElement | null = null;
   let onLoadFavoriteCb: ((id: string) => void) | null = null;
+  let onSelectSectionCb: ((id: string) => void) | null = null;
+  let onRenameSectionCb: ((id: string, newName: string) => void) | null = null;
+  let onDeleteSectionCb: ((id: string) => void) | null = null;
 
   function applyViewMode(): void {
     if (!mainEl || !streamPanelEl || !codePanelEl) return;
@@ -338,6 +350,12 @@ export function createHudController(): HudController {
         </div>
 
         <div class="hud-dock hud-interactive">
+          <div class="sections-bar" id="hud-sections-bar">
+            <span class="sections-label">SECTIONS</span>
+            <div class="sections-list" id="hud-sections-list"></div>
+            <button class="section-action-btn" id="btn-new-section" title="Start a new section (copies current groove)">+ New section</button>
+            <button class="section-action-btn btn-play-all" id="btn-play-all" title="Chain all saved sections in order (8 bars each)" disabled>Play All (8b)</button>
+          </div>
           <div class="quick-vibes" id="hud-vibes">
             <button class="vibe-chip" data-vibe="disco">Disco 122</button>
             <button class="vibe-chip" data-vibe="liquid dnb">Liquid DnB 172</button>
@@ -399,10 +417,18 @@ export function createHudController(): HudController {
       takePickerEl = root.querySelector("#take-picker");
       takePickerTitleEl = root.querySelector("#take-picker-title");
       favContainerEl = root.querySelector("#hud-favorites");
+      sectionsListEl = root.querySelector("#hud-sections-list");
+      playAllBtnEl = root.querySelector("#btn-play-all");
       beatDotEls = Array.from(root.querySelectorAll<HTMLElement>(".beat-dot"));
       phoneMuteBannerEl = root.querySelector("#hud-phone-mute");
       rootRef = root;
       onLoadFavoriteCb = callbacks.onLoadFavorite;
+      onSelectSectionCb = callbacks.onSelectSection;
+      onRenameSectionCb = callbacks.onRenameSection;
+      onDeleteSectionCb = callbacks.onDeleteSection;
+
+      root.querySelector("#btn-new-section")?.addEventListener("click", () => callbacks.onCreateSection());
+      playAllBtnEl?.addEventListener("click", () => callbacks.onTogglePlayAll());
 
       // View switcher
       root.querySelectorAll<HTMLButtonElement>(".btn-tab[data-view]").forEach((btn) => {
@@ -587,6 +613,83 @@ export function createHudController(): HudController {
         btn.addEventListener("click", () => {
           const id = btn.dataset.favId;
           if (id) onLoadFavoriteCb?.(id);
+        });
+      });
+    },
+
+    renderSections(store) {
+      if (playAllBtnEl) {
+        playAllBtnEl.disabled = store.sections.length < 2;
+        playAllBtnEl.classList.toggle("active", store.playAll && store.sections.length >= 2);
+        playAllBtnEl.textContent = store.playAll
+          ? `■ Play All (${store.playAllBars}b)`
+          : `▶ Play All (${store.playAllBars}b)`;
+      }
+      if (!sectionsListEl) return;
+      if (store.sections.length === 0) {
+        sectionsListEl.innerHTML = `<span class="sections-empty">No saved sections yet — jam or say "that's the chorus"</span>`;
+        return;
+      }
+      sectionsListEl.innerHTML = store.sections
+        .map((sec) => {
+          const isActive = sec.id === store.activeSectionId;
+          const isQueued = sec.id === store.queuedSectionId;
+          const cls = [
+            "section-pill",
+            isActive ? "active" : "",
+            isQueued ? "queued" : "",
+          ]
+            .filter(Boolean)
+            .join(" ");
+          const title = isQueued
+            ? `${sec.name} — queued for next bar`
+            : `${sec.name} (${sec.snapshot.bpm} BPM) — click to switch, double-click to rename`;
+          return `
+            <div class="${cls}" data-sec-id="${escapeHtml(sec.id)}" title="${escapeHtml(title)}">
+              <button type="button" class="section-pill-main" data-sec-select="${escapeHtml(sec.id)}">
+                ${isQueued ? '<span class="section-queued-dot" aria-hidden="true"></span>' : ""}
+                <span>${escapeHtml(sec.name)}</span>
+              </button>
+              <span class="section-pill-tools">
+                <button type="button" class="section-tool-btn" data-sec-rename="${escapeHtml(sec.id)}" data-sec-name="${escapeHtml(sec.name)}" title="Rename section">✎</button>
+                <button type="button" class="section-tool-btn danger" data-sec-delete="${escapeHtml(sec.id)}" title="Delete section">×</button>
+              </span>
+            </div>
+          `;
+        })
+        .join("");
+
+      sectionsListEl.querySelectorAll<HTMLButtonElement>("[data-sec-select]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const id = btn.dataset.secSelect;
+          if (id) onSelectSectionCb?.(id);
+        });
+        btn.addEventListener("dblclick", (e) => {
+          e.stopPropagation();
+          const id = btn.dataset.secSelect;
+          const sec = store.sections.find((s) => s.id === id);
+          if (!id || !sec) return;
+          const next = window.prompt("Rename section:", sec.name);
+          if (next && next.trim()) onRenameSectionCb?.(id, next.trim());
+        });
+      });
+
+      sectionsListEl.querySelectorAll<HTMLButtonElement>("[data-sec-rename]").forEach((btn) => {
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          const id = btn.dataset.secRename;
+          const currentName = btn.dataset.secName ?? "";
+          if (!id) return;
+          const next = window.prompt("Rename section:", currentName);
+          if (next && next.trim()) onRenameSectionCb?.(id, next.trim());
+        });
+      });
+
+      sectionsListEl.querySelectorAll<HTMLButtonElement>("[data-sec-delete]").forEach((btn) => {
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          const id = btn.dataset.secDelete;
+          if (id) onDeleteSectionCb?.(id);
         });
       });
     },

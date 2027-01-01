@@ -1,4 +1,5 @@
 import type { AudioMeterSnapshot } from "../audio/engine";
+import type { RemoteSectionsPayload } from "../state/sections";
 import type { SessionState, StreamEvent } from "../types/session";
 
 export type TvOverlayMode = "stream" | "code" | "cinema";
@@ -77,6 +78,7 @@ export function createTvBroadcaster(opts: {
   ensureAudioReady: () => Promise<void>;
   getAudioStream: () => MediaStream | null;
   getAudioMeter?: () => AudioMeterSnapshot;
+  getSectionsState?: () => RemoteSectionsPayload;
   onConnected?: () => void;
   onRemoteCommand?: (command: RemoteCommand) => void;
   onStatus?: (status: string) => void;
@@ -161,6 +163,7 @@ export function createTvBroadcaster(opts: {
         acc += sec.bars;
       }
     }
+    const sectionsPayload = opts.getSectionsState?.();
     void postSignal("remote", {
       type: "studio-state",
       songTitle: currentSession.songTitle,
@@ -177,6 +180,7 @@ export function createTvBroadcaster(opts: {
       stats: lastStatsSummary,
       transcript: currentSession.lastSummary,
       pcMuted,
+      ...(sectionsPayload ?? {}),
       ...extra,
     });
   }

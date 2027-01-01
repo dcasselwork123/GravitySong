@@ -287,6 +287,180 @@ body,
   flex-wrap: wrap;
 }
 
+/* Compact Beat Saber Neon Sections Bar */
+.sections-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  min-height: 28px;
+}
+
+.sections-label {
+  font-size: 9.5px;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--tok-num);
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.sections-list {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex: 1;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.sections-list::-webkit-scrollbar {
+  display: none;
+}
+
+.sections-empty {
+  font-size: 10.5px;
+  color: var(--text-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.section-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  border-radius: 999px;
+  background: rgba(14, 10, 28, 0.68);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  padding: 1px 4px 1px 2px;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease, background 0.15s ease;
+  flex-shrink: 0;
+}
+
+.section-pill:hover {
+  border-color: rgba(0, 212, 255, 0.55);
+}
+
+.section-pill.active {
+  border-color: #00d4ff;
+  background: linear-gradient(135deg, rgba(0, 212, 255, 0.22), rgba(255, 30, 86, 0.2));
+  box-shadow: 0 0 12px rgba(0, 212, 255, 0.35);
+}
+
+.section-pill.queued {
+  border-color: #fbbf24;
+  background: rgba(70, 48, 12, 0.62);
+  animation: sectionPulse 0.9s ease-in-out infinite;
+}
+
+@keyframes sectionPulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(251, 191, 36, 0.45); }
+  50% { box-shadow: 0 0 12px 2px rgba(251, 191, 36, 0.65); }
+}
+
+.section-pill-main {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--text-main);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 6px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+.section-queued-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #fbbf24;
+  box-shadow: 0 0 6px #fbbf24;
+}
+
+.section-pill-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  opacity: 0.35;
+  transition: opacity 0.14s ease;
+}
+
+.section-pill:hover .section-pill-tools,
+.section-pill.active .section-pill-tools {
+  opacity: 1;
+}
+
+.section-tool-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--text-dim);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  line-height: 1;
+  padding: 2px 3px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.section-tool-btn:hover {
+  color: var(--text-main);
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.section-tool-btn.danger:hover {
+  color: #fb7185;
+  background: rgba(251, 113, 133, 0.18);
+}
+
+.section-action-btn {
+  appearance: none;
+  border: 1px solid rgba(255, 30, 86, 0.45);
+  background: rgba(48, 12, 34, 0.55);
+  color: #fbcfe8;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 3px 8px;
+  border-radius: 999px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.section-action-btn:hover:not(:disabled) {
+  border-color: #ff1e56;
+  background: rgba(88, 16, 52, 0.78);
+  color: #fff;
+}
+
+.section-action-btn:disabled {
+  opacity: 0.38;
+  cursor: default;
+}
+
+.btn-play-all {
+  border-color: rgba(0, 212, 255, 0.42);
+  background: rgba(8, 30, 48, 0.55);
+  color: #bae6fd;
+}
+
+.btn-play-all.active {
+  border-color: #34d399;
+  background: rgba(16, 58, 42, 0.8);
+  color: #a7f3d0;
+  box-shadow: 0 0 10px rgba(52, 211, 153, 0.35);
+}
+
 .vibe-chip {
   font-size: 10.5px;
   padding: 3px 9px;

@@ -1,3 +1,4 @@
+import type { SavedSection } from "../state/sections";
 import type { SessionState, SongSection } from "../types/session";
 
 const PPQ = 480; // Ticks per quarter note (standard DAW resolution)
@@ -430,12 +431,19 @@ export function encodeStereoWav(
 }
 
 /** Builds a clean editable Strudel + Producer Arrangement file (.strudel.js). */
-export function exportSessionToStrudelFile(state: SessionState): string {
+export function exportSessionToStrudelFile(
+  state: SessionState,
+  savedSections?: SavedSection[]
+): string {
+  const hasSavedSections = Array.isArray(savedSections) && savedSections.length > 0;
   const sectionLine =
     state.sections.length > 0
       ? state.sections.map((s) => `${s.name} (${s.bars} bars)`).join(" -> ")
+      : hasSavedSections
+      ? savedSections.map((s) => s.name).join(" -> ")
       : "Continuous Loop";
-  return [
+
+  const lines: string[] = [
     `// ============================================================`,
     `// ${state.songTitle}`,
     `// Genre: ${state.genre} | Key: ${state.key} | BPM: ${state.bpm}`,
@@ -445,7 +453,26 @@ export function exportSessionToStrudelFile(state: SessionState): string {
     ``,
     state.strudelCode || "// (Empty pattern)",
     ``,
-  ].join("\n");
+  ];
+
+  if (hasSavedSections) {
+    lines.push(`// ============================================================`);
+    lines.push(`// SAVED SONG SECTIONS (${savedSections.length})`);
+    lines.push(`// ============================================================`);
+    for (const sec of savedSections) {
+      lines.push(``);
+      lines.push(
+        `// --- [SECTION: ${sec.name}] (${sec.snapshot.bpm} BPM | ${sec.snapshot.key} | ${sec.snapshot.genre}) ---`
+      );
+      const codeLines = (sec.snapshot.strudelCode || "(empty)").split("\n");
+      for (const cl of codeLines) {
+        lines.push(`// ${cl}`);
+      }
+    }
+    lines.push(``);
+  }
+
+  return lines.join("\n");
 }
 
 export function slugifyFilename(name: string): string {

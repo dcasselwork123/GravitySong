@@ -70,12 +70,37 @@ import {
   applyComposerActions,
   compileRigToStrudel,
   defaultRig,
+  extractSectionActions,
   extractSingActions,
   parseSingAction,
   tryLocalFastCommand,
+  type SectionAction,
   type SingAction,
   type StudioRig,
 } from "./composer/actions";
+import {
+  buildRemoteSectionsPayload,
+  captureSectionSnapshot,
+  cloneRig,
+  commitQueuedSection,
+  createNewSection,
+  deleteSection,
+  findSection,
+  getNextPlayAllSection,
+  gotoSection,
+  loadSectionsState,
+  parseSectionFastCommand,
+  renameSection,
+  resetSections,
+  saveSection,
+  saveSectionAndStartNext,
+  saveSectionsState,
+  setQueuedSection,
+  togglePlayAll,
+  updateActiveSection,
+  type SavedSection,
+  type SectionsStoreState,
+} from "./state/sections";
 import { buildSingScore } from "./composer/singScore";
 import {
   formatSingErrorForHud,
@@ -200,6 +225,9 @@ let favorites = loadFavorites();
 
 // Goal (a): StudioRig maintained alongside SessionState
 let currentRig: StudioRig = defaultRig();
+let sectionsStore: SectionsStoreState = loadSectionsState();
+let applyingSectionSwitch = false;
+let playAllSectionStartBar = 0;
 
 function syncRigToCustomCode(nextState: SessionState): void {
   const detected = extractMarkedRecordedTracks(nextState.strudelCode);
@@ -607,6 +635,18 @@ function handleRemoteCommand(command: RemoteCommand): void {
       }
       break;
     }
+    case "goto-section": {
+      const target = typeof command.value === "string" ? command.value.trim() : "";
+      if (target) {
+        void switchToSection(target);
+      }
+      break;
+    }
+    case "new-section": {
+      const name = typeof command.value === "string" && command.value.trim() ? command.value.trim() : undefined;
+      void executeSectionAction({ action: "section", op: "new", ...(name ? { name } : {}) });
+      break;
+    }
     default:
       break;
   }
@@ -617,6 +657,7 @@ const tvBroadcaster = createTvBroadcaster({
   ensureAudioReady: () => audio.init(),
   getAudioStream: () => audio.getBroadcastAudioStream(),
   getAudioMeter: () => audio.getMeterSnapshot(),
+  getSectionsState: () => buildRemoteSectionsPayload(sectionsStore),
   onConnected: () => {
     if (!audio.isPlaying()) {
       audio.playStudioChime();
@@ -779,7 +820,220 @@ async function applyResponse(
       }
     }
   }
+
+  // Auto-save edits into the currently active song section
+  if (
+    !applyingSectionSwitch &&
+    response.intent.action !== "compose.clear" &&
+    response.intent.action !== "system.noop" &&
+    (state.strudelCode.trim().length > 0 || sectionsStore.activeSectionId !== null)
+  ) {
+    sectionsStore = updateActiveSection(
+      sectionsStore,
+      captureSectionSnapshot(state, currentRig)
+    );
+    syncSectionsUiAndRemote();
+  }
+
   return true;
+}
+
+function syncSectionsUiAndRemote(): void {
+  saveSectionsState(sectionsStore);
+  hud.renderSections(sectionsStore);
+  tvBroadcaster.broadcastRemoteState();
+}
+
+async function applySectionSnapshotToStudio(
+  section: SavedSection,
+  scheduled: boolean
+): Promise<boolean> {
+  const prevRig = currentRig;
+  const restoredRig = cloneRig(section.snapshot.rig);
+  currentRig = restoredRig;
+  applyingSectionSwitch = true;
+  try {
+    const ok = await applyResponse(
+      {
+        transcript: `Section: ${section.name}`,
+        intent: {
+          action: "section.goto",
+          genre: section.snapshot.genre,
+          key: section.snapshot.key,
+          bpm: section.snapshot.bpm,
+          detail: section.name,
+        },
+        songTitle: section.snapshot.songTitle,
+        genre: section.snapshot.genre,
+        key: section.snapshot.key,
+        bpm: section.snapshot.bpm,
+        strudelCode: section.snapshot.strudelCode,
+        visualCode: section.snapshot.visualCode,
+        visuals: { ...section.snapshot.visuals },
+        sampleUrls: [...section.snapshot.sampleUrls],
+        lyrics: section.snapshot.lyrics ? [...section.snapshot.lyrics] : undefined,
+      },
+      "audio.swap",
+      "local",
+      undefined,
+      scheduled,
+      prevRig
+    );
+    if (ok) {
+      playAllSectionStartBar = audio.getMeterSnapshot().currentBar;
+    }
+    return ok;
+  } finally {
+    applyingSectionSwitch = false;
+  }
+}
+
+async function switchToSection(targetIdOrName: string): Promise<boolean> {
+  if (sectionsStore.activeSectionId && !applyingSectionSwitch) {
+    sectionsStore = updateActiveSection(
+      sectionsStore,
+      captureSectionSnapshot(state, currentRig)
+    );
+  }
+  const target = findSection(sectionsStore, targetIdOrName);
+  if (!target) {
+    hud.setStatus(`Section not found: "${targetIdOrName}"`, "warn");
+    return false;
+  }
+
+  if (!audio.isPlaying()) {
+    const res = gotoSection(sectionsStore, target.id);
+    sectionsStore = res.store;
+    syncSectionsUiAndRemote();
+    const ok = await applySectionSnapshotToStudio(target, false);
+    if (ok) {
+      tvBroadcaster.showToast(`🎛 SECTION: ${target.name.toUpperCase()}`, `${target.snapshot.bpm} BPM · ${target.snapshot.key}`, "#00d4ff");
+      hud.setStatus(`Switched to section "${target.name}"`);
+    }
+    return ok;
+  }
+
+  // Bar-quantized switch while playing (does not stop audio)
+  sectionsStore = setQueuedSection(sectionsStore, target.id);
+  syncSectionsUiAndRemote();
+  hud.setStatus(`Queued section "${target.name}" for next bar...`);
+  tvBroadcaster.showToast(`🎛 QUEUED: ${target.name.toUpperCase()}`, "Switching on next bar", "#fbbf24");
+
+  const queuedId = target.id;
+  const playback = transportVersion;
+  try {
+    if (target.snapshot.sampleUrls.length > 0) {
+      await audio.loadSampleUrls(target.snapshot.sampleUrls);
+    }
+    if (sectionsStore.queuedSectionId !== queuedId || playback !== transportVersion) {
+      return false;
+    }
+    await audio.scheduleScene(target.snapshot.strudelCode, target.snapshot.bpm, true, () => {
+      if (sectionsStore.queuedSectionId !== queuedId || playback !== transportVersion) return;
+      const committed = commitQueuedSection(sectionsStore);
+      sectionsStore = committed.store;
+      syncSectionsUiAndRemote();
+      void applySectionSnapshotToStudio(target, true).then((ok) => {
+        if (ok) {
+          tvBroadcaster.showToast(`🎛 SECTION: ${target.name.toUpperCase()}`, `${target.snapshot.bpm} BPM · ${target.snapshot.key}`, "#00d4ff");
+          hud.setStatus(`Live section: "${target.name}" (${target.snapshot.bpm} BPM)`);
+        }
+      });
+    });
+    return true;
+  } catch {
+    if (sectionsStore.queuedSectionId === queuedId) {
+      sectionsStore = setQueuedSection(sectionsStore, null);
+      syncSectionsUiAndRemote();
+    }
+    hud.setStatus(`Could not queue section "${target.name}" — kept current groove.`, "warn");
+    return false;
+  }
+}
+
+async function executeSectionAction(act: SectionAction): Promise<boolean> {
+  switch (act.op) {
+    case "save": {
+      const snap = captureSectionSnapshot(state, currentRig);
+      const { store, savedSection, nextSection } = saveSectionAndStartNext(
+        sectionsStore,
+        snap,
+        act.name
+      );
+      sectionsStore = store;
+      syncSectionsUiAndRemote();
+      const detail = `Saved "${savedSection.name}" → now editing "${nextSection.name}"`;
+      hud.setStatus(detail);
+      hud.pushEvent({
+        t: elapsedTimestamp(),
+        event: "system.info",
+        source: "local",
+        transcript: detail,
+      });
+      tvBroadcaster.showToast(
+        `💾 SAVED: ${savedSection.name.toUpperCase()}`,
+        `Now editing "${nextSection.name}" (copied groove)`,
+        "#34d399"
+      );
+      return true;
+    }
+    case "new": {
+      const snap = captureSectionSnapshot(state, currentRig);
+      const { store, section } = createNewSection(sectionsStore, snap, act.name);
+      sectionsStore = store;
+      syncSectionsUiAndRemote();
+      const detail = `Started new section "${section.name}" (copied groove)`;
+      hud.setStatus(detail);
+      hud.pushEvent({
+        t: elapsedTimestamp(),
+        event: "system.info",
+        source: "local",
+        transcript: detail,
+      });
+      tvBroadcaster.showToast(
+        `✨ NEW SECTION: ${section.name.toUpperCase()}`,
+        "Copied current groove — ready to edit",
+        "#00d4ff"
+      );
+      return true;
+    }
+    case "goto": {
+      if (!act.name) return false;
+      return switchToSection(act.name);
+    }
+    case "rename": {
+      if (!act.name) return false;
+      if (!sectionsStore.activeSectionId) {
+        const created = saveSection(sectionsStore, captureSectionSnapshot(state, currentRig), act.name);
+        sectionsStore = created.store;
+        syncSectionsUiAndRemote();
+        hud.setStatus(`Named section "${created.section.name}"`);
+        return true;
+      }
+      const renamed = renameSection(sectionsStore, null, act.name);
+      if (!renamed.section) return false;
+      sectionsStore = renamed.store;
+      syncSectionsUiAndRemote();
+      hud.setStatus(`Renamed section to "${renamed.section.name}"`);
+      tvBroadcaster.showToast(`✎ RENAMED SECTION`, renamed.section.name, "#a78bfa");
+      return true;
+    }
+    case "delete": {
+      const res = deleteSection(sectionsStore, act.name ?? null);
+      if (!res.deleted) {
+        hud.setStatus(
+          act.name ? `Section not found: "${act.name}"` : "No section to delete.",
+          "warn"
+        );
+        return false;
+      }
+      sectionsStore = res.store;
+      syncSectionsUiAndRemote();
+      hud.setStatus(`Deleted section "${res.deleted.name}"`);
+      tvBroadcaster.showToast(`🗑 DELETED SECTION`, res.deleted.name, "#fb7185");
+      return true;
+    }
+  }
 }
 
 let transportVersion = 0;
@@ -787,6 +1041,10 @@ function hush() {
   transportVersion++;
   audio.stop();
   state = { ...state, queuedScene: null };
+  if (sectionsStore.queuedSectionId) {
+    sectionsStore = setQueuedSection(sectionsStore, null);
+    syncSectionsUiAndRemote();
+  }
   midi.cancel();
   // Goal (c): clear queued commands on hush
   commandQueue = [];
@@ -908,7 +1166,17 @@ async function handleClip(clip: RecordedClip): Promise<void> {
   const started = transportVersion;
   const transcript = await transcribeLocally(clip);
   if (started !== transportVersion) return;
-  if (transcript && routeLocal(transcript, "voice.prompt")) return;
+  if (transcript) {
+    const secCmd = parseSectionFastCommand(
+      transcript,
+      sectionsStore.sections.map((s) => s.name)
+    );
+    if (secCmd) {
+      await executeSectionAction(secCmd);
+      return;
+    }
+    if (routeLocal(transcript, "voice.prompt")) return;
+  }
   if (busy) {
     hud.setStatus("Still cooking previous request — skipping overlapping clip.", "warn");
     return;
@@ -1006,11 +1274,12 @@ function drainCommandQueue(): void {
 }
 
 const SING_INTENT_HINT_RE = /\b(?:sing|singing|sung|singer|vocals?\s+(?:saying|singing))\b/i;
+const SECTION_INTENT_HINT_RE = /\b(?:section|intro|verse|chorus|bridge|outro|drop|breakdown|hook)\b/i;
 let singerCpuFallbackNotified = false;
 
 function shouldTryActionPath(text: string): boolean {
   if (!currentRig.customCode) return true;
-  return SING_INTENT_HINT_RE.test(text);
+  return SING_INTENT_HINT_RE.test(text) || SECTION_INTENT_HINT_RE.test(text);
 }
 
 async function executeSingAction(
@@ -1196,16 +1465,19 @@ async function executeActionBatch(
 ): Promise<boolean> {
   const safeActions = sanitizeLiteralActions(rawActions, aiMode);
   const singActions = extractSingActions(safeActions);
-  const nonSingActions = safeActions.filter((a) => a["action"] !== "sing");
+  const sectionActions = extractSectionActions(safeActions);
+  const nonSpecialActions = safeActions.filter(
+    (a) => a["action"] !== "sing" && a["action"] !== "section"
+  );
 
-  if (currentRig.customCode && singActions.length === 0) {
+  if (currentRig.customCode && singActions.length === 0 && sectionActions.length === 0) {
     return false;
   }
 
-  if (nonSingActions.length > 0 && !currentRig.customCode) {
+  if (nonSpecialActions.length > 0 && !currentRig.customCode) {
     const composed = applyComposerActions(
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      nonSingActions as any,
+      nonSpecialActions as any,
       state,
       currentRig
     );
@@ -1222,7 +1494,12 @@ async function executeActionBatch(
     await executeSingAction(singAct, playback);
   }
 
-  return nonSingActions.length > 0 || singActions.length > 0;
+  for (const secAct of sectionActions) {
+    if (playback !== transportVersion) return true;
+    await executeSectionAction(secAct);
+  }
+
+  return nonSpecialActions.length > 0 || singActions.length > 0 || sectionActions.length > 0;
 }
 
 // Goal (a/b): core command processor with local fast path, action path, then full code
@@ -1440,6 +1717,54 @@ async function handleText(
   text: string,
   event: "voice.prompt" | "text.prompt" = "text.prompt"
 ): Promise<void> {
+  const lowerTrim = text.trim().toLowerCase().replace(/[.!?]+$/, "");
+
+  // Blank Canvas reset (with confirmation when saved sections exist)
+  if (lowerTrim === "clear" || lowerTrim === "blank canvas") {
+    if (sectionsStore.sections.length > 0) {
+      const confirmed =
+        typeof window.confirm === "function"
+          ? window.confirm(
+              `Clear Blank Canvas and reset ${sectionsStore.sections.length} saved song section(s)?`
+            )
+          : true;
+      if (!confirmed) {
+        hud.setStatus("Blank Canvas cancelled — saved sections kept.");
+        return;
+      }
+      sectionsStore = resetSections();
+      syncSectionsUiAndRemote();
+    }
+    const prevRig = currentRig;
+    currentRig = defaultRig();
+    await applyResponse(
+      {
+        transcript: text,
+        intent: { action: "compose.clear", detail: "Cleared to blank canvas" },
+        songTitle: "Untitled Jam",
+        genre: "blank canvas",
+        strudelCode: "",
+        visualCode: "",
+      },
+      event,
+      "local",
+      undefined,
+      false,
+      prevRig
+    );
+    return;
+  }
+
+  // Local fast-path for song sections (0ms, no AI round-trip)
+  const sectionCmd = parseSectionFastCommand(
+    text,
+    sectionsStore.sections.map((s) => s.name)
+  );
+  if (sectionCmd) {
+    await executeSectionAction(sectionCmd);
+    return;
+  }
+
   // Goal (a): routeLocal FIRST (undo/redo/hush/bpm/mute/scene)
   if (routeLocal(text, event)) return;
 
@@ -1976,12 +2301,12 @@ function handleExportMidi(): void {
 }
 
 function handleExportProject(): void {
-  if (!state.strudelCode) {
+  if (!state.strudelCode && sectionsStore.sections.length === 0) {
     hud.setStatus("Nothing to export yet — start a groove first!", "warn");
     return;
   }
   const base = `${slugifyFilename(state.songTitle || state.genre)}-${state.bpm}bpm`;
-  const strudelText = exportSessionToStrudelFile(state);
+  const strudelText = exportSessionToStrudelFile(state, sectionsStore.sections);
   triggerFileDownload(new Blob([strudelText], { type: "text/javascript" }), `${base}.strudel.js`);
   tvBroadcaster.showToast("📄 EXPORTED .STRUDEL.JS", `${base}.strudel.js`, "#a78bfa");
   hud.setStatus(`Exported editable Strudel arrangement: ${base}.strudel.js`);
@@ -2079,6 +2404,32 @@ hud.setAiModeState(aiMode);
     hud.setVisualQualityState(stats.mode, stats.activeTier, stats.fps);
     hud.setStatus(
       `3D Graphics Quality set to ${stats.mode.toUpperCase()} (active: ${stats.activeTier})`
+    );
+  },
+  onSelectSection: (id) => {
+    void switchToSection(id);
+  },
+  onCreateSection: () => {
+    void executeSectionAction({ action: "section", op: "new" });
+  },
+  onRenameSection: (id, newName) => {
+    const res = renameSection(sectionsStore, id, newName);
+    if (!res.section) return;
+    sectionsStore = res.store;
+    syncSectionsUiAndRemote();
+    hud.setStatus(`Renamed section to "${res.section.name}"`);
+  },
+  onDeleteSection: (id) => {
+    void executeSectionAction({ action: "section", op: "delete", name: id });
+  },
+  onTogglePlayAll: () => {
+    sectionsStore = togglePlayAll(sectionsStore);
+    playAllSectionStartBar = audio.getMeterSnapshot().currentBar;
+    syncSectionsUiAndRemote();
+    hud.setStatus(
+      sectionsStore.playAll
+        ? `Play All ON — cycling ${sectionsStore.sections.length} sections (${sectionsStore.playAllBars} bars each)`
+        : "Play All OFF — looping active section"
     );
   },
   onToggleCouchMode: () => {
@@ -2208,6 +2559,7 @@ hud.setAiModeState(aiMode);
   hud.setVisualQualityState(initialGfx.mode, initialGfx.activeTier, initialGfx.fps);
 }
 hud.renderFavorites(favorites);
+hud.renderSections(sectionsStore);
 syncHistoryHud();
 
 // Apply initial scene visuals + HUD immediately; defer audio eval until armed/gesture
@@ -2323,6 +2675,18 @@ function meterLoop(nowMs = performance.now()): void {
     lastBeatIdx = snap.beatIndex;
     lastPlayingFlag = snap.isPlaying;
     hud.setBeatIndex(snap.beatIndex, snap.isPlaying);
+  }
+  if (
+    sectionsStore.playAll &&
+    snap.isPlaying &&
+    sectionsStore.sections.length >= 2 &&
+    !sectionsStore.queuedSectionId &&
+    snap.currentBar - playAllSectionStartBar >= sectionsStore.playAllBars - 1
+  ) {
+    const nextSec = getNextPlayAllSection(sectionsStore);
+    if (nextSec) {
+      void switchToSection(nextSec.id);
+    }
   }
   if (snap.isRecording) {
     const sec = Math.floor(snap.recordingSeconds);
