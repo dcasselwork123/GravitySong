@@ -3,7 +3,12 @@ export type QualityTier = "low" | "medium" | "high";
 
 export interface QualityTierConfig {
   tier: QualityTier;
+  /** Cap on devicePixelRatio for the canvas backing store. */
   maxPixelRatio: number;
+  /** Requested MSAA samples for the scene target (0 = FXAA instead). */
+  msaaSamples: number;
+  /** Lower bound for dynamic resolution scaling. */
+  minRenderScale: number;
   useBloom: boolean;
   bloomScale: number;
   useVolumetricShafts: boolean;
@@ -12,7 +17,7 @@ export interface QualityTierConfig {
   fbmOctaves: number;
   usePmremEnv: boolean;
   particleCount: number;
-  /** Final neon grading pass; needs the composer, so only effective with useBloom. */
+  /** Final display-space neon grading pass. */
   useColorGrading: boolean;
 }
 
@@ -32,7 +37,9 @@ export const VISUAL_QUALITY_STORAGE_KEY = "disco_visual_quality_v1";
 export const QUALITY_TIER_CONFIGS: Record<QualityTier, QualityTierConfig> = {
   high: {
     tier: "high",
-    maxPixelRatio: 1.5,
+    maxPixelRatio: 2.0,
+    msaaSamples: 4,
+    minRenderScale: 0.78,
     useBloom: true,
     bloomScale: 1.0,
     useVolumetricShafts: true,
@@ -45,7 +52,9 @@ export const QUALITY_TIER_CONFIGS: Record<QualityTier, QualityTierConfig> = {
   },
   medium: {
     tier: "medium",
-    maxPixelRatio: 1.15,
+    maxPixelRatio: 1.35,
+    msaaSamples: 2,
+    minRenderScale: 0.78,
     useBloom: true,
     bloomScale: 0.75,
     useVolumetricShafts: true,
@@ -58,7 +67,9 @@ export const QUALITY_TIER_CONFIGS: Record<QualityTier, QualityTierConfig> = {
   },
   low: {
     tier: "low",
-    maxPixelRatio: 0.85,
+    maxPixelRatio: 1.0,
+    msaaSamples: 0,
+    minRenderScale: 0.78,
     useBloom: false,
     bloomScale: 0,
     useVolumetricShafts: false,

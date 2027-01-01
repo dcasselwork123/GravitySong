@@ -24,9 +24,14 @@ describe("Visual QualityController & tier budgets", () => {
   it("defines progressive GPU budgets across high, medium, and low tiers", () => {
     const { high, medium, low } = QUALITY_TIER_CONFIGS;
 
-    expect(high.maxPixelRatio).toBeCloseTo(1.5, 2);
-    expect(medium.maxPixelRatio).toBeCloseTo(1.15, 2);
-    expect(low.maxPixelRatio).toBeCloseTo(0.85, 2);
+    expect(high.maxPixelRatio).toBeCloseTo(2.0, 2);
+    expect(medium.maxPixelRatio).toBeCloseTo(1.35, 2);
+    expect(low.maxPixelRatio).toBeCloseTo(1.0, 2);
+
+    expect([high.msaaSamples, medium.msaaSamples, low.msaaSamples]).toEqual([4, 2, 0]);
+    for (const cfg of [high, medium, low]) {
+      expect(cfg.minRenderScale).toBeCloseTo(0.78, 2);
+    }
 
     expect(high.useBloom).toBe(true);
     expect(high.bloomScale).toBe(1.0);
@@ -169,7 +174,7 @@ describe("QualityController GPU telemetry", () => {
     return changes;
   }
 
-  it("enables color grading only on tiers that run the composer", () => {
+  it("enables color grading on high and medium only", () => {
     expect(QUALITY_TIER_CONFIGS.high.useColorGrading).toBe(true);
     expect(QUALITY_TIER_CONFIGS.medium.useColorGrading).toBe(true);
     expect(QUALITY_TIER_CONFIGS.low.useColorGrading).toBe(false);
