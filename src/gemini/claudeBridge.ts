@@ -1,6 +1,11 @@
 import type { GeminiLiveCodeResponse, SessionState } from "../types/session";
-import { COMPACT_ACTION_SYSTEM_PROMPT, type StudioRig } from "../composer/actions";
-import { HELIUM_PRODUCER_SYSTEM_PROMPT } from "./schema";
+import { type StudioRig } from "../composer/actions";
+import {
+  literalPromptHint,
+  selectActionSystemPrompt,
+  selectProducerSystemPrompt,
+} from "../composer/literalMode";
+import { loadAiMode } from "../state/aiMode";
 
 export interface ClaudeHealthStatus {
   available: boolean;
@@ -39,13 +44,14 @@ export async function promptClaudeCli(
     revision: state.revision,
   };
 
+  const aiMode = loadAiMode();
   const res = await fetch("/api/claude/prompt", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
-      prompt,
+      prompt: literalPromptHint(prompt, aiMode),
       state: compactState,
-      systemPrompt: HELIUM_PRODUCER_SYSTEM_PROMPT,
+      systemPrompt: selectProducerSystemPrompt(aiMode),
       mode: "full",
     }),
     signal: AbortSignal.timeout(95_000),
@@ -91,13 +97,14 @@ export async function promptClaudeActions(
     archetype: rig.archetype,
   };
 
+  const aiMode = loadAiMode();
   const res = await fetch("/api/claude/prompt", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
-      prompt,
+      prompt: literalPromptHint(prompt, aiMode),
       state: compactRig,
-      systemPrompt: COMPACT_ACTION_SYSTEM_PROMPT,
+      systemPrompt: selectActionSystemPrompt(aiMode),
       mode: "action",
     }),
     signal: AbortSignal.timeout(30_000),

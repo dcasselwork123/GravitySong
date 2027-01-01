@@ -1,6 +1,11 @@
 import type { GeminiLiveCodeResponse, SessionState } from "../types/session";
-import { COMPACT_ACTION_SYSTEM_PROMPT, type StudioRig } from "../composer/actions";
-import { HELIUM_PRODUCER_SYSTEM_PROMPT } from "./schema";
+import { type StudioRig } from "../composer/actions";
+import {
+  literalPromptHint,
+  selectActionSystemPrompt,
+  selectProducerSystemPrompt,
+} from "../composer/literalMode";
+import { loadAiMode } from "../state/aiMode";
 
 export interface AntigravityHealthStatus {
   available: boolean;
@@ -50,13 +55,14 @@ export async function promptAntigravityActions(
     archetype: rig.archetype,
   };
 
+  const aiMode = loadAiMode();
   const res = await fetch("/api/antigravity/prompt", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
-      prompt,
+      prompt: literalPromptHint(prompt, aiMode),
       state: compactRig,
-      systemPrompt: COMPACT_ACTION_SYSTEM_PROMPT,
+      systemPrompt: selectActionSystemPrompt(aiMode),
       mode: "action",
     }),
     signal: AbortSignal.timeout(35_000),
@@ -104,13 +110,14 @@ export async function promptAntigravityCli(
     revision: state.revision,
   };
 
+  const aiMode = loadAiMode();
   const res = await fetch("/api/antigravity/prompt", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
-      prompt,
+      prompt: literalPromptHint(prompt, aiMode),
       state: compactState,
-      systemPrompt: HELIUM_PRODUCER_SYSTEM_PROMPT,
+      systemPrompt: selectProducerSystemPrompt(aiMode),
       mode: "full",
     }),
     signal: AbortSignal.timeout(100_000),
