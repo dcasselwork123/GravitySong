@@ -1,9 +1,11 @@
 import { spawn, spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { basename, dirname, extname, isAbsolute, normalize, relative, resolve } from "node:path";
 import { defineConfig, type Plugin } from "vite";
+import { validateSingRequest } from "./src/composer/singScore";
 
 const AUDIO_EXT_RE = /\.(wav|mp3|ogg|flac|m4a|aac|aiff|webm)$/i;
 
@@ -296,14 +298,26 @@ function tvSignalingPlugin(): Plugin {
             writeFileSync(resolve(vocalsDir, filename), wavBuf);
 
             const allTakes = [...existing, filename];
-            const manifest = {
+            const manifestPath = resolve(vocalsDir, "strudel.json");
+            let existingSung: string[] | undefined;
+            if (existsSync(manifestPath)) {
+              try {
+                const prev = JSON.parse(readFileSync(manifestPath, "utf8")) as { sung?: unknown };
+                if (Array.isArray(prev.sung)) {
+                  existingSung = prev.sung.filter((x): x is string => typeof x === "string");
+                }
+              } catch {
+                // ignore malformed previous manifest
+              }
+            }
+            const manifest: Record<string, unknown> = {
               _base: "/samples/vocals/",
               vocal: allTakes,
             };
-            writeFileSync(
-              resolve(vocalsDir, "strudel.json"),
-              JSON.stringify(manifest, null, 2)
-            );
+            if (existingSung && existingSung.length > 0) {
+              manifest.sung = existingSung;
+            }
+            writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
 
             res.writeHead(200, { "Content-Type": "application/json" });
             res.end(
@@ -1906,10 +1920,484 @@ function antigravityBridgePlugin(): Plugin {
   };
 }
 
+function findFreeLocalPort(): Promise<number> {
+  return new Promise((resolvePort, rejectPort) => {
+    const srv = createNetServer();
+    srv.unref();
+    srv.on("error", rejectPort);
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      srv.close(() => {
+        if (port > 0) resolvePort(port);
+        else rejectPort(new Error("Could not allocate local port"));
+      });
+    });
+  });
+}
+
+interface SingCacheEntry {
+  wavBuf: Buffer;
+  sampleToken: string;
+  trackName: string;
+  index: number;
+  filename: string;
+  manifestUrl: string;
+  durationSec: number;
+  bars: number;
+  device: string;
+  renderMs: number;
+}
+
+/**
+ * Local SoulX-Singer singing-voice synthesis bridge (/api/sing/health, /api/sing).
+ * Lazily spawns tools/singer/.venv/Scripts/python.exe tools/singer/server.py on 127.0.0.1
+ * with all caches redirected inside tools/singer/.
+ */
+function singerBridgePlugin(): Plugin {
+  let child: ReturnType<typeof spawn> | null = null;
+  let serverPort: number | null = null;
+  let startPromise: Promise<{ port: number; health: Record<string, unknown> }> | null = null;
+  const wavCache = new Map<string, SingCacheEntry>();
+
+  function getSingerPaths() {
+    const projectRoot = process.cwd();
+    const singerDir = resolve(projectRoot, "tools", "singer");
+    return {
+      singerDir,
+      pythonExe: resolve(singerDir, ".venv", "Scripts", "python.exe"),
+      serverPy: resolve(singerDir, "server.py"),
+      modelPt: resolve(singerDir, "models", "model.pt"),
+      soulxDir: resolve(singerDir, "SoulX-Singer"),
+      hfHome: resolve(singerDir, ".cache", "hf"),
+      torchHome: resolve(singerDir, ".cache", "torch"),
+      nltkData: resolve(singerDir, "nltk_data"),
+    };
+  }
+
+  function isInstalled(): boolean {
+    const p = getSingerPaths();
+    return existsSync(p.pythonExe) && existsSync(p.modelPt) && existsSync(p.serverPy);
+  }
+
+  function disposeChild(): void {
+    if (child) {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+      child = null;
+    }
+    serverPort = null;
+    startPromise = null;
+  }
+
+  async function ensureServerRunning(): Promise<{ port: number; health: Record<string, unknown> }> {
+    if (child && !child.killed && child.exitCode === null && serverPort !== null) {
+      try {
+        const res = await fetch(`http://127.0.0.1:${serverPort}/health`, {
+          signal: AbortSignal.timeout(2500),
+        });
+        if (res.ok) {
+          const health = (await res.json()) as Record<string, unknown>;
+          return { port: serverPort, health };
+        }
+      } catch {
+        disposeChild();
+      }
+    }
+
+    if (startPromise) return startPromise;
+
+    startPromise = (async () => {
+      const p = getSingerPaths();
+      if (!existsSync(p.pythonExe) || !existsSync(p.modelPt) || !existsSync(p.serverPy)) {
+        throw Object.assign(
+          new Error("Local singing engine not installed. Run tools/singer/setup.ps1 inside the project folder."),
+          { notInstalled: true }
+        );
+      }
+
+      const port = await findFreeLocalPort();
+      const env: NodeJS.ProcessEnv = {
+        ...process.env,
+        PYTHONPATH: p.soulxDir,
+        HF_HOME: p.hfHome,
+        TORCH_HOME: p.torchHome,
+        NLTK_DATA: p.nltkData,
+        HF_HUB_DISABLE_SYMLINKS_WARNING: "1",
+      };
+
+      let stderrTail = "";
+      let exitedEarly: string | null = null;
+
+      const proc = spawn(p.pythonExe, [p.serverPy, "--port", String(port)], {
+        cwd: p.singerDir,
+        env,
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+      });
+      child = proc;
+      serverPort = port;
+
+      proc.stderr?.on("data", (d: Buffer) => {
+        stderrTail = (stderrTail + d.toString("utf8")).slice(-2000);
+      });
+      proc.on("error", (err) => {
+        exitedEarly = `Failed to spawn singer server: ${err.message}`;
+        if (child === proc) disposeChild();
+      });
+      proc.on("close", (code) => {
+        exitedEarly = `Singer server exited with code ${String(code)}${stderrTail ? `: ${stderrTail.trim().slice(-300)}` : ""}`;
+        if (child === proc) disposeChild();
+      });
+
+      const deadline = Date.now() + 90_000;
+      while (Date.now() < deadline) {
+        if (exitedEarly) {
+          throw new Error(exitedEarly);
+        }
+        try {
+          const r = await fetch(`http://127.0.0.1:${port}/health`, {
+            signal: AbortSignal.timeout(1500),
+          });
+          if (r.ok) {
+            const health = (await r.json()) as Record<string, unknown>;
+            return { port, health };
+          }
+        } catch {
+          // still loading model
+        }
+        await new Promise((r) => setTimeout(r, 400));
+      }
+
+      disposeChild();
+      throw new Error("Local singing engine timed out during startup");
+    })();
+
+    try {
+      return await startPromise;
+    } finally {
+      startPromise = null;
+    }
+  }
+
+  function saveSungWavAndUpdateManifest(wavBuf: Buffer): {
+    index: number;
+    filename: string;
+    trackName: string;
+    sampleToken: string;
+    manifestUrl: string;
+  } {
+    const vocalsDir = resolve(process.cwd(), "public", "samples", "vocals");
+    mkdirSync(vocalsDir, { recursive: true });
+
+    const existingSungFiles = readdirSync(vocalsDir)
+      .filter((f) => /^sung-\d+\.wav$/u.test(f))
+      .sort((a, b) => {
+        const na = Number(/\d+/u.exec(a)?.[0] ?? 0);
+        const nb = Number(/\d+/u.exec(b)?.[0] ?? 0);
+        return na - nb;
+      });
+    const maxNum = existingSungFiles.reduce((acc, f) => {
+      const n = Number(/\d+/u.exec(f)?.[0] ?? 0);
+      return Math.max(acc, n);
+    }, 0);
+    const nextNum = maxNum + 1;
+    const trackName = `sung-${nextNum}`;
+    const filename = `${trackName}.wav`;
+    writeFileSync(resolve(vocalsDir, filename), wavBuf);
+
+    const manifestPath = resolve(vocalsDir, "strudel.json");
+    let manifest: Record<string, unknown> = { _base: "/samples/vocals/" };
+    if (existsSync(manifestPath)) {
+      try {
+        const parsed = JSON.parse(readFileSync(manifestPath, "utf8")) as Record<string, unknown>;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          manifest = { ...parsed };
+        }
+      } catch {
+        // rebuild cleanly
+      }
+    }
+    if (typeof manifest._base !== "string") {
+      manifest._base = "/samples/vocals/";
+    }
+
+    const existingVocal = Array.isArray(manifest.vocal)
+      ? manifest.vocal.filter((x): x is string => typeof x === "string")
+      : readdirSync(vocalsDir)
+          .filter((f) => /^take-\d+\.wav$/u.test(f))
+          .sort((a, b) => Number(/\d+/u.exec(a)?.[0] ?? 0) - Number(/\d+/u.exec(b)?.[0] ?? 0));
+    manifest.vocal = existingVocal;
+
+    const sungList = Array.isArray(manifest.sung)
+      ? manifest.sung.filter((x): x is string => typeof x === "string")
+      : [...existingSungFiles];
+    sungList.push(filename);
+    manifest.sung = sungList;
+
+    writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
+
+    const index = sungList.length - 1;
+    return {
+      index,
+      filename,
+      trackName,
+      sampleToken: `sung:${index}`,
+      manifestUrl: "/samples/vocals/strudel.json",
+    };
+  }
+
+  return {
+    name: "disco-singer-bridge",
+    configureServer(server) {
+      server.httpServer?.on("close", () => disposeChild());
+      process.once("exit", () => disposeChild());
+
+      server.middlewares.use("/api/sing/health", async (req: IncomingMessage, res: ServerResponse) => {
+        if (!checkClaudeOrigin(req, res)) return;
+        res.setHeader("Access-Control-Allow-Methods", "GET,OPTIONS");
+        if (req.method === "OPTIONS") {
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+        if (req.method !== "GET") {
+          res.writeHead(405, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: false, error: "Method not allowed" }));
+          return;
+        }
+
+        if (!isInstalled()) {
+          res.writeHead(503, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              ok: false,
+              notInstalled: true,
+              error: "Local singing engine not installed. Run tools/singer/setup.ps1 inside the project folder.",
+            })
+          );
+          return;
+        }
+
+        if (child && !child.killed && child.exitCode === null && serverPort !== null) {
+          try {
+            const upstream = await fetch(`http://127.0.0.1:${serverPort}/health`, {
+              signal: AbortSignal.timeout(2500),
+            });
+            if (upstream.ok) {
+              const data = (await upstream.json()) as Record<string, unknown>;
+              res.writeHead(200, { "Content-Type": "application/json" });
+              res.end(JSON.stringify({ ok: true, running: true, ...data }));
+              return;
+            }
+          } catch {
+            // fall through to report installed-not-started
+          }
+        }
+
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            installed: true,
+            running: false,
+            modelLoaded: false,
+          })
+        );
+      });
+
+      server.middlewares.use("/api/sing", (req: IncomingMessage, res: ServerResponse) => {
+        // Ignore subpaths like /api/sing/health handled above
+        const reqPath = (req.url ?? "/").split("?")[0];
+        if (reqPath !== "/" && reqPath !== "") {
+          res.writeHead(404, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: false, error: "Not found" }));
+          return;
+        }
+
+        if (!checkClaudeOrigin(req, res)) return;
+        res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+        res.setHeader("Access-Control-Allow-Methods", "POST,OPTIONS");
+        if (req.method === "OPTIONS") {
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+        if (req.method !== "POST") {
+          res.writeHead(405, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: false, error: "Method not allowed" }));
+          return;
+        }
+
+        if (!isInstalled()) {
+          res.writeHead(503, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              ok: false,
+              notInstalled: true,
+              error: "Local singing engine not installed. Run tools/singer/setup.ps1 inside the project folder.",
+            })
+          );
+          return;
+        }
+
+        const chunks: Buffer[] = [];
+        let total = 0;
+        req.on("data", (chunk: Buffer) => {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          total += buf.length;
+          if (total <= 128 * 1024) chunks.push(buf);
+        });
+        req.on("end", async () => {
+          if (total > 128 * 1024) {
+            res.writeHead(413, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ ok: false, error: "Payload too large" }));
+            return;
+          }
+
+          let rawBody: unknown;
+          try {
+            rawBody = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+          } catch {
+            res.writeHead(400, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ ok: false, error: "Invalid JSON body" }));
+            return;
+          }
+
+          const validated = validateSingRequest(rawBody);
+          if (!validated.ok) {
+            res.writeHead(400, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ ok: false, error: validated.error }));
+            return;
+          }
+
+          const { data } = validated;
+          const cached = wavCache.get(data.cacheKey);
+          if (cached) {
+            const vocalsDir = resolve(process.cwd(), "public", "samples", "vocals");
+            const wavPath = resolve(vocalsDir, cached.filename);
+            if (!existsSync(wavPath)) {
+              mkdirSync(vocalsDir, { recursive: true });
+              writeFileSync(wavPath, cached.wavBuf);
+            }
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify({
+                ok: true,
+                sampleToken: cached.sampleToken,
+                trackName: cached.trackName,
+                index: cached.index,
+                filename: cached.filename,
+                manifestUrl: cached.manifestUrl,
+                durationSec: cached.durationSec,
+                bars: cached.bars,
+                device: cached.device,
+                renderMs: 0,
+                cached: true,
+              })
+            );
+            return;
+          }
+
+          try {
+            const { port } = await ensureServerRunning();
+            const upstream = await fetch(`http://127.0.0.1:${port}/synthesize`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                syllables: data.syllables,
+                voice: data.voice,
+                bpm: data.bpm,
+                bars: data.bars,
+                addReverb: data.addReverb,
+              }),
+              signal: AbortSignal.timeout(120_000),
+            });
+
+            if (!upstream.ok) {
+              const errText = await upstream.text().catch(() => "");
+              let errMsg = `Singing engine failed (${upstream.status})`;
+              try {
+                const parsedErr = JSON.parse(errText) as { error?: string };
+                if (parsedErr.error) errMsg = parsedErr.error;
+              } catch {
+                if (errText) errMsg = errText.slice(0, 300);
+              }
+              res.writeHead(upstream.status >= 400 && upstream.status < 600 ? upstream.status : 502, {
+                "Content-Type": "application/json",
+              });
+              res.end(JSON.stringify({ ok: false, error: errMsg }));
+              return;
+            }
+
+            const wavBuf = Buffer.from(await upstream.arrayBuffer());
+            const renderMs = Number(upstream.headers.get("x-render-ms") ?? "0") || 0;
+            const device = upstream.headers.get("x-device") ?? "cpu";
+            const durationSec =
+              Number(upstream.headers.get("x-duration-sec") ?? "0") ||
+              (240 / data.bpm) * data.bars;
+
+            const saved = saveSungWavAndUpdateManifest(wavBuf);
+            const entry: SingCacheEntry = {
+              wavBuf,
+              sampleToken: saved.sampleToken,
+              trackName: saved.trackName,
+              index: saved.index,
+              filename: saved.filename,
+              manifestUrl: saved.manifestUrl,
+              durationSec,
+              bars: data.bars,
+              device,
+              renderMs,
+            };
+            wavCache.set(data.cacheKey, entry);
+
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify({
+                ok: true,
+                sampleToken: entry.sampleToken,
+                trackName: entry.trackName,
+                index: entry.index,
+                filename: entry.filename,
+                manifestUrl: entry.manifestUrl,
+                durationSec: entry.durationSec,
+                bars: entry.bars,
+                device: entry.device,
+                renderMs: entry.renderMs,
+                cached: false,
+              })
+            );
+          } catch (err) {
+            const notInstalled = Boolean((err as { notInstalled?: boolean }).notInstalled);
+            res.writeHead(notInstalled ? 503 : 502, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify({
+                ok: false,
+                ...(notInstalled ? { notInstalled: true } : {}),
+                error: err instanceof Error ? err.message : String(err),
+              })
+            );
+          }
+        });
+      });
+    },
+  };
+}
+
 const lanMode = isLanModeEnabled();
 
 export default defineConfig({
-  plugins: [tvSignalingPlugin(), yue2BridgePlugin(), claudeCliBridgePlugin(), antigravityBridgePlugin()],
+  plugins: [
+    tvSignalingPlugin(),
+    yue2BridgePlugin(),
+    claudeCliBridgePlugin(),
+    antigravityBridgePlugin(),
+    singerBridgePlugin(),
+  ],
   server: {
     host: lanMode ? "0.0.0.0" : "127.0.0.1",
     port: 5173,
