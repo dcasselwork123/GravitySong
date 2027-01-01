@@ -7,6 +7,21 @@ import { UnrealBloomPass } from "three/examples/jsm/postprocessing/UnrealBloomPa
 import type { AudioMeterSnapshot } from "../audio/engine";
 import type { SceneArchetype, VisualConfig } from "../types/session";
 import {
+  AudioEnvelopeFollower,
+  ColorGradingPass,
+  dampFactor,
+  harmonizeNeonPalette,
+  softLimit,
+} from "./colorGrading";
+import {
+  GpuFrameTimer,
+  InstancedBatch,
+  enableInstancedEmissive,
+  warmUpShaders,
+  type InstancedBatchOptions,
+} from "./perfOptimizer";
+import {
+  QUALITY_TIER_CONFIGS,
   QualityController,
   loadVisualQualityMode,
   saveVisualQualityMode,
@@ -76,16 +91,23 @@ interface VolumetricBeamEntry {
 }
 
 interface SaberPillarEntry {
-  core: THREE.Mesh;
-  coreMat: THREE.MeshStandardMaterial;
+  x: number;
+  z: number;
+  height: number;
   bandIndex: number;
   side: "left" | "right";
 }
 
-interface ArchEntry {
-  group: THREE.Group;
-  neonMat: THREE.MeshStandardMaterial;
-  baseZ: number;
+interface TunnelRingEntry {
+  z: number;
+  rotation: number;
+}
+
+interface MonolithEntry {
+  batch: InstancedBatch;
+  slot: number;
+  x: number;
+  z: number;
 }
 
 const BEAT_SABER_DEFAULT_PALETTE: [string, string, string] = [
@@ -95,11 +117,15 @@ const BEAT_SABER_DEFAULT_PALETTE: [string, string, string] = [
 ];
 
 const MAX_PARTICLES = 650;
+const ARCH_COUNT = 5;
+const ARCH_SPACING = 10.5;
 
 export function createStageController(): StageController {
   let renderer: THREE.WebGLRenderer | null = null;
   let composer: EffectComposer | null = null;
   let bloomPass: UnrealBloomPass | null = null;
+  let gradingPass: ColorGradingPass | null = null;
+  let gpuTimer: GpuFrameTimer | null = null;
   let pmremGenerator: THREE.PMREMGenerator | null = null;
   let envRenderTarget: THREE.WebGLRenderTarget | null = null;
   let typographyRig: WorldTypographyRig | null = null;
@@ -116,6 +142,7 @@ export function createStageController(): StageController {
   let lastAppliedTier: QualityTier | null = null;
   let lastFrameMs = 0;
   let lastHiddenRenderMs = 0;
+  let lastAnimateMs = 0;
   let broadcastActive = false;
 
   // Smoothly morphed continuous visual scalars (zero snapping on edits!)
@@ -149,6 +176,8 @@ export function createStageController(): StageController {
     bpm: 122,
   };
 
+  const audioEnvelope = new AudioEnvelopeFollower();
+
   let transitionPulse = 0;
 
   // Smoothly lerped Beat Saber palette colors
@@ -175,7 +204,10 @@ export function createStageController(): StageController {
   let volumetricFogMesh: THREE.Mesh | null = null;
   let volumetricBeams: VolumetricBeamEntry[] = [];
   let saberPillars: SaberPillarEntry[] = [];
-  let stageArches: ArchEntry[] = [];
+  let saberCoreBatch: InstancedBatch | null = null;
+  let archRig: THREE.Group | null = null;
+  let archNeonSides: InstancedBatch | null = null;
+  let archNeonTops: InstancedBatch | null = null;
   let leftRailMat: THREE.MeshStandardMaterial | null = null;
   let rightRailMat: THREE.MeshStandardMaterial | null = null;
   let runwayMat: THREE.MeshPhysicalMaterial | null = null;
@@ -186,13 +218,14 @@ export function createStageController(): StageController {
   let discoRings: THREE.Mesh[] = [];
 
   let tunnelGroup: THREE.Group | null = null;
-  let tunnelRings: THREE.Mesh[] = [];
+  let tunnelRingBatch: InstancedBatch | null = null;
+  let tunnelRings: TunnelRingEntry[] = [];
 
   let horizonGroup: THREE.Group | null = null;
   let horizonSun: THREE.Mesh | null = null;
 
   let gridGroup: THREE.Group | null = null;
-  let monoliths: THREE.Mesh[] = [];
+  let monoliths: MonolithEntry[] = [];
 
   let loungeGroup: THREE.Group | null = null;
   let loungeOrbs: THREE.Mesh[] = [];
@@ -202,6 +235,7 @@ export function createStageController(): StageController {
 
   const disposableGeos: THREE.BufferGeometry[] = [];
   const disposableMats: THREE.Material[] = [];
+  const instancedBatches: InstancedBatch[] = [];
 
   // On-the-fly custom world state
   let activeCustom: CustomWorldHandle | null = null;
@@ -214,6 +248,19 @@ export function createStageController(): StageController {
   function trackMat<T extends THREE.Material>(m: T): T {
     disposableMats.push(m);
     return m;
+  }
+
+  function addBatch(
+    parent: THREE.Object3D,
+    geometry: THREE.BufferGeometry,
+    material: THREE.Material,
+    count: number,
+    opts?: InstancedBatchOptions
+  ): InstancedBatch {
+    const batch = new InstancedBatch(geometry, material, count, opts);
+    parent.add(batch.mesh);
+    instancedBatches.push(batch);
+    return batch;
   }
 
   function collectReferencedTextures(mats: THREE.Material[]): Set<THREE.Texture> {
@@ -261,6 +308,8 @@ export function createStageController(): StageController {
     const cfg = quality.getTierConfig();
     if (!force && lastAppliedTier === cfg.tier) return;
     lastAppliedTier = cfg.tier;
+    gpuTimer?.discardPending();
+    if (gradingPass) gradingPass.enabled = cfg.useColorGrading;
 
     if (renderer) {
       const dpr = Math.min(window.devicePixelRatio || 1, cfg.maxPixelRatio);
@@ -436,7 +485,6 @@ export function createStageController(): StageController {
     envRoot.add(rightRail);
 
     // Framing PBR Metallic Monolith Arches receding down the corridor
-    stageArches = [];
     const archMetalMat = trackMat(
       new THREE.MeshStandardMaterial({
         color: 0x090812,
@@ -450,50 +498,36 @@ export function createStageController(): StageController {
     const archNeonSideGeo = trackGeo(new THREE.BoxGeometry(0.11, 8.2, 0.14));
     const archNeonTopGeo = trackGeo(new THREE.BoxGeometry(10.8, 0.11, 0.14));
 
-    for (let i = 0; i < 5; i++) {
-      const archGroup = new THREE.Group();
-      const zPos = -5 - i * 10.5;
-      const neonMat = trackMat(
+    const archNeonMat = trackMat(
+      enableInstancedEmissive(
         new THREE.MeshStandardMaterial({
           color: 0x0c0c14,
           metalness: 0.7,
           roughness: 0.2,
-          emissive: i % 2 === 0 ? c0 : c1,
-          emissiveIntensity: 1.25,
         })
-      );
+      )
+    );
 
-      const leftCol = new THREE.Mesh(archPillarGeo, archMetalMat);
-      leftCol.position.set(-5.6, 0.8, 0);
-      leftCol.rotation.z = -0.09;
-      archGroup.add(leftCol);
+    // Arches scroll in lockstep, so moving the rig animates them without matrix uploads
+    archRig = new THREE.Group();
+    envRoot.add(archRig);
+    const archColumns = addBatch(archRig, archPillarGeo, archMetalMat, ARCH_COUNT * 2);
+    const archBeams = addBatch(archRig, archBeamGeo, archMetalMat, ARCH_COUNT);
+    archNeonSides = addBatch(archRig, archNeonSideGeo, archNeonMat, ARCH_COUNT * 2);
+    archNeonTops = addBatch(archRig, archNeonTopGeo, archNeonMat, ARCH_COUNT);
 
-      const rightCol = new THREE.Mesh(archPillarGeo, archMetalMat);
-      rightCol.position.set(5.6, 0.8, 0);
-      rightCol.rotation.z = 0.09;
-      archGroup.add(rightCol);
-
-      const topBeam = new THREE.Mesh(archBeamGeo, archMetalMat);
-      topBeam.position.set(0, 5.05, 0);
-      archGroup.add(topBeam);
-
-      const leftStrip = new THREE.Mesh(archNeonSideGeo, neonMat);
-      leftStrip.position.set(-5.25, 0.8, 0.28);
-      leftStrip.rotation.z = -0.09;
-      archGroup.add(leftStrip);
-
-      const rightStrip = new THREE.Mesh(archNeonSideGeo, neonMat);
-      rightStrip.position.set(5.25, 0.8, 0.28);
-      rightStrip.rotation.z = 0.09;
-      archGroup.add(rightStrip);
-
-      const topStrip = new THREE.Mesh(archNeonTopGeo, neonMat);
-      topStrip.position.set(0, 4.74, 0.28);
-      archGroup.add(topStrip);
-
-      archGroup.position.set(0, 0, zPos);
-      envRoot.add(archGroup);
-      stageArches.push({ group: archGroup, neonMat, baseZ: zPos });
+    for (let i = 0; i < ARCH_COUNT; i++) {
+      const z = -5 - i * ARCH_SPACING;
+      const color = i % 2 === 0 ? c0 : c1;
+      archColumns.setTransform(i * 2, -5.6, 0.8, z, -0.09);
+      archColumns.setTransform(i * 2 + 1, 5.6, 0.8, z, 0.09);
+      archBeams.setTransform(i, 0, 5.05, z);
+      archNeonSides.setTransform(i * 2, -5.25, 0.8, z + 0.28, -0.09);
+      archNeonSides.setTransform(i * 2 + 1, 5.25, 0.8, z + 0.28, 0.09);
+      archNeonTops.setTransform(i, 0, 4.74, z + 0.28);
+      archNeonSides.setColor(i * 2, color, 1.25);
+      archNeonSides.setColor(i * 2 + 1, color, 1.25);
+      archNeonTops.setColor(i, color, 1.25);
     }
 
     // 24 Beat Saber FFT Light-Bar Pillars flanking the corridor (12 left red, 12 right cyan)
@@ -502,36 +536,29 @@ export function createStageController(): StageController {
     const saberCoreGeo = trackGeo(new THREE.BoxGeometry(0.16, 1.0, 0.16));
     saberCoreGeo.translate(0, 0.5, 0); // scale upward cleanly from base
 
+    const saberCoreMat = trackMat(
+      enableInstancedEmissive(
+        new THREE.MeshStandardMaterial({
+          color: 0x14141f,
+          metalness: 0.5,
+          roughness: 0.18,
+        })
+      )
+    );
+    const saberBases = addBatch(envRoot, saberBaseGeo, archMetalMat, 24);
+    saberCoreBatch = addBatch(envRoot, saberCoreGeo, saberCoreMat, 24, { dynamic: true });
+
     for (let i = 0; i < 24; i++) {
       const side: "left" | "right" = i % 2 === 0 ? "left" : "right";
       const rank = Math.floor(i / 2); // 0..11 along corridor
       const x = side === "left" ? -4.15 - (rank % 2) * 0.45 : 4.15 + (rank % 2) * 0.45;
       const z = 4.5 - rank * 3.8;
 
-      const baseMesh = new THREE.Mesh(saberBaseGeo, archMetalMat);
-      baseMesh.position.set(x, -3.32, z);
-      envRoot.add(baseMesh);
-
-      const coreMat = trackMat(
-        new THREE.MeshStandardMaterial({
-          color: 0x14141f,
-          metalness: 0.5,
-          roughness: 0.18,
-          emissive: side === "left" ? c0 : c1,
-          emissiveIntensity: 1.35,
-        })
-      );
-      const coreMesh = new THREE.Mesh(saberCoreGeo, coreMat);
-      coreMesh.position.set(x, -3.18, z);
-      coreMesh.scale.y = 1.4;
-      envRoot.add(coreMesh);
-
-      saberPillars.push({
-        core: coreMesh,
-        coreMat,
-        bandIndex: i,
-        side,
-      });
+      const height = 1.4;
+      saberBases.setTransform(i, x, -3.32, z);
+      saberCoreBatch.setTransform(i, x, -3.18, z, 0, 1, height, 1);
+      saberCoreBatch.setColor(i, side === "left" ? c0 : c1, 1.35);
+      saberPillars.push({ x, z, height, bandIndex: i, side });
     }
 
     // E) VOLUMETRIC LIGHTING: Sleek Flanking Laser Beam Cones + Subtle Volumetric Fog Plane
@@ -623,20 +650,20 @@ export function createStageController(): StageController {
     tunnelGroup = new THREE.Group();
     tunnelRings = [];
     const tRingGeo = trackGeo(new THREE.TorusGeometry(4.8, 0.075, 10, 48));
+    const tunnelMat = trackMat(
+      new THREE.MeshBasicMaterial({
+        transparent: true,
+        opacity: 0.85,
+        blending: THREE.AdditiveBlending,
+        // Instances are not depth-sorted, so depth writes would hide rings drawn later
+        depthWrite: false,
+      })
+    );
+    tunnelRingBatch = addBatch(tunnelGroup, tRingGeo, tunnelMat, 16, { dynamic: true });
     for (let i = 0; i < 16; i++) {
-      const mat = trackMat(
-        new THREE.MeshBasicMaterial({
-          color: i % 2 === 0 ? c0 : c1,
-          transparent: true,
-          opacity: 0.85,
-          blending: THREE.AdditiveBlending,
-        })
-      );
-      const ring = new THREE.Mesh(tRingGeo, mat);
-      ring.position.z = -i * 3.4 + 4;
-      ring.position.y = 1.0;
-      ring.rotation.z = i * 0.25;
-      tunnelGroup.add(ring);
+      const ring = { z: -i * 3.4 + 4, rotation: i * 0.25 };
+      tunnelRingBatch.setTransform(i, 0, 1, ring.z, ring.rotation);
+      tunnelRingBatch.setColor(i, i % 2 === 0 ? c0 : c1);
       tunnelRings.push(ring);
     }
     archetypeRoot.add(tunnelGroup);
@@ -660,27 +687,32 @@ export function createStageController(): StageController {
     gridGroup = new THREE.Group();
     monoliths = [];
     const boxGeo = trackGeo(new THREE.BoxGeometry(0.95, 1, 0.95));
-    for (let i = 0; i < 16; i++) {
-      const mat = trackMat(
-        new THREE.MeshStandardMaterial({
-          color: 0x100820,
-          emissive: i % 2 === 0 ? c0 : c1,
-          emissiveIntensity: 1.05,
-          wireframe: i % 3 === 0,
-          metalness: 0.88,
-          roughness: 0.18,
-        })
+    const monolithMat = (wireframe: boolean) =>
+      trackMat(
+        enableInstancedEmissive(
+          new THREE.MeshStandardMaterial({
+            color: 0x100820,
+            wireframe,
+            metalness: 0.88,
+            roughness: 0.18,
+          })
+        )
       );
-      const mesh = new THREE.Mesh(boxGeo, mat);
+    const wireBatch = addBatch(gridGroup, boxGeo, monolithMat(true), 6, { dynamic: true });
+    const solidBatch = addBatch(gridGroup, boxGeo, monolithMat(false), 10, { dynamic: true });
+    let wireSlot = 0;
+    let solidSlot = 0;
+    for (let i = 0; i < 16; i++) {
+      const isWire = i % 3 === 0;
+      const batch = isWire ? wireBatch : solidBatch;
+      const slot = isWire ? wireSlot++ : solidSlot++;
       const angle = (i / 16) * Math.PI * 2;
       const radius = 6.2 + (i % 2) * 2.2;
-      mesh.position.set(
-        Math.cos(angle) * radius,
-        -2.6,
-        Math.sin(angle) * radius - 6
-      );
-      gridGroup.add(mesh);
-      monoliths.push(mesh);
+      const x = Math.cos(angle) * radius;
+      const z = Math.sin(angle) * radius - 6;
+      batch.setTransform(slot, x, -2.6, z);
+      batch.setColor(slot, i % 2 === 0 ? c0 : c1, 1.05);
+      monoliths.push({ batch, slot, x, z });
     }
     archetypeRoot.add(gridGroup);
 
@@ -802,6 +834,7 @@ export function createStageController(): StageController {
       disposeCustomWorld(prev);
       targetConfig.archetype = "custom_live";
       setArchetypeVisibility("custom_live");
+      warmUpActiveTier();
       return { ok: true, rolledBack: false };
     } catch (err) {
       for (const g of candidateGeos) g.dispose();
@@ -828,7 +861,37 @@ export function createStageController(): StageController {
     }
   }
 
+  /** With `allTiers`, also compiles the other tiers' render paths, ending on the active one. */
+  function warmUpActiveTier(allTiers = false): void {
+    if (!renderer || !scene || !camera) return;
+    const active = quality.getTierConfig();
+    const configs = allTiers
+      ? [...Object.values(QUALITY_TIER_CONFIGS).filter((c) => c !== active), active]
+      : [active];
+    warmUpShaders(
+      renderer,
+      scene,
+      camera,
+      configs.map((cfg) => ({
+        target: cfg.useBloom && composer ? composer.renderTarget1 : null,
+        environment: cfg.usePmremEnv ? (envRenderTarget?.texture ?? null) : null,
+      }))
+    );
+  }
+
   function renderFrame(useLightweight: boolean): void {
+    if (!renderer) return;
+    renderer.info.reset();
+    gpuTimer?.begin();
+    try {
+      drawFrame(useLightweight);
+    } finally {
+      gpuTimer?.end();
+    }
+    quality.recordDrawCalls(renderer.info.render.calls);
+  }
+
+  function drawFrame(useLightweight: boolean): void {
     if (!renderer || !scene || !camera) return;
     const cfg = quality.getTierConfig();
 
@@ -869,6 +932,8 @@ export function createStageController(): StageController {
     } else {
       if (lastFrameMs > 0) {
         const dtMs = nowMs - lastFrameMs;
+        const gpuMs = gpuTimer?.poll() ?? null;
+        if (gpuMs !== null) quality.recordGpuTime(gpuMs);
         const tierChanged = quality.recordFrame(dtMs);
         if (tierChanged) {
           applyQualityTier();
@@ -878,22 +943,23 @@ export function createStageController(): StageController {
     }
 
     const t = nowMs * 0.001;
-    const energy = meter.energy;
-    const kick = meter.kickPulse;
-    const low = meter.low;
-    const mid = meter.mid;
-    const high = meter.high;
+    const dt = Math.min(0.1, Math.max(0, (nowMs - lastAnimateMs) / 1000));
+    lastAnimateMs = nowMs;
+    const levels = audioEnvelope.update(meter, dt);
+    const { energy, low, mid, high, kickPulse: kick } = levels;
+    gradingPass?.setAudio(levels);
 
     // Continuously morph intensity, bloom, cameraSpeed, fog, and palette
-    currentIntensity += (targetConfig.intensity - currentIntensity) * 0.05;
-    currentBloom += (targetConfig.bloom - currentBloom) * 0.05;
-    currentCameraSpeed += (targetConfig.cameraSpeed - currentCameraSpeed) * 0.05;
+    const morph = dampFactor(3.1, dt);
+    currentIntensity += (targetConfig.intensity - currentIntensity) * morph;
+    currentBloom += (targetConfig.bloom - currentBloom) * morph;
+    currentCameraSpeed += (targetConfig.cameraSpeed - currentCameraSpeed) * morph;
     const intensity = currentIntensity;
 
-    c0.lerp(t0, 0.05);
-    c1.lerp(t1, 0.05);
-    c2.lerp(t2, 0.05);
-    transitionPulse *= 0.92;
+    c0.lerp(t0, morph);
+    c1.lerp(t1, morph);
+    c2.lerp(t2, morph);
+    transitionPulse *= 1 - dampFactor(5, dt);
 
     // Update 3D spatial typography INSIDE the morphing world & feed impulse back
     const typoFb = typographyRig
@@ -925,7 +991,11 @@ export function createStageController(): StageController {
     }
 
     // Dynamic dual-color Beat Saber lighting (moderate intensities for rich reflections without whiteout)
-    const lightBoost = 1 + kick * 0.55 * intensity + combinedPulse * 0.45;
+    const lightBoost = softLimit(
+      1 + kick * 0.55 * intensity + combinedPulse * 0.45,
+      1.4,
+      2
+    );
     if (keyLight) {
       keyLight.color.copy(c0);
       keyLight.intensity = 18 * lightBoost;
@@ -996,44 +1066,54 @@ export function createStageController(): StageController {
     }
     if (leftRailMat) {
       leftRailMat.emissive.copy(c0);
-      leftRailMat.emissiveIntensity = Math.min(
-        1.8,
-        1.15 + kick * 0.45 + combinedPulse * 0.25
+      leftRailMat.emissiveIntensity = softLimit(
+        1.15 + kick * 0.45 + combinedPulse * 0.25,
+        1.5,
+        1.8
       );
     }
     if (rightRailMat) {
       rightRailMat.emissive.copy(c1);
-      rightRailMat.emissiveIntensity = Math.min(
-        1.8,
-        1.15 + high * 0.4 + mid * 0.2 + combinedPulse * 0.25
+      rightRailMat.emissiveIntensity = softLimit(
+        1.15 + high * 0.4 + mid * 0.2 + combinedPulse * 0.25,
+        1.5,
+        1.8
       );
     }
 
-    const archTravel = (t * (4.5 + (meter.bpm / 120) * 3.5)) % 10.5;
-    stageArches.forEach((arch, idx) => {
-      arch.group.position.z = arch.baseZ + archTravel;
-      const isLeftCol = (idx + meter.beatIndex) % 2 === 0;
-      arch.neonMat.emissive.copy(isLeftCol ? c0 : c1);
-      arch.neonMat.emissiveIntensity = Math.min(
-        1.75,
-        1.05 +
-          (isLeftCol ? kick * 0.45 : high * 0.4 + mid * 0.2) +
-          combinedPulse * 0.25
-      );
-    });
+    if (archRig && archNeonSides && archNeonTops) {
+      archRig.position.z = (t * (4.5 + (meter.bpm / 120) * 3.5)) % ARCH_SPACING;
+      for (let i = 0; i < ARCH_COUNT; i++) {
+        const isLeftCol = (i + meter.beatIndex) % 2 === 0;
+        const color = isLeftCol ? c0 : c1;
+        const glow = softLimit(
+          1.05 +
+            (isLeftCol ? kick * 0.45 : high * 0.4 + mid * 0.2) +
+            combinedPulse * 0.25,
+          1.45,
+          1.75
+        );
+        archNeonSides.setColor(i * 2, color, glow);
+        archNeonSides.setColor(i * 2 + 1, color, glow);
+        archNeonTops.setColor(i, color, glow);
+      }
+    }
 
     // Update 24-band Beat Saber FFT Light-Bar Pillars (1.1–1.8 emissive range for crisp neon)
+    const saberFollow = dampFactor(26, dt);
     for (let i = 0; i < saberPillars.length; i++) {
       const p = saberPillars[i]!;
       const bandVal = meter.bands[p.bandIndex] ?? 0;
       const idleWave = 0.18 + 0.12 * Math.sin(t * 2.4 + i * 0.45);
       const val = Math.max(idleWave, bandVal);
       const targetH = 0.8 + val * (5.6 * intensity) + kick * 0.85;
-      p.core.scale.y += (targetH - p.core.scale.y) * 0.35;
-      p.coreMat.emissive.copy(p.side === "left" ? c0 : c1);
-      p.coreMat.emissiveIntensity = Math.min(
-        1.8,
-        1.1 + val * 0.52 + (p.side === "left" ? kick * 0.22 : high * 0.22)
+      p.height += (targetH - p.height) * saberFollow;
+      saberCoreBatch?.setTransform(i, p.x, -3.18, p.z, 0, 1, p.height, 1);
+      const glow = 1.1 + val * 0.52 + (p.side === "left" ? kick * 0.22 : high * 0.22);
+      saberCoreBatch?.setColor(
+        i,
+        p.side === "left" ? c0 : c1,
+        softLimit(glow, 1.5, 1.8)
       );
     }
 
@@ -1139,15 +1219,18 @@ export function createStageController(): StageController {
       });
     }
 
-    if (tunnelGroup?.visible) {
-      const speed = 0.28 + (meter.bpm / 120) * 0.25 + kick * 0.45;
-      tunnelRings.forEach((ring, i) => {
-        ring.position.z += speed;
-        if (ring.position.z > 8) ring.position.z -= 16 * 3.4;
-        ring.rotation.z += 0.008 * (i % 2 === 0 ? 1 : -1);
-        ring.scale.setScalar(1 + kick * 0.14);
-        (ring.material as THREE.MeshBasicMaterial).color.copy(i % 2 === 0 ? c0 : c1);
-      });
+    if (tunnelGroup?.visible && tunnelRingBatch) {
+      const frames60 = dt * 60;
+      const speed = (0.28 + (meter.bpm / 120) * 0.25 + kick * 0.45) * frames60;
+      const ringScale = 1 + kick * 0.14;
+      for (let i = 0; i < tunnelRings.length; i++) {
+        const ring = tunnelRings[i]!;
+        ring.z += speed;
+        if (ring.z > 8) ring.z -= 16 * 3.4;
+        ring.rotation += 0.008 * frames60 * (i % 2 === 0 ? 1 : -1);
+        tunnelRingBatch.setTransform(i, 0, 1, ring.z, ring.rotation, ringScale);
+        tunnelRingBatch.setColor(i, i % 2 === 0 ? c0 : c1);
+      }
     }
 
     if (horizonGroup?.visible && horizonSun) {
@@ -1156,14 +1239,14 @@ export function createStageController(): StageController {
     }
 
     if (gridGroup?.visible) {
-      monoliths.forEach((mesh, i) => {
+      monoliths.forEach(({ batch, slot, x, z }, i) => {
         const band = i % 3 === 0 ? low : i % 3 === 1 ? mid : high;
-        const h = 1.2 + band * 7.2 * intensity + Math.sin(t * 2 + i) * 0.4;
-        mesh.scale.y = Math.max(0.5, h);
-        mesh.position.y = -3.4 + mesh.scale.y * 0.5;
-        const mat = mesh.material as THREE.MeshStandardMaterial;
-        mat.emissive.copy(i % 2 === 0 ? c0 : c1);
-        mat.emissiveIntensity = 0.55 + band * 1.5;
+        const h = Math.max(
+          0.5,
+          1.2 + band * 7.2 * intensity + Math.sin(t * 2 + i) * 0.4
+        );
+        batch.setTransform(slot, x, -3.4 + h * 0.5, z, 0, 1, h, 1);
+        batch.setColor(slot, i % 2 === 0 ? c0 : c1, 0.55 + band * 1.5);
       });
     }
 
@@ -1210,6 +1293,7 @@ export function createStageController(): StageController {
       t0.set(initialConfig.palette[0]);
       t1.set(initialConfig.palette[1]);
       t2.set(initialConfig.palette[2]);
+      harmonizeNeonPalette(t0, t1, t2);
       c0.copy(t0);
       c1.copy(t1);
       c2.copy(t2);
@@ -1226,6 +1310,9 @@ export function createStageController(): StageController {
       renderer.setSize(window.innerWidth, window.innerHeight, false);
       renderer.toneMapping = THREE.ACESFilmicToneMapping;
       renderer.toneMappingExposure = 0.85;
+      // Accumulate draw calls across all composer passes; renderFrame() resets per frame
+      renderer.info.autoReset = false;
+      gpuTimer = new GpuFrameTimer(renderer.getContext() as WebGL2RenderingContext);
 
       buildScene();
       if (scene && camera) {
@@ -1246,7 +1333,13 @@ export function createStageController(): StageController {
         );
         composer.addPass(bloomPass);
         composer.addPass(new OutputPass());
+        gradingPass = new ColorGradingPass();
+        composer.addPass(gradingPass);
         applyQualityTier(true);
+
+        // Pay shader compile/link and upload costs here rather than in the first animated frames
+        warmUpActiveTier(true);
+        renderFrame(false);
       }
 
       (window as unknown as Record<string, unknown>).__discoStage = {
@@ -1257,6 +1350,7 @@ export function createStageController(): StageController {
       window.addEventListener("resize", handleResize);
       document.addEventListener("visibilitychange", handleVisibilityChange);
       lastFrameMs = performance.now();
+      lastAnimateMs = lastFrameMs;
       rafId = requestAnimationFrame(animate);
     },
 
@@ -1272,6 +1366,7 @@ export function createStageController(): StageController {
       t0.set(nextConfig.palette[0]);
       t1.set(nextConfig.palette[1]);
       t2.set(nextConfig.palette[2]);
+      harmonizeNeonPalette(t0, t1, t2);
       setArchetypeVisibility(nextConfig.archetype);
       if (paletteChanged) {
         transitionPulse = Math.min(1.5, Math.max(transitionPulse, 0.95));
@@ -1309,6 +1404,10 @@ export function createStageController(): StageController {
       activeCustom = null;
       typographyRig?.dispose();
       typographyRig = null;
+      gpuTimer?.dispose();
+      gpuTimer = null;
+      gradingPass?.dispose();
+      gradingPass = null;
       composer?.dispose();
       composer = null;
       bloomPass = null;
@@ -1316,6 +1415,8 @@ export function createStageController(): StageController {
       envRenderTarget = null;
       pmremGenerator?.dispose();
       pmremGenerator = null;
+      for (const b of instancedBatches) b.dispose();
+      instancedBatches.length = 0;
       for (const g of disposableGeos) g.dispose();
       for (const m of disposableMats) m.dispose();
       disposableGeos.length = 0;
