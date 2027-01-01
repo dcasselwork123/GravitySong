@@ -370,8 +370,8 @@ export function createWaveShaderMaterial(
           vec2 hit = vWorldPos.xy + R.xy * t;
           float ax = abs(hit.x);
           float h = hit.y - 0.8;
-          vec2 dTop = vec2(hit.y - 4.74, max(ax - 5.4, 0.0));
-          vec2 dSide = vec2(ax - 5.25 + h * 0.09, max(abs(h) - 4.1, 0.0));
+          vec2 dTop = vec2(hit.y - 5.05, max(ax - 5.35, 0.0));
+          vec2 dSide = vec2(ax - 5.6 + h * 0.09, max(abs(h) - 4.15, 0.0));
           float w = 0.10 + max(t, 0.0) * spread;
           float w2 = w * w;
           float glow = (exp(-dot(dTop, dTop) / w2) + exp(-dot(dSide, dSide) / w2)) * (0.10 / w);
