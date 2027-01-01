@@ -1,0 +1,78 @@
+{
+  "family": "basses",
+  "libraries": [
+    {
+      "name": "Karoryfer Meatbass",
+      "license": "CC0-1.0",
+      "sourceUrl": "https://github.com/sfzinstruments/karoryfer.meatbass",
+      "sizeBytes": 223255,
+      "instruments": ["upright_bass"]
+    },
+    {
+      "name": "Karoryfer Ergo Electric Upright Bass",
+      "license": "CC0-1.0",
+      "sourceUrl": "https://github.com/sfzinstruments/karoryfer.ergo",
+      "sizeBytes": 533029,
+      "instruments": ["electric_upright_bass"]
+    },
+    {
+      "name": "Karoryfer PastaBass",
+      "license": "CC0-1.0",
+      "sourceUrl": "https://github.com/sfzinstruments/karoryfer.pastabass",
+      "sizeBytes": 1246664,
+      "instruments": ["electric_bass", "muted_bass"]
+    },
+    {
+      "name": "Karoryfer Growlybass",
+      "license": "CC0-1.0",
+      "sourceUrl": "https://github.com/sfzinstruments/karoryfer.growlybass",
+      "sizeBytes": 676964,
+      "instruments": ["picked_bass"]
+    },
+    {
+      "name": "Gleitz MIDI.js Soundfonts (MusyngKite)",
+      "license": "CC-BY-SA-3.0",
+      "sourceUrl": "https://github.com/gleitz/midi-js-soundfonts",
+      "sizeBytes": 1480407,
+      "instruments": ["slap_bass", "slap_bass_2", "fretless_bass"]
+    },
+    {
+      "name": "TidalCycles TR-808 Fischer",
+      "license": "CC0-1.0",
+      "sourceUrl": "https://github.com/tidalcycles/sounds-tr808-fischer",
+      "sizeBytes": 150342,
+      "instruments": ["bass_808"]
+    },
+    {
+      "name": "Freesound Moog Minitaur - Saw Basic (Pack 17449)",
+      "license": "CC0-1.0",
+      "sourceUrl": "https://freesound.org/packs/17449/",
+      "sizeBytes": 491557,
+      "instruments": ["synth_bass"]
+    },
+    {
+      "name": "Freesound Roland Juno 6 - Pulse Bass",
+      "license": "CC0-1.0",
+      "sourceUrl": "https://freesound.org/s/302614/",
+      "sizeBytes": 228645,
+      "instruments": ["juno_bass"]
+    },
+    {
+      "name": "FreePats Lately Bass (Yamaha TX81Z)",
+      "license": "CC0-1.0",
+      "sourceUrl": "https://github.com/freepats/lately-bass",
+      "sizeBytes": 316919,
+      "instruments": ["lately_bass"]
+    },
+    {
+      "name": "Freesound Roland TB-03 Acid Bass by SGAK (Sound 467920)",
+      "license": "CC0-1.0",
+      "sourceUrl": "https://freesound.org/s/467920/",
+      "sizeBytes": 54645,
+      "instruments": ["acid_bass"]
+    }
+  ],
+  "totalSizeBytes": 5402427,
+  "sampleCount": 186,
+  "bankCount": 13
+}
