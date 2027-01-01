@@ -130,54 +130,208 @@ def yin_pitch(frame: np.ndarray, sr: int = SR) -> float:
     return float(sr / refined) if refined > 0 else 0.0
 
 
+def trim_silence(x: np.ndarray, sr: int = SR) -> np.ndarray:
+    if len(x) == 0:
+        return x
+    peak = float(np.max(np.abs(x)))
+    if peak < 1e-4:
+        return np.zeros(0, dtype=np.float32)
+    win = max(64, int(round(sr * 0.01)))
+    sil_rms = max(0.015, peak * 0.05)
+    first_start = -1
+    last_end = -1
+    for start in range(0, len(x), win):
+        end = min(len(x), start + win)
+        rms = float(np.sqrt(np.mean(x[start:end] ** 2)))
+        if rms >= sil_rms:
+            if first_start < 0:
+                first_start = start
+            last_end = end
+    if first_start < 0 or last_end <= first_start:
+        return np.zeros(0, dtype=np.float32)
+    return x[first_start:last_end]
+
+
+def snap_bars_power_of_two(duration_sec: float, bpm: float) -> int:
+    safe_bpm = max(60.0, min(220.0, bpm)) if math.isfinite(bpm) and bpm > 0 else 122.0
+    bar_sec = (60.0 / safe_bpm) * 4.0
+    raw_bars = max(0.0, duration_sec) / bar_sec
+    if raw_bars <= 1.08:
+        return 1
+    if raw_bars <= 2.08:
+        return 2
+    if raw_bars <= 4.08:
+        return 4
+    return 8
+
+
 def analyze_hum(x: np.ndarray, bpm: float, key_str: str) -> dict:
-    # Trim leading silence
-    abs_x = np.abs(x)
-    nz = np.where(abs_x > 0.06)[0]
-    if len(nz) > 0:
-        x = x[max(0, int(nz[0]) - int(0.02 * SR)):]
+    trimmed = trim_silence(x, SR)
+    if len(trimmed) == 0:
+        return {"ok": False, "error": "No pitched humming detected — try humming a bit closer to the mic."}
 
     sos = signal.butter(3, [75.0 / (0.5 * SR), 1100.0 / (0.5 * SR)], btype="bandpass", output="sos")
-    xf = signal.sosfilt(sos, x).astype(np.float32)
+    xf = signal.sosfilt(sos, trimmed).astype(np.float32)
 
-    root, scale = parse_key(key_str)
-    bar_sec = (60.0 / max(60.0, min(220.0, bpm))) * 4.0
-    step_sec = bar_sec / 16.0
     win = 2048
     hop = 512
-    votes: dict[int, list[int]] = {}
-    for start in range(0, max(1, len(xf) - win), hop):
-        hz = yin_pitch(xf[start:start + win], SR)
-        m = quantize_midi(hz, root, scale)
-        if m is not None:
-            t = (start + win * 0.5) / SR
-            step = int(round(t / step_sec)) % 16
-            votes.setdefault(step, []).append(m)
+    rms_win = max(64, int(round(SR * 0.01)))
+    if len(xf) < win:
+        xf = np.pad(xf, (0, win - len(xf)))
 
-    steps = ["~"] * 16
-    notes_found: list[str] = []
-    for s in range(16):
-        if s in votes and votes[s]:
-            med = sorted(votes[s])[len(votes[s]) // 2]
-            name = midi_to_strudel(med)
-            steps[s] = name
-            notes_found.append(name)
+    root, scale = parse_key(key_str)
+    safe_bpm = max(60.0, min(220.0, bpm)) if math.isfinite(bpm) and bpm > 0 else 122.0
+    bar_sec = (60.0 / safe_bpm) * 4.0
+    step_sec = bar_sec / 16.0
 
-    if not notes_found:
+    frames: list[tuple[float, float, int | None]] = []
+    for start in range(0, len(xf) - win + 1, hop):
+        center = start + (win // 2)
+        r0 = max(0, center - rms_win // 2)
+        r1 = min(len(xf), center + rms_win // 2)
+        local_rms = float(np.sqrt(np.mean(xf[r0:r1] ** 2))) if r1 > r0 else 0.0
+        note: int | None = None
+        if local_rms >= 0.025:
+            hz = yin_pitch(xf[start:start + win], SR)
+            note = quantize_midi(hz, root, scale)
+        frames.append((center / SR, local_rms, note))
+
+    # Smooth isolated 1-frame pitch glitches (preserve None gaps)
+    notes_list: list[int | None] = [f[2] for f in frames]
+    for i in range(1, len(notes_list) - 1):
+        prev_n, cur_n, next_n = notes_list[i - 1], notes_list[i], notes_list[i + 1]
+        if prev_n is not None and cur_n is not None and next_n is not None:
+            if prev_n == next_n and cur_n != prev_n:
+                notes_list[i] = prev_n
+            elif abs(cur_n - prev_n) >= 10 and abs(cur_n - next_n) >= 10 and abs(prev_n - next_n) <= 5:
+                notes_list[i] = int(round((prev_n + next_n) / 2.0))
+
+    segments: list[tuple[int, int, int]] = []
+    active: dict | None = None
+
+    def flush_active(override_end: int | None = None) -> None:
+        nonlocal active
+        if active is None:
+            return
+        end_idx = max(active["start"], override_end) if override_end is not None else active["end"]
+        segments.append((active["note"], active["start"], end_idx))
+        active = None
+
+    for i, (t_sec, local_rms, _) in enumerate(frames):
+        n = notes_list[i]
+        if n is None:
+            flush_active()
+            continue
+        if active is None or n != active["note"]:
+            flush_active()
+            active = {
+                "note": n,
+                "start": i,
+                "end": i,
+                "peak": local_rms,
+                "min_rms": local_rms,
+                "min_idx": i,
+                "last_onset": t_sec,
+            }
+            continue
+        had_dip = active["min_rms"] < active["peak"] * 0.55
+        rose_after = local_rms > active["min_rms"] * 1.55
+        if had_dip and rose_after and (t_sec - active["last_onset"]) >= 0.065:
+            flush_active(max(active["start"], active["min_idx"] - 1))
+            active = {
+                "note": n,
+                "start": i,
+                "end": i,
+                "peak": local_rms,
+                "min_rms": local_rms,
+                "min_idx": i,
+                "last_onset": t_sec,
+            }
+            continue
+        active["end"] = i
+        if local_rms < active["min_rms"]:
+            active["min_rms"] = local_rms
+            active["min_idx"] = i
+        if not had_dip and local_rms > active["peak"]:
+            active["peak"] = local_rms
+            active["min_rms"] = local_rms
+            active["min_idx"] = i
+    flush_active()
+
+    if not segments:
         return {"ok": False, "error": "No pitched humming detected — try humming a bit closer to the mic."}
-    clip = f'note("{" ".join(steps)}").s("sawtooth").lpf(1800).room(0.28).gain(0.68)'
-    return {"ok": True, "mode": "hum", "clip": clip, "summary": " ".join(notes_found[:8]), "steps": steps}
+
+    filtered = [s for s in segments if (s[2] - s[1] + 1) >= 2]
+    kept = filtered if filtered else segments
+
+    hop_sec = hop / SR
+    t0 = frames[kept[0][1]][0]
+    timed = [
+        (n, max(0.0, frames[s][0] - t0), max(hop_sec, frames[e][0] - t0 + hop_sec))
+        for (n, s, e) in kept
+    ]
+
+    take_dur = max(len(trimmed) / SR - t0, timed[-1][2])
+    bars = snap_bars_power_of_two(take_dur, safe_bpm)
+    total_steps = bars * 16
+
+    quantized: list[list[int]] = []
+    for (n, start_sec, end_sec) in timed:
+        start_step = max(0, int(round(start_sec / step_sec)))
+        prev = quantized[-1] if quantized else None
+        if start_step >= total_steps:
+            if prev is None or prev[1] < total_steps - 1:
+                start_step = total_steps - 1
+            else:
+                continue
+        if prev is not None and start_step <= prev[1]:
+            start_step = prev[1] + 1
+            if start_step >= total_steps:
+                continue
+        if prev is not None and prev[1] + prev[2] > start_step:
+            prev[2] = max(1, start_step - prev[1])
+        dur_steps = max(1, int(round((end_sec - start_sec) / step_sec)))
+        dur_steps = max(1, min(dur_steps, total_steps - start_step))
+        quantized.append([n, start_step, dur_steps])
+
+    if not quantized:
+        return {"ok": False, "error": "No pitched humming detected — try humming a bit closer to the mic."}
+
+    tokens: list[str] = []
+    notes_found: list[str] = []
+    cursor = 0
+    for idx, (n, start_step, dur_steps) in enumerate(quantized):
+        if start_step < cursor:
+            continue
+        while cursor < start_step:
+            tokens.append("~")
+            cursor += 1
+        next_start = quantized[idx + 1][1] if idx + 1 < len(quantized) else total_steps
+        length = max(1, min(dur_steps, min(total_steps, next_start) - start_step))
+        name = midi_to_strudel(n)
+        notes_found.append(name)
+        tokens.append(f"{name}@{length}" if length > 1 else name)
+        cursor = start_step + length
+    while cursor < total_steps:
+        tokens.append("~")
+        cursor += 1
+
+    slow_suffix = f".slow({bars})" if bars > 1 else ""
+    clip = f'note("{" ".join(tokens)}").s("sawtooth").lpf(1800).room(0.28).gain(0.68){slow_suffix}'
+    return {"ok": True, "mode": "hum", "clip": clip, "summary": " ".join(notes_found[:8]), "steps": tokens, "bars": bars}
 
 
 def analyze_beatbox(x: np.ndarray, bpm: float) -> dict:
-    nz = np.where(np.abs(x) > 0.08)[0]
-    if len(nz) > 0:
-        x = x[max(0, int(nz[0]) - int(0.015 * SR)):]
+    trimmed = trim_silence(x, SR)
+    if len(trimmed) == 0:
+        return {"ok": False, "error": "Audio clip too short to analyze beatbox."}
 
-    bar_sec = (60.0 / max(60.0, min(220.0, bpm))) * 4.0
+    safe_bpm = max(60.0, min(220.0, bpm)) if math.isfinite(bpm) and bpm > 0 else 122.0
+    bar_sec = (60.0 / safe_bpm) * 4.0
     step_sec = bar_sec / 16.0
     win = 512
     hop = 160
+    buf = trimmed if len(trimmed) >= win else np.pad(trimmed, (0, win - len(trimmed)))
     freqs = np.fft.rfftfreq(win, 1.0 / SR)
     prev_mag = np.zeros_like(freqs)
     flux_vals = []
@@ -185,8 +339,8 @@ def analyze_beatbox(x: np.ndarray, bpm: float) -> dict:
     mags = []
     zcrs = []
 
-    for start in range(0, max(1, len(x) - win), hop):
-        fr = x[start:start + win]
+    for start in range(0, len(buf) - win + 1, hop):
+        fr = buf[start:start + win]
         rms_vals.append(float(np.sqrt(np.mean(fr ** 2))))
         mag = np.abs(np.fft.rfft(fr * np.hanning(win)))
         flux = float(np.sum(np.maximum(0.0, mag - prev_mag)))
@@ -204,7 +358,7 @@ def analyze_beatbox(x: np.ndarray, bpm: float) -> dict:
     thresh_r = float(np.percentile(rms_arr, 65) * 1.10)
     min_gap = max(1, int(0.065 * SR / hop))
 
-    grid: dict[int, set[str]] = {}
+    raw_hits: list[tuple[float, str]] = []
     last_idx = -min_gap
     hits_count = {"bd": 0, "sd": 0, "hh": 0}
     for i in range(1, len(flux_arr) - 1):
@@ -222,22 +376,31 @@ def analyze_beatbox(x: np.ndarray, bpm: float) -> dict:
                 drum = "hh"
             else:
                 drum = "sd"
-            t = (i * hop) / SR
-            step = int(round(t / step_sec)) % 16
-            grid.setdefault(step, set()).add(drum)
+            raw_hits.append(((i * hop) / SR, drum))
             hits_count[drum] += 1
             last_idx = i
 
-    if sum(hits_count.values()) == 0:
+    if not raw_hits:
         return {"ok": False, "error": "No beatbox transients detected — try a punchier boom/tss/kah."}
+
+    t0 = raw_hits[0][0]
+    take_dur = max(len(trimmed) / SR - t0, raw_hits[-1][0] - t0)
+    bars = snap_bars_power_of_two(take_dur, safe_bpm)
+    total_steps = bars * 16
+
+    grid: dict[int, set[str]] = {}
+    for (t_sec, drum) in raw_hits:
+        step = max(0, min(total_steps - 1, int(round((t_sec - t0) / step_sec))))
+        grid.setdefault(step, set()).add(drum)
 
     layers = []
     for sound in ("bd", "sd", "hh"):
-        row = " ".join(sound if sound in grid.get(s, set()) else "~" for s in range(16))
+        row = " ".join(sound if sound in grid.get(s, set()) else "~" for s in range(total_steps))
         layers.append(f's("{row}")')
-    clip = f"stack({', '.join(layers)}).gain(0.75)"
+    slow_suffix = f".slow({bars})" if bars > 1 else ""
+    clip = f"stack({', '.join(layers)}).gain(0.75){slow_suffix}"
     summary = f"bd:{hits_count['bd']} sd:{hits_count['sd']} hh:{hits_count['hh']}"
-    return {"ok": True, "mode": "beatbox", "clip": clip, "summary": summary}
+    return {"ok": True, "mode": "beatbox", "clip": clip, "summary": summary, "bars": bars}
 
 
 if __name__ == "__main__":

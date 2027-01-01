@@ -70,6 +70,19 @@ export function buildSungTrackPattern(index: number, bars: number): string {
 }
 
 /**
+ * Returns true when the current Strudel code & rig represent a blank canvas with no active layers.
+ */
+export function isBlankSongCanvas(code: string, trackCount = 0): boolean {
+  if (trackCount > 0) return false;
+  const stripped = code
+    .replace(/\/\/[^\n]*/g, "")
+    .replace(/\bset(?:cpm|cps)\s*\([^)]*\)\s*;?/gi, "")
+    .replace(/\bsilence\s*;?/gi, "")
+    .trim();
+  return stripped.length === 0;
+}
+
+/**
  * Maps a validated hum/MIDI note clip to a named melody track using only preloaded sounds.
  */
 export function buildInstrumentTrackPattern(
@@ -80,18 +93,21 @@ export function buildInstrumentTrackPattern(
   const m = clip.match(/^note\("([^"]+)"\)/);
   if (!m) return "";
   const notes = m[1]!;
+  const slowMatch = clip.match(/\.slow\(([1-8])\)$/);
+  const slowBars = slowMatch ? Number(slowMatch[1]) : 1;
+  const slowPart = slowBars > 1 ? `.slow(${slowBars})` : "";
   switch (instrument) {
     case "bass":
-      return `note("${notes}").s("sawtooth").lpf(550).lpq(3).decay(0.2).sustain(0.35).gain(0.7)`;
+      return `note("${notes}").s("sawtooth").lpf(550).lpq(3).decay(0.2).sustain(0.35).gain(0.7)${slowPart}`;
     case "sax":
-      return `note("${notes}").s("sax").room(0.4).gain(0.62)`;
+      return `note("${notes}").s("sax").room(0.4).gain(0.62)${slowPart}`;
     case "keys":
-      return `note("${notes}").s("triangle").lpf(2400).room(0.35).gain(0.58)`;
+      return `note("${notes}").s("triangle").lpf(2400).room(0.35).gain(0.58)${slowPart}`;
     case "gtr":
-      return `note("${notes}").s("gtr").lpf(2600).room(0.3).gain(0.58)`;
+      return `note("${notes}").s("gtr").lpf(2600).room(0.3).gain(0.58)${slowPart}`;
     case "synth":
     default:
-      return `note("${notes}").s("sawtooth").lpf(2200).room(0.3).gain(0.62)`;
+      return `note("${notes}").s("sawtooth").lpf(2200).room(0.3).gain(0.62)${slowPart}`;
   }
 }
 

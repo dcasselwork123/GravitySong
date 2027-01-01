@@ -1,5 +1,11 @@
 export interface MidiHit { note: number; step: number }
 
+export interface WeightedMidiEvent {
+  note: number;
+  startStep: number;
+  durationSteps: number;
+}
+
 export function midiClip(hits: MidiHit[]): string {
   const steps = Array.from({ length: 16 }, () => new Set<number>());
   for (const { note, step } of hits) {
@@ -8,6 +14,53 @@ export function midiClip(hits: MidiHit[]): string {
   if (!steps.some(step => step.size)) return "";
   const pattern = steps.map(step => step.size > 1 ? `[${[...step].join(",")}]` : [...step][0] ?? "~");
   return `note("${pattern.join(" ")}").s("sawtooth").gain(0.24)`;
+}
+
+/**
+ * Formats non-overlapping weighted MIDI note events over `bars` (1, 2, 4, or 8) bars
+ * using Strudel mini-notation weights (`note@len`) so held notes don't retrigger.
+ */
+export function midiWeightedClip(events: WeightedMidiEvent[], bars = 1): string {
+  const safeBars = bars === 2 || bars === 4 || bars === 8 ? bars : 1;
+  const totalSteps = safeBars * 16;
+  const clean = events
+    .filter(
+      (e) =>
+        Number.isInteger(e.note) &&
+        e.note >= 0 &&
+        e.note <= 127 &&
+        Number.isInteger(e.startStep) &&
+        e.startStep >= 0 &&
+        e.startStep < totalSteps
+    )
+    .sort((a, b) => a.startStep - b.startStep);
+
+  if (clean.length === 0) return "";
+
+  const tokens: string[] = [];
+  let cursor = 0;
+
+  for (let i = 0; i < clean.length; i++) {
+    const ev = clean[i]!;
+    if (ev.startStep < cursor) continue;
+    while (cursor < ev.startStep) {
+      tokens.push("~");
+      cursor++;
+    }
+    const nextStart = i + 1 < clean.length ? clean[i + 1]!.startStep : totalSteps;
+    const maxLen = Math.max(1, Math.min(totalSteps, nextStart) - ev.startStep);
+    const len = Math.max(1, Math.min(Math.round(ev.durationSteps), maxLen));
+    tokens.push(len > 1 ? `${ev.note}@${len}` : `${ev.note}`);
+    cursor = ev.startStep + len;
+  }
+
+  while (cursor < totalSteps) {
+    tokens.push("~");
+    cursor++;
+  }
+
+  const slowSuffix = safeBars > 1 ? `.slow(${safeBars})` : "";
+  return `note("${tokens.join(" ")}").s("sawtooth").gain(0.24)${slowSuffix}`;
 }
 
 // M arms one bar after the next downbeat. Keyboard input works without Web MIDI.

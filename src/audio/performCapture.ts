@@ -1,4 +1,4 @@
-import { midiClip } from "./midiInput";
+import { midiClip, midiWeightedClip, type WeightedMidiEvent } from "./midiInput";
 
 // The master bus guards its own contexts against close() after initialization.
 const closeMicContext = globalThis.AudioContext?.prototype.close;
@@ -119,9 +119,12 @@ export function pitchHz(samples: Float32Array, rate: number, minRms = 0.0035): n
  * Median-votes all detected MIDI notes per 16th-note step and suppresses isolated
  * single-step octave spikes (>10 semitone jumps that immediately revert).
  */
-export function stabilizeHumGrid(stepVotes: Map<number, number[]>): Array<{ step: number; note: number }> {
+export function stabilizeHumGrid(
+  stepVotes: Map<number, number[]>,
+  totalSteps = 16
+): Array<{ step: number; note: number }> {
   const entries: Array<{ step: number; note: number }> = [];
-  for (let step = 0; step < 16; step++) {
+  for (let step = 0; step < totalSteps; step++) {
     const votes = stepVotes.get(step);
     if (!votes || votes.length === 0) continue;
     const sorted = [...votes].sort((a, b) => a - b);
@@ -222,6 +225,316 @@ function fftMagnitudes(frame: Float32Array): Float32Array {
   return mag;
 }
 
+export interface AnalyzedClipResult {
+  clip: string;
+  bpm: number;
+  bars: 1 | 2 | 4 | 8;
+  noteCount: number;
+}
+
+/**
+ * Trims leading and trailing silence using a 10ms RMS envelope.
+ */
+export function trimSilence(samples: Float32Array, sampleRate: number): Float32Array {
+  if (samples.length === 0 || sampleRate <= 0) return new Float32Array(0);
+  let peak = 0;
+  for (let i = 0; i < samples.length; i++) {
+    const a = Math.abs(samples[i]!);
+    if (a > peak) peak = a;
+  }
+  if (peak < 0.004) return new Float32Array(0);
+
+  const win = Math.max(64, Math.round(sampleRate * 0.01));
+  const silRms = Math.max(0.0035, peak * 0.05);
+
+  let firstStart = -1;
+  let lastEnd = -1;
+  for (let start = 0; start < samples.length; start += win) {
+    const end = Math.min(samples.length, start + win);
+    let sumSq = 0;
+    for (let i = start; i < end; i++) sumSq += samples[i]! * samples[i]!;
+    const rms = Math.sqrt(sumSq / Math.max(1, end - start));
+    if (rms >= silRms) {
+      if (firstStart < 0) firstStart = start;
+      lastEnd = end;
+    }
+  }
+  if (firstStart < 0 || lastEnd <= firstStart) return new Float32Array(0);
+  return samples.subarray(firstStart, lastEnd);
+}
+
+/**
+ * Rounds a take duration in seconds up to 1, 2, 4, or 8 bars (capped at 8),
+ * with a small tail tolerance so a 1-bar take doesn't accidentally spill into 2 bars.
+ */
+export function snapBarsToPowerOfTwo(durationSec: number, bpm: number): 1 | 2 | 4 | 8 {
+  const safeBpm = Number.isFinite(bpm) && bpm > 0 ? bpm : 122;
+  const barSec = 240 / safeBpm;
+  const rawBars = Math.max(0, durationSec) / barSec;
+  if (rawBars <= 1.08) return 1;
+  if (rawBars <= 2.08) return 2;
+  if (rawBars <= 4.08) return 4;
+  return 8;
+}
+
+/**
+ * Estimates a clean, predictable BPM in [60, 180] from inter-onset intervals.
+ * Falls back to `fallbackBpm` if fewer than 3 onsets are present.
+ */
+export function estimateBpmFromOnsets(onsetTimesSec: number[], fallbackBpm: number): number {
+  const safeFallback = Number.isFinite(fallbackBpm) && fallbackBpm > 0
+    ? Math.round(Math.min(180, Math.max(60, fallbackBpm)))
+    : 122;
+  if (onsetTimesSec.length < 3) return safeFallback;
+
+  const iois: number[] = [];
+  for (let i = 1; i < onsetTimesSec.length; i++) {
+    const dt = onsetTimesSec[i]! - onsetTimesSec[i - 1]!;
+    if (dt >= 0.08 && dt <= 2.0) iois.push(dt);
+  }
+  if (iois.length < 2) return safeFallback;
+
+  iois.sort((a, b) => a - b);
+  const medianIoi = iois[Math.floor(iois.length / 2)]!;
+  let est = 60 / medianIoi;
+  while (est < 75) est *= 2;
+  while (est > 150) est /= 2;
+  return Math.round(Math.min(180, Math.max(60, est)));
+}
+
+function windowRms(samples: Float32Array, start: number, end: number): number {
+  const s = Math.max(0, start);
+  const e = Math.min(samples.length, end);
+  if (e <= s) return 0;
+  let sumSq = 0;
+  for (let i = s; i < e; i++) sumSq += samples[i]! * samples[i]!;
+  return Math.sqrt(sumSq / (e - s));
+}
+
+/**
+ * Offline hum/instrument-to-MIDI-clip analyzer operating on a single captured PCM buffer.
+ * Supports multi-bar takes (1/2/4/8 bars, no % 16 wrap), onset detection for re-struck
+ * repeated pitches, Strudel `@N` note weights, and optional fresh-song tempo estimation.
+ */
+export function analyzeHumTake(
+  samples: Float32Array,
+  sampleRate: number,
+  bpm: number,
+  key: string,
+  options?: { estimateTempo?: boolean }
+): AnalyzedClipResult {
+  const safeBpm = Number.isFinite(bpm) && bpm > 0 ? bpm : 122;
+  const empty: AnalyzedClipResult = { clip: "", bpm: safeBpm, bars: 1, noteCount: 0 };
+  if (samples.length === 0 || sampleRate <= 0) return empty;
+
+  const trimmed = trimSilence(samples, sampleRate);
+  if (trimmed.length === 0) return empty;
+
+  const frameSize = sampleRate >= 32000 ? 2048 : 1024;
+  const hop = frameSize >> 2;
+  const rmsWin = Math.max(64, Math.round(sampleRate * 0.01));
+
+  let buf = trimmed;
+  if (buf.length < frameSize) {
+    const padded = new Float32Array(frameSize);
+    padded.set(trimmed, 0);
+    buf = padded;
+  }
+
+  interface PitchFrame {
+    timeSec: number;
+    localRms: number;
+    note: number | null;
+  }
+
+  const frames: PitchFrame[] = [];
+  let floor = 0.004;
+
+  for (let start = 0; start + frameSize <= buf.length; start += hop) {
+    const slice = buf.subarray(start, start + frameSize);
+    const center = start + (frameSize >> 1);
+    const localRms = windowRms(buf, center - (rmsWin >> 1), center + (rmsWin >> 1));
+    const minRms = Math.max(0.0035, floor * 1.65);
+
+    let note: number | null = null;
+    if (localRms >= minRms) {
+      const hz = pitchHz(slice, sampleRate, minRms);
+      note = quantizePitch(hz, key);
+    }
+    if (note === null) {
+      floor += (localRms - floor) * 0.08;
+    }
+    frames.push({ timeSec: center / sampleRate, localRms, note });
+  }
+
+  if (frames.length === 0) return empty;
+
+  // Smooth isolated 1-frame pitch glitches (never fill unvoiced nulls so short gaps stay intact)
+  for (let i = 1; i < frames.length - 1; i++) {
+    const prev = frames[i - 1]!.note;
+    const cur = frames[i]!.note;
+    const next = frames[i + 1]!.note;
+    if (prev !== null && cur !== null && next !== null) {
+      if (prev === next && cur !== prev) {
+        frames[i]!.note = prev;
+      } else if (Math.abs(cur - prev) >= 10 && Math.abs(cur - next) >= 10 && Math.abs(prev - next) <= 5) {
+        frames[i]!.note = Math.round((prev + next) / 2);
+      }
+    }
+  }
+
+  // Segment frames into note events, splitting on unvoiced gaps, pitch changes,
+  // or RMS dip-then-rise re-articulation onsets.
+  interface RawSegment {
+    note: number;
+    startIdx: number;
+    endIdx: number;
+  }
+
+  const segments: RawSegment[] = [];
+  let active: {
+    note: number;
+    startIdx: number;
+    endIdx: number;
+    peakRms: number;
+    minRmsSincePeak: number;
+    minIdxSincePeak: number;
+    lastOnsetSec: number;
+  } | null = null;
+
+  const flushActive = (overrideEndIdx?: number) => {
+    if (!active) return;
+    const endIdx = overrideEndIdx !== undefined ? Math.max(active.startIdx, overrideEndIdx) : active.endIdx;
+    segments.push({ note: active.note, startIdx: active.startIdx, endIdx });
+    active = null;
+  };
+
+  for (let i = 0; i < frames.length; i++) {
+    const f = frames[i]!;
+    if (f.note === null) {
+      flushActive();
+      continue;
+    }
+    if (!active) {
+      active = {
+        note: f.note,
+        startIdx: i,
+        endIdx: i,
+        peakRms: f.localRms,
+        minRmsSincePeak: f.localRms,
+        minIdxSincePeak: i,
+        lastOnsetSec: f.timeSec,
+      };
+      continue;
+    }
+    if (f.note !== active.note) {
+      flushActive();
+      active = {
+        note: f.note,
+        startIdx: i,
+        endIdx: i,
+        peakRms: f.localRms,
+        minRmsSincePeak: f.localRms,
+        minIdxSincePeak: i,
+        lastOnsetSec: f.timeSec,
+      };
+      continue;
+    }
+
+    // Same pitch: check for dip-then-rise re-articulation
+    const hadDip = active.minRmsSincePeak < active.peakRms * 0.55;
+    const roseAfterDip = f.localRms > active.minRmsSincePeak * 1.55;
+    const refractoryOk = f.timeSec - active.lastOnsetSec >= 0.065;
+    if (hadDip && roseAfterDip && refractoryOk) {
+      flushActive(Math.max(active.startIdx, active.minIdxSincePeak - 1));
+      active = {
+        note: f.note,
+        startIdx: i,
+        endIdx: i,
+        peakRms: f.localRms,
+        minRmsSincePeak: f.localRms,
+        minIdxSincePeak: i,
+        lastOnsetSec: f.timeSec,
+      };
+      continue;
+    }
+
+    active.endIdx = i;
+    if (f.localRms < active.minRmsSincePeak) {
+      active.minRmsSincePeak = f.localRms;
+      active.minIdxSincePeak = i;
+    }
+    if (!hadDip && f.localRms > active.peakRms) {
+      active.peakRms = f.localRms;
+      active.minRmsSincePeak = f.localRms;
+      active.minIdxSincePeak = i;
+    }
+  }
+  flushActive();
+
+  if (segments.length === 0) return empty;
+
+  // Drop 1-frame boundary transition glitches unless every segment is 1 frame
+  const filtered = segments.filter((s) => s.endIdx - s.startIdx + 1 >= 2);
+  const kept = filtered.length > 0 ? filtered : segments;
+
+  const hopSec = hop / sampleRate;
+  const t0 = frames[kept[0]!.startIdx]!.timeSec;
+  const timedEvents = kept.map((seg) => ({
+    note: seg.note,
+    startSec: Math.max(0, frames[seg.startIdx]!.timeSec - t0),
+    endSec: Math.max(hopSec, frames[seg.endIdx]!.timeSec - t0 + hopSec),
+  }));
+
+  const effectiveBpm = options?.estimateTempo
+    ? estimateBpmFromOnsets(
+        timedEvents.map((e) => e.startSec),
+        safeBpm
+      )
+    : safeBpm;
+
+  const takeDurationSec = Math.max(
+    trimmed.length / sampleRate - t0,
+    timedEvents[timedEvents.length - 1]!.endSec
+  );
+  const bars = snapBarsToPowerOfTwo(takeDurationSec, effectiveBpm);
+  const totalSteps = bars * 16;
+  const barSec = 240 / effectiveBpm;
+  const stepSec = barSec / 16;
+
+  const quantized: WeightedMidiEvent[] = [];
+  for (const ev of timedEvents) {
+    let startStep = Math.round(ev.startSec / stepSec);
+    if (startStep < 0) startStep = 0;
+
+    const prev = quantized[quantized.length - 1];
+    if (startStep >= totalSteps) {
+      // Never wrap to step 0: clamp to last free step or drop
+      if (!prev || prev.startStep < totalSteps - 1) {
+        startStep = totalSteps - 1;
+      } else {
+        continue;
+      }
+    }
+
+    if (prev && startStep <= prev.startStep) {
+      startStep = prev.startStep + 1;
+      if (startStep >= totalSteps) continue;
+    }
+
+    if (prev && prev.startStep + prev.durationSteps > startStep) {
+      prev.durationSteps = Math.max(1, startStep - prev.startStep);
+    }
+
+    const durSteps = Math.max(1, Math.round((ev.endSec - ev.startSec) / stepSec));
+    const clampedDur = Math.max(1, Math.min(durSteps, totalSteps - startStep));
+    quantized.push({ note: ev.note, startStep, durationSteps: clampedDur });
+  }
+
+  const clip = midiWeightedClip(quantized, bars);
+  return { clip, bpm: effectiveBpm, bars, noteCount: quantized.length };
+}
+
 /**
  * Offline hum-to-MIDI-clip analyzer operating on a single already-captured PCM buffer.
  */
@@ -231,60 +544,44 @@ export function analyzeHumBuffer(
   bpm: number,
   key: string
 ): string {
-  const frameSize = 2048;
-  const hop = 512;
-  if (samples.length < frameSize || sampleRate <= 0) return "";
-  const safeBpm = Number.isFinite(bpm) && bpm > 0 ? bpm : 122;
-  const barSec = 240 / safeBpm;
-  const humVotes = new Map<number, number[]>();
-  let floor = 0.004;
-
-  for (let start = 0; start + frameSize <= samples.length; start += hop) {
-    const slice = samples.subarray(start, start + frameSize);
-    let sumSq = 0;
-    for (let i = 0; i < frameSize; i++) sumSq += slice[i]! * slice[i]!;
-    const rms = Math.sqrt(sumSq / frameSize);
-    const minRms = Math.max(0.0035, floor * 1.65);
-    const hz = pitchHz(slice, sampleRate, minRms);
-    const note = quantizePitch(hz, key);
-    if (note !== null) {
-      const timeSec = (start + frameSize * 0.5) / sampleRate;
-      const step = ((Math.round((timeSec / barSec) * 16) % 16) + 16) % 16;
-      const arr = humVotes.get(step) ?? [];
-      arr.push(note);
-      humVotes.set(step, arr);
-    } else {
-      floor += (rms - floor) * 0.08;
-    }
-  }
-
-  const stabilized = stabilizeHumGrid(humVotes);
-  if (!stabilized.length) return "";
-  return midiClip(stabilized);
+  return analyzeHumTake(samples, sampleRate, bpm, key).clip;
 }
 
 /**
- * Offline beatbox-to-drum-clip analyzer operating on a single already-captured PCM buffer.
+ * Offline beatbox-to-drum-clip analyzer with silence trimming, multi-bar support (1/2/4/8),
+ * no % 16 wrap, and optional fresh-song tempo estimation.
  */
-export function analyzeBeatboxBuffer(
+export function analyzeBeatboxTake(
   samples: Float32Array,
   sampleRate: number,
-  bpm: number
-): string {
+  bpm: number,
+  options?: { estimateTempo?: boolean }
+): AnalyzedClipResult {
+  const safeBpm = Number.isFinite(bpm) && bpm > 0 ? bpm : 122;
+  const empty: AnalyzedClipResult = { clip: "", bpm: safeBpm, bars: 1, noteCount: 0 };
   const frameSize = 1024;
   const hop = 256;
-  if (samples.length < frameSize || sampleRate <= 0) return "";
-  const safeBpm = Number.isFinite(bpm) && bpm > 0 ? bpm : 122;
-  const barSec = 240 / safeBpm;
+  if (samples.length < frameSize || sampleRate <= 0) return empty;
+
+  const trimmed = trimSilence(samples, sampleRate);
+  if (trimmed.length === 0) return empty;
+
+  let buf = trimmed;
+  if (buf.length < frameSize) {
+    const padded = new Float32Array(frameSize);
+    padded.set(trimmed, 0);
+    buf = padded;
+  }
+
   const binHz = sampleRate / frameSize;
-  const drumGrid = new Map<number, Set<string>>();
-  let prevMag = new Float32Array(frameSize >> 1);
+  const rawHits: Array<{ timeSec: number; hit: "bd" | "sd" | "hh" }> = [];
+  const prevMag = new Float32Array(frameSize >> 1);
   let floor = 0.004;
   let fluxFloor = 0.05;
   let lastHitSec = -1;
 
-  for (let start = 0; start + frameSize <= samples.length; start += hop) {
-    const slice = samples.subarray(start, start + frameSize);
+  for (let start = 0; start + frameSize <= buf.length; start += hop) {
+    const slice = buf.subarray(start, start + frameSize);
     let sumSq = 0;
     for (let i = 0; i < frameSize; i++) sumSq += slice[i]! * slice[i]!;
     const rms = Math.sqrt(sumSq / frameSize);
@@ -313,22 +610,59 @@ export function analyzeBeatboxBuffer(
         if (freq < 240) low += energy;
       }
       const hit = classifyBeat(weighted / power, low / power, zeroCrossingRate(slice));
-      const step = ((Math.round((nowSec / barSec) * 16) % 16) + 16) % 16;
-      const set = drumGrid.get(step) ?? new Set<string>();
-      set.add(hit);
-      drumGrid.set(step, set);
+      rawHits.push({ timeSec: nowSec, hit });
       lastHitSec = nowSec;
     }
     floor += (rms - floor) * 0.18;
     fluxFloor += (flux - fluxFloor) * 0.18;
   }
 
-  if (!drumGrid.size) return "";
+  if (rawHits.length === 0) return empty;
+
+  const t0 = rawHits[0]!.timeSec;
+  const relHits = rawHits.map((h) => ({ timeSec: Math.max(0, h.timeSec - t0), hit: h.hit }));
+  const effectiveBpm = options?.estimateTempo
+    ? estimateBpmFromOnsets(
+        relHits.map((h) => h.timeSec),
+        safeBpm
+      )
+    : safeBpm;
+
+  const takeDurationSec = Math.max(
+    trimmed.length / sampleRate - t0,
+    relHits[relHits.length - 1]!.timeSec
+  );
+  const bars = snapBarsToPowerOfTwo(takeDurationSec, effectiveBpm);
+  const totalSteps = bars * 16;
+  const barSec = 240 / effectiveBpm;
+
+  const drumGrid = new Map<number, Set<string>>();
+  for (const h of relHits) {
+    const rawStep = Math.round((h.timeSec / barSec) * 16);
+    const step = Math.max(0, Math.min(totalSteps - 1, rawStep));
+    const set = drumGrid.get(step) ?? new Set<string>();
+    set.add(h.hit);
+    drumGrid.set(step, set);
+  }
+
   const drums = ["bd", "sd", "hh"].map((sound) => {
-    const steps = Array.from({ length: 16 }, (_, i) => (drumGrid.get(i)?.has(sound) ? sound : "~"));
+    const steps = Array.from({ length: totalSteps }, (_, i) => (drumGrid.get(i)?.has(sound) ? sound : "~"));
     return `s("${steps.join(" ")}")`;
   });
-  return `stack(${drums.join(", ")}).gain(0.72)`;
+  const slowSuffix = bars > 1 ? `.slow(${bars})` : "";
+  const clip = `stack(${drums.join(", ")}).gain(0.72)${slowSuffix}`;
+  return { clip, bpm: effectiveBpm, bars, noteCount: relHits.length };
+}
+
+/**
+ * Offline beatbox-to-drum-clip analyzer operating on a single already-captured PCM buffer.
+ */
+export function analyzeBeatboxBuffer(
+  samples: Float32Array,
+  sampleRate: number,
+  bpm: number
+): string {
+  return analyzeBeatboxTake(samples, sampleRate, bpm).clip;
 }
 
 export function beginCapture(
