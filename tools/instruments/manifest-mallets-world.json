@@ -1,0 +1,72 @@
+{
+  "family": "mallets-world",
+  "libraries": [
+    {
+      "name": "Versilian Community Sample Library (VCSL)",
+      "license": "CC0-1.0",
+      "sourceUrl": "https://github.com/sgossner/VCSL",
+      "sizeBytes": 12827364,
+      "instruments": [
+        "marimba",
+        "marimba_soft",
+        "vibraphone",
+        "vibraphone_hard",
+        "vibraphone_bowed",
+        "xylophone",
+        "xylophone_soft",
+        "glockenspiel",
+        "hand_chimes",
+        "balafon",
+        "balafon_hard",
+        "kalimba",
+        "mbira",
+        "dan_tranh",
+        "tubular_bells",
+        "timpani",
+        "timpani_soft",
+        "timpani_roll"
+      ]
+    },
+    {
+      "name": "jSteelDrum v2 (Jeff Learman)",
+      "license": "CC0 / Unlicense",
+      "sourceUrl": "https://github.com/sfzinstruments/jlearman.SteelDrum",
+      "sizeBytes": 2112490,
+      "instruments": [
+        "steel_drums",
+        "steel_drums_soft"
+      ]
+    },
+    {
+      "name": "FreePats Button Accordion HN",
+      "license": "CC0-1.0",
+      "sourceUrl": "https://github.com/freepats/button-accordion-HN",
+      "sizeBytes": 2689613,
+      "instruments": [
+        "accordion"
+      ]
+    },
+    {
+      "name": "FluidR3 GM SoundFont (Frank Wen)",
+      "license": "MIT",
+      "sourceUrl": "https://deb.debian.org/debian/pool/main/f/fluid-soundfont/fluid-soundfont_3.1.orig.tar.gz",
+      "sizeBytes": 747275,
+      "instruments": [
+        "sitar",
+        "banjo"
+      ]
+    },
+    {
+      "name": "MusyngKite SoundFont (midi-js-soundfonts render)",
+      "license": "CC-BY-SA-3.0",
+      "sourceUrl": "https://github.com/gleitz/midi-js-soundfonts/tree/gh-pages/MusyngKite/koto-mp3",
+      "sizeBytes": 465176,
+      "instruments": [
+        "koto"
+      ]
+    }
+  ],
+  "totalSizeBytes": 18841918,
+  "sampleCount": 285,
+  "bankCount": 24
+}
