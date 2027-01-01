@@ -1,0 +1,69 @@
+{
+    "family":  "woodwinds",
+    "libraries":  [
+                      {
+                          "name":  "MTG Solo Saxophones (recordings: Music Technology Group, UPF; SFZ edit: kinwie)",
+                          "license":  "CC-BY-4.0",
+                          "sourceUrl":  "https://github.com/sfzinstruments/MTG.SoloSax",
+                          "sizeBytes":  11020898,
+                          "instruments":  [
+                                              "tenor_sax",
+                                              "tenor_sax_soft",
+                                              "alto_sax",
+                                              "alto_sax_soft",
+                                              "baritone_sax",
+                                              "baritone_sax_soft",
+                                              "soprano_sax",
+                                              "soprano_sax_soft"
+                                          ]
+                      },
+                      {
+                          "name":  "VSCO 2 Community Edition (Versilian Studios)",
+                          "license":  "CC0-1.0",
+                          "sourceUrl":  "https://github.com/sgossner/VSCO-2-CE",
+                          "sizeBytes":  12460987,
+                          "instruments":  [
+                                              "flute",
+                                              "flute_expressive",
+                                              "flute_staccato",
+                                              "clarinet",
+                                              "clarinet_staccato",
+                                              "oboe",
+                                              "oboe_straight",
+                                              "oboe_staccato",
+                                              "bassoon",
+                                              "bassoon_vibrato",
+                                              "bassoon_staccato",
+                                              "piccolo",
+                                              "piccolo_staccato"
+                                          ]
+                      },
+                      {
+                          "name":  "Versilian Community Sample Library (VCSL)",
+                          "license":  "CC0-1.0",
+                          "sourceUrl":  "https://github.com/sgossner/VCSL",
+                          "sizeBytes":  10037589,
+                          "instruments":  [
+                                              "tenor_sax_vibrato",
+                                              "tenor_sax_staccato",
+                                              "recorder",
+                                              "recorder_staccato",
+                                              "soprano_recorder",
+                                              "tenor_recorder",
+                                              "bass_recorder"
+                                          ]
+                      },
+                      {
+                          "name":  "MusyngKite SoundFont via midi-js-soundfonts",
+                          "license":  "CC-BY-SA-3.0",
+                          "sourceUrl":  "https://github.com/gleitz/midi-js-soundfonts",
+                          "sizeBytes":  585935,
+                          "instruments":  [
+                                              "pan_flute"
+                                          ]
+                      }
+                  ],
+    "totalSizeBytes":  34105409,
+    "sampleCount":  506,
+    "bankCount":  29
+}
