@@ -56,6 +56,7 @@ import { createMidiInput } from "./audio/midiInput";
 import {
   applyLiveCodeResponse,
   createBlankSessionState,
+  resetToNewSong,
   snapshot,
   saveScene,
   queueScene,
@@ -65,6 +66,7 @@ import {
 import {
   SCENE_ARCHETYPES,
   type GeminiLiveCodeResponse,
+  type SavedSectionsFrameSnapshot,
   type SceneArchetype,
   type SessionState,
   type StreamEvent,
@@ -99,6 +101,7 @@ import {
   buildRemoteSectionsPayload,
   captureSectionSnapshot,
   cloneRig,
+  cloneSectionSnapshot,
   commitQueuedSection,
   createNewSection,
   deleteSection,
@@ -118,6 +121,20 @@ import {
   type SavedSection,
   type SectionsStoreState,
 } from "./state/sections";
+import {
+  deleteLayer,
+  ensureLayerLabels,
+  parseLayers,
+  renameLayer,
+  setLayerVolume,
+  toggleLayerMute,
+  toggleLayerSolo,
+  toRemoteLayerSummaries,
+} from "./composer/layers";
+import {
+  parseLayerVoiceCommand,
+  type LayerVoiceCommand,
+} from "./composer/layerCommands";
 import { buildSingScore } from "./composer/singScore";
 import {
   formatSingErrorForHud,
@@ -302,6 +319,256 @@ function snapshotCurrentAsResponse(summary = "Restored groove"): GeminiLiveCodeR
 
 function syncHistoryHud(): void {
   hud.setHistoryState(state.undoStack.length > 0, state.redoStack.length > 0);
+}
+
+function withLabeledStrudelCode(s: SessionState): SessionState {
+  if (!s.strudelCode || !s.strudelCode.trim()) return s;
+  const labeled = ensureLayerLabels(s.strudelCode);
+  if (!labeled || labeled === s.strudelCode) return s;
+  return { ...s, strudelCode: labeled };
+}
+
+function syncLayersUiAndRemote(broadcast = true): void {
+  const layers = parseLayers(state.strudelCode);
+  hud.setLayers(layers);
+  if (broadcast && tvBroadcasterReady) {
+    tvBroadcaster.broadcastRemoteState();
+  }
+}
+
+function cloneSectionsStoreForHistory(store: SectionsStoreState): SavedSectionsFrameSnapshot {
+  return {
+    sections: store.sections.map((s) => ({
+      id: s.id,
+      name: s.name,
+      snapshot: cloneSectionSnapshot(s.snapshot),
+      updatedAt: s.updatedAt,
+    })),
+    activeSectionId: store.activeSectionId,
+    queuedSectionId: store.queuedSectionId,
+    playAll: store.playAll,
+    playAllBars: store.playAllBars,
+  };
+}
+
+function restoreSectionsStoreFromHistory(snap: SavedSectionsFrameSnapshot): SectionsStoreState {
+  return {
+    sections: (snap.sections as SavedSection[]).map((s) => ({
+      id: s.id,
+      name: s.name,
+      snapshot: cloneSectionSnapshot(s.snapshot),
+      updatedAt: s.updatedAt,
+    })),
+    activeSectionId: snap.activeSectionId,
+    queuedSectionId: snap.queuedSectionId,
+    playAll: snap.playAll,
+    playAllBars: snap.playAllBars,
+  };
+}
+
+let lastVolumeUndoAt = 0;
+let lastVolumeUndoLayerId: string | null = null;
+
+function shouldPushVolumeUndo(layerId: string): boolean {
+  const now = performance.now();
+  if (lastVolumeUndoLayerId !== layerId || now - lastVolumeUndoAt > 1200) {
+    lastVolumeUndoLayerId = layerId;
+    lastVolumeUndoAt = now;
+    return true;
+  }
+  lastVolumeUndoAt = now;
+  return false;
+}
+
+async function applyLayerMutation(
+  nextCode: string,
+  summary: string,
+  opts: { pushUndo?: boolean; resetClock?: boolean } = {}
+): Promise<boolean> {
+  const pushUndo = opts.pushUndo ?? true;
+  const resetClock = opts.resetClock ?? false;
+  const trimmed = nextCode.trim();
+  const labeledCode = trimmed ? ensureLayerLabels(trimmed) || trimmed : "";
+
+  const prevState = state;
+  const prevRig = currentRig;
+
+  const response: GeminiLiveCodeResponse = {
+    ...snapshotCurrentAsResponse(summary),
+    strudelCode: labeledCode,
+    intent: {
+      action: "layer.mutate",
+      genre: state.genre,
+      key: state.key,
+      bpm: state.bpm,
+      detail: summary,
+    },
+  };
+
+  state = withLabeledStrudelCode(applyLiveCodeResponse(state, response, pushUndo));
+  syncRigToCustomCode(state);
+  syncHistoryHud();
+  hud.renderSession(state);
+  syncLayersUiAndRemote(false);
+  tvBroadcaster.setSession(state);
+
+  if (!labeledCode) {
+    audio.stop();
+    hud.setStatus(summary);
+    tvBroadcaster.broadcastRemoteState();
+  } else if (audio.isPlaying()) {
+    const evalResult = await audio.evaluateCode(labeledCode, state.bpm, resetClock);
+    if (!evalResult.ok && evalResult.error !== "Superseded") {
+      state = prevState;
+      currentRig = prevRig;
+      syncHistoryHud();
+      hud.renderSession(state);
+      syncLayersUiAndRemote(false);
+      tvBroadcaster.setSession(state);
+      hud.setStatus(`Layer update error: ${evalResult.error ?? "unknown"}`, "warn");
+      return false;
+    }
+    hud.setStatus(summary);
+    tvBroadcaster.broadcastRemoteState();
+  } else {
+    hud.setStatus(summary);
+    tvBroadcaster.broadcastRemoteState();
+  }
+
+  if (
+    !applyingSectionSwitch &&
+    (state.strudelCode.trim().length > 0 || sectionsStore.activeSectionId !== null)
+  ) {
+    sectionsStore = updateActiveSection(
+      sectionsStore,
+      captureSectionSnapshot(state, currentRig)
+    );
+    syncSectionsUiAndRemote();
+  }
+
+  return true;
+}
+
+async function handleNewSong(transcript = "new song"): Promise<void> {
+  transportVersion++;
+  audio.cancelScene();
+  audio.stop();
+  midi.cancel();
+  commandQueue = [];
+  lastVolumeUndoAt = 0;
+  lastVolumeUndoLayerId = null;
+
+  const sectionsSnapshot = cloneSectionsStoreForHistory(sectionsStore);
+  state = resetToNewSong(state, sectionsSnapshot);
+  currentRig = defaultRig();
+  sectionsStore = resetSections();
+  saveSectionsState(sectionsStore);
+  hud.renderSections(sectionsStore);
+
+  stage.updateVisuals(state.visuals);
+  stage.evaluateVisualCode("");
+  stage.setLiveTypography({
+    songTitle: state.songTitle,
+    genre: state.genre,
+    bpm: state.bpm,
+    sections: state.sections,
+    lyrics: state.lyrics,
+    lastSummary: state.lastSummary,
+  });
+  stage.triggerTransitionPulse(1.0);
+
+  hud.resetLayersPanelForFreshSong();
+  syncHistoryHud();
+  hud.renderSession(state);
+  syncLayersUiAndRemote(false);
+  refreshUsageHud();
+
+  const ev: StreamEvent = {
+    t: elapsedTimestamp(),
+    event: "system.info",
+    source: "local",
+    transcript,
+    intent: {
+      action: "compose.new_song",
+      genre: state.genre,
+      key: state.key,
+      bpm: state.bpm,
+      detail: state.lastSummary,
+    },
+  };
+  hud.pushEvent(ev);
+  tvBroadcaster.pushEvent(ev);
+  hud.setStatus("Started new song (C major · 80 BPM) — Undo restores your previous song.");
+  tvBroadcaster.setSession(state);
+  tvBroadcaster.showToast("✨ NEW SONG", "C major · 80 BPM (Undo restores previous)", "#34d399");
+  tvBroadcaster.broadcastRemoteState();
+}
+
+async function executeLayerVoiceCommand(
+  cmd: LayerVoiceCommand,
+  transcript: string
+): Promise<void> {
+  switch (cmd.kind) {
+    case "new-song": {
+      await handleNewSong(transcript);
+      return;
+    }
+    case "mute": {
+      const nextCode = toggleLayerMute(state.strudelCode, cmd.layerId, cmd.muted);
+      await applyLayerMutation(
+        nextCode,
+        cmd.muted ? `Muted ${cmd.layerName}` : `Unmuted ${cmd.layerName}`,
+        { pushUndo: true }
+      );
+      return;
+    }
+    case "solo": {
+      const nextCode = toggleLayerSolo(state.strudelCode, cmd.layerId, cmd.solo);
+      await applyLayerMutation(
+        nextCode,
+        cmd.solo ? `Soloed ${cmd.layerName}` : `Unsoloed ${cmd.layerName}`,
+        { pushUndo: true }
+      );
+      return;
+    }
+    case "unsolo-all": {
+      const layers = parseLayers(state.strudelCode);
+      const soloed = layers.filter((l) => l.solo);
+      if (soloed.length === 0) {
+        hud.setStatus("No layers are currently soloed.");
+        return;
+      }
+      let nextCode = state.strudelCode;
+      for (const layer of soloed) {
+        nextCode = toggleLayerSolo(nextCode, layer.id, false);
+      }
+      await applyLayerMutation(nextCode, "Cleared all solos", { pushUndo: true });
+      return;
+    }
+    case "set-volume": {
+      const nextCode = setLayerVolume(state.strudelCode, cmd.layerId, cmd.volume);
+      await applyLayerMutation(
+        nextCode,
+        `${cmd.layerName} volume ${Math.round(cmd.volume * 100)}%`,
+        { pushUndo: true }
+      );
+      return;
+    }
+    case "delete": {
+      const nextCode = deleteLayer(state.strudelCode, cmd.layerId);
+      await applyLayerMutation(nextCode, `Deleted ${cmd.layerName}`, { pushUndo: true });
+      return;
+    }
+    case "rename": {
+      const nextCode = renameLayer(state.strudelCode, cmd.layerId, cmd.newName);
+      await applyLayerMutation(
+        nextCode,
+        `Renamed ${cmd.layerName} to ${cmd.newName}`,
+        { pushUndo: true }
+      );
+      return;
+    }
+  }
 }
 
 const audio = createLiveAudioEngine();
@@ -615,6 +882,163 @@ function handleRemoteCommand(command: RemoteCommand): void {
         .then((ok) => {
           if (ok) ack("ok", "Redid change");
           else ack("error", "Nothing to redo");
+        })
+        .catch((err) => {
+          ack("error", err instanceof Error ? err.message : String(err));
+        });
+      break;
+    }
+    case "new-song": {
+      void handleNewSong("new song")
+        .then(() => {
+          ack("ok", "Started new song (C major · 80 BPM)");
+        })
+        .catch((err) => {
+          ack("error", err instanceof Error ? err.message : String(err));
+        });
+      break;
+    }
+    case "set-layer-volume": {
+      const payload = asRecord(command.value);
+      const id = typeof payload?.id === "string" ? payload.id.trim() : "";
+      const rawVol = typeof payload?.volume === "number" ? payload.volume : Number(payload?.volume);
+      if (!id || !Number.isFinite(rawVol)) {
+        ack("error", "Expected { id, volume }");
+        break;
+      }
+      const volume = Math.min(1.5, Math.max(0, rawVol));
+      const layers = parseLayers(state.strudelCode);
+      const target = layers.find((l) => l.id === id);
+      if (!target) {
+        ack("error", `Layer not found: ${id}`);
+        break;
+      }
+      const nextCode = setLayerVolume(state.strudelCode, id, volume);
+      const summary = `${target.name} volume ${Math.round(volume * 100)}%`;
+      void applyLayerMutation(nextCode, summary, { pushUndo: shouldPushVolumeUndo(id) })
+        .then((ok) => {
+          if (ok) ack("ok", summary, { id, volume });
+          else ack("error", `Failed to set volume for ${target.name}`);
+        })
+        .catch((err) => {
+          ack("error", err instanceof Error ? err.message : String(err));
+        });
+      break;
+    }
+    case "toggle-layer-mute": {
+      const payload = asRecord(command.value);
+      const id =
+        typeof command.value === "string"
+          ? command.value.trim()
+          : typeof payload?.id === "string"
+          ? payload.id.trim()
+          : "";
+      if (!id) {
+        ack("error", "Expected { id, muted? }");
+        break;
+      }
+      const layers = parseLayers(state.strudelCode);
+      const target = layers.find((l) => l.id === id);
+      if (!target) {
+        ack("error", `Layer not found: ${id}`);
+        break;
+      }
+      const explicitMuted = typeof payload?.muted === "boolean" ? payload.muted : undefined;
+      const nextMuted = explicitMuted !== undefined ? explicitMuted : !target.muted;
+      const nextCode = toggleLayerMute(state.strudelCode, id, explicitMuted);
+      const summary = nextMuted ? `Muted ${target.name}` : `Unmuted ${target.name}`;
+      void applyLayerMutation(nextCode, summary, { pushUndo: true })
+        .then((ok) => {
+          if (ok) ack("ok", summary, { id, muted: nextMuted });
+          else ack("error", `Failed to toggle mute for ${target.name}`);
+        })
+        .catch((err) => {
+          ack("error", err instanceof Error ? err.message : String(err));
+        });
+      break;
+    }
+    case "toggle-layer-solo": {
+      const payload = asRecord(command.value);
+      const id =
+        typeof command.value === "string"
+          ? command.value.trim()
+          : typeof payload?.id === "string"
+          ? payload.id.trim()
+          : "";
+      if (!id) {
+        ack("error", "Expected { id, solo? }");
+        break;
+      }
+      const layers = parseLayers(state.strudelCode);
+      const target = layers.find((l) => l.id === id);
+      if (!target) {
+        ack("error", `Layer not found: ${id}`);
+        break;
+      }
+      const explicitSolo = typeof payload?.solo === "boolean" ? payload.solo : undefined;
+      const nextSolo = explicitSolo !== undefined ? explicitSolo : !target.solo;
+      const nextCode = toggleLayerSolo(state.strudelCode, id, explicitSolo);
+      const summary = nextSolo ? `Soloed ${target.name}` : `Unsoloed ${target.name}`;
+      void applyLayerMutation(nextCode, summary, { pushUndo: true })
+        .then((ok) => {
+          if (ok) ack("ok", summary, { id, solo: nextSolo });
+          else ack("error", `Failed to toggle solo for ${target.name}`);
+        })
+        .catch((err) => {
+          ack("error", err instanceof Error ? err.message : String(err));
+        });
+      break;
+    }
+    case "rename-layer": {
+      const payload = asRecord(command.value);
+      const id = typeof payload?.id === "string" ? payload.id.trim() : "";
+      const name = typeof payload?.name === "string" ? payload.name.trim() : "";
+      if (!id || !name) {
+        ack("error", "Expected { id, name }");
+        break;
+      }
+      const layers = parseLayers(state.strudelCode);
+      const target = layers.find((l) => l.id === id);
+      if (!target) {
+        ack("error", `Layer not found: ${id}`);
+        break;
+      }
+      const nextCode = renameLayer(state.strudelCode, id, name);
+      const summary = `Renamed ${target.name} to ${name}`;
+      void applyLayerMutation(nextCode, summary, { pushUndo: true })
+        .then((ok) => {
+          if (ok) ack("ok", summary, { id, name });
+          else ack("error", `Failed to rename ${target.name}`);
+        })
+        .catch((err) => {
+          ack("error", err instanceof Error ? err.message : String(err));
+        });
+      break;
+    }
+    case "delete-layer": {
+      const payload = asRecord(command.value);
+      const id =
+        typeof command.value === "string"
+          ? command.value.trim()
+          : typeof payload?.id === "string"
+          ? payload.id.trim()
+          : "";
+      if (!id) {
+        ack("error", "Expected { id }");
+        break;
+      }
+      const layers = parseLayers(state.strudelCode);
+      const target = layers.find((l) => l.id === id);
+      if (!target) {
+        ack("error", `Layer not found: ${id}`);
+        break;
+      }
+      const nextCode = deleteLayer(state.strudelCode, id);
+      const summary = `Deleted ${target.name}`;
+      void applyLayerMutation(nextCode, summary, { pushUndo: true })
+        .then((ok) => {
+          if (ok) ack("ok", summary, { id });
+          else ack("error", `Failed to delete ${target.name}`);
         })
         .catch((err) => {
           ack("error", err instanceof Error ? err.message : String(err));
@@ -1609,6 +2033,7 @@ const tvBroadcaster = createTvBroadcaster({
         genre: f.genre,
         bpm: f.bpm,
       })),
+      layers: toRemoteLayerSummaries(parseLayers(state.strudelCode)),
       savedSections: sectionsStore.sections.map((s) => ({ id: s.id, name: s.name })),
       activeSectionId: sectionsStore.activeSectionId,
       queuedSectionId: sectionsStore.queuedSectionId,
@@ -1664,24 +2089,27 @@ async function applyResponse(
   scheduled = false,
   prevRigSnapshot: StudioRig = currentRig
 ): Promise<boolean> {
-  if (!scheduled && state.queuedScene && !target.queuedScene) audio.cancelScene();
+  const labeledTarget = withLabeledStrudelCode(target);
+  if (!scheduled && state.queuedScene && !labeledTarget.queuedScene) audio.cancelScene();
   const playback = transportVersion;
   const prevState = state;
   const prevRig = prevRigSnapshot;
   const prevRevision = state.revision;
   const prevVisualRevision = state.visualRevision;
-  state = target;
+  state = labeledTarget;
   syncHistoryHud();
-  tvBroadcaster.setSession(state);
   hud.renderSession(state);
+  syncLayersUiAndRemote(false);
+  tvBroadcaster.setSession(state);
   refreshUsageHud();
 
   const rollbackToPrev = (error?: string, rolledBack?: boolean): false => {
     state = prevState;
     currentRig = prevRig;
     syncHistoryHud();
-    tvBroadcaster.setSession(state);
     hud.renderSession(state);
+    syncLayersUiAndRemote(false);
+    tvBroadcaster.setSession(state);
     refreshUsageHud();
     hud.pushEvent({
       t: elapsedTimestamp(),
@@ -2134,6 +2562,11 @@ async function handleClip(clip: RecordedClip): Promise<void> {
   const transcript = await transcribeLocally(clip);
   if (started !== transportVersion) return;
   if (transcript) {
+    const layerCmd = parseLayerVoiceCommand(transcript, parseLayers(state.strudelCode));
+    if (layerCmd) {
+      await executeLayerVoiceCommand(layerCmd, transcript);
+      return;
+    }
     const secCmd = parseSectionFastCommand(
       transcript,
       sectionsStore.sections.map((s) => s.name)
@@ -2705,41 +3138,10 @@ async function handleText(
   text: string,
   event: "voice.prompt" | "text.prompt" = "text.prompt"
 ): Promise<void> {
-  const lowerTrim = text.trim().toLowerCase().replace(/[.!?]+$/, "");
-
-  // Blank Canvas reset (with confirmation when saved sections exist)
-  if (lowerTrim === "clear" || lowerTrim === "blank canvas") {
-    if (sectionsStore.sections.length > 0) {
-      const confirmed =
-        typeof window.confirm === "function"
-          ? window.confirm(
-              `Clear Blank Canvas and reset ${sectionsStore.sections.length} saved song section(s)?`
-            )
-          : true;
-      if (!confirmed) {
-        hud.setStatus("Blank Canvas cancelled — saved sections kept.");
-        return;
-      }
-      sectionsStore = resetSections();
-      syncSectionsUiAndRemote();
-    }
-    const prevRig = currentRig;
-    currentRig = defaultRig();
-    await applyResponse(
-      {
-        transcript: text,
-        intent: { action: "compose.clear", detail: "Cleared to blank canvas" },
-        songTitle: "Untitled Jam",
-        genre: "blank canvas",
-        strudelCode: "",
-        visualCode: "",
-      },
-      event,
-      "local",
-      undefined,
-      false,
-      prevRig
-    );
+  // 0ms fast-path for layer controls and New Song reset
+  const layerCmd = parseLayerVoiceCommand(text, parseLayers(state.strudelCode));
+  if (layerCmd) {
+    await executeLayerVoiceCommand(layerCmd, text);
     return;
   }
 
@@ -2844,14 +3246,43 @@ const voice = createVoiceCapture({
 voice.setSensitivity(settings.sensitivity);
 
 async function historyEdit(direction: "undo" | "redo"): Promise<boolean> {
-  const target = travelHistory(state, direction);
+  const currentSectionsSnapshot = cloneSectionsStoreForHistory(sectionsStore);
+  const target = travelHistory(state, direction, currentSectionsSnapshot);
   if (target === state) {
     hud.setStatus("Nothing to " + direction, "warn");
     return false;
   }
-  const ok = await applyResponse({ transcript: direction, intent: { action: direction }, strudelCode: target.strudelCode },
-    "audio.swap", "local", target);
-  if (ok) syncRigToCustomCode(state);
+  const hasRestoredSections = Boolean(target.restoredSectionsStore);
+  const prevApplyingSectionSwitch = applyingSectionSwitch;
+  if (hasRestoredSections) {
+    applyingSectionSwitch = true;
+  }
+  let ok = false;
+  try {
+    if (!target.strudelCode.trim()) {
+      audio.stop();
+    }
+    ok = await applyResponse(
+      { transcript: direction, intent: { action: direction }, strudelCode: target.strudelCode },
+      "audio.swap",
+      "local",
+      target
+    );
+    if (ok) {
+      if (target.restoredSectionsStore) {
+        sectionsStore = restoreSectionsStoreFromHistory(target.restoredSectionsStore);
+        syncSectionsUiAndRemote();
+      }
+      syncRigToCustomCode(state);
+      currentRig = { ...currentRig, bpm: state.bpm, key: state.key };
+      if (!state.strudelCode.trim()) {
+        audio.stop();
+      }
+      syncLayersUiAndRemote(true);
+    }
+  } finally {
+    applyingSectionSwitch = prevApplyingSectionSwitch;
+  }
   tvBroadcaster.showToast(direction.toUpperCase(), target.genre, "#fbbf24");
   return ok;
 }
@@ -3343,6 +3774,62 @@ hud.mount(hudRoot, settings, {
   onRedo: () => {
     void handleRedo();
   },
+  onNewSong: () => {
+    void handleNewSong("New");
+  },
+  onLayerVolume: (id, volume) => {
+    const layers = parseLayers(state.strudelCode);
+    const target = layers.find((l) => l.id === id);
+    const nextCode = setLayerVolume(state.strudelCode, id, volume);
+    const label = target?.name ?? id;
+    void applyLayerMutation(
+      nextCode,
+      `${label} volume ${Math.round(volume * 100)}%`,
+      { pushUndo: shouldPushVolumeUndo(id) }
+    );
+  },
+  onLayerMute: (id) => {
+    const layers = parseLayers(state.strudelCode);
+    const target = layers.find((l) => l.id === id);
+    const nextMuted = target ? !target.muted : true;
+    const nextCode = toggleLayerMute(state.strudelCode, id);
+    const label = target?.name ?? id;
+    void applyLayerMutation(
+      nextCode,
+      nextMuted ? `Muted ${label}` : `Unmuted ${label}`,
+      { pushUndo: true }
+    );
+  },
+  onLayerSolo: (id) => {
+    const layers = parseLayers(state.strudelCode);
+    const target = layers.find((l) => l.id === id);
+    const nextSolo = target ? !target.solo : true;
+    const nextCode = toggleLayerSolo(state.strudelCode, id);
+    const label = target?.name ?? id;
+    void applyLayerMutation(
+      nextCode,
+      nextSolo ? `Soloed ${label}` : `Unsoloed ${label}`,
+      { pushUndo: true }
+    );
+  },
+  onLayerRename: (id, newName) => {
+    const layers = parseLayers(state.strudelCode);
+    const target = layers.find((l) => l.id === id);
+    const nextCode = renameLayer(state.strudelCode, id, newName);
+    const oldLabel = target?.name ?? id;
+    void applyLayerMutation(
+      nextCode,
+      `Renamed ${oldLabel} to ${newName}`,
+      { pushUndo: true }
+    );
+  },
+  onLayerDelete: (id) => {
+    const layers = parseLayers(state.strudelCode);
+    const target = layers.find((l) => l.id === id);
+    const nextCode = deleteLayer(state.strudelCode, id);
+    const label = target?.name ?? id;
+    void applyLayerMutation(nextCode, `Deleted ${label}`, { pushUndo: true });
+  },
   onSaveFavorite: handleSaveFavorite,
   onLoadFavorite: handleLoadFavorite,
   onToggleRecordWav: handleToggleRecordWav,
@@ -3515,9 +4002,10 @@ syncHistoryHud();
 
 // Apply initial scene visuals + HUD immediately; defer audio eval until armed/gesture
 if (LIVE_SCENE.strudelCode || LIVE_SCENE.visualCode) {
-  state = applyLiveCodeResponse(state, LIVE_SCENE, false);
+  state = withLabeledStrudelCode(applyLiveCodeResponse(state, LIVE_SCENE, false));
   tvBroadcaster.setSession(state);
   hud.renderSession(state);
+  syncLayersUiAndRemote(true);
   refreshUsageHud();
   stage.updateVisuals(state.visuals);
   stage.setLiveTypography({
@@ -3542,6 +4030,7 @@ if (LIVE_SCENE.strudelCode || LIVE_SCENE.visualCode) {
   tvBroadcaster.pushEvent(initEv);
 } else {
   hud.renderSession(state);
+  syncLayersUiAndRemote(true);
   refreshUsageHud();
   hud.pushEvent({
     t: elapsedTimestamp(),
