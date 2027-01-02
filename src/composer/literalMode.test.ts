@@ -5,6 +5,7 @@ import {
   LITERAL_ACTION_ADDENDUM,
   LITERAL_PRODUCER_ADDENDUM,
   ensureLiteralIntent,
+  ensureLiteralLayerLabels,
   fixLiteralMiniNotation,
   isDrumAndBassLayersPhrase,
   literalGuard,
@@ -309,5 +310,78 @@ describe("ensureLiteralIntent", () => {
     const next = applyLiveCodeResponse(prev, sanitized);
     expect(next.visuals.palette).toEqual(prev.visuals.palette);
     expect(next.visuals.intensity).toBe(prev.visuals.intensity);
+  });
+});
+
+describe("literalMode // @layer preservation and defaults", () => {
+  it("contains no hardcoded 122 BPM or D minor defaults in literal addenda", () => {
+    expect(LITERAL_ACTION_ADDENDUM).not.toMatch(/\b122\b|D minor/i);
+    expect(LITERAL_PRODUCER_ADDENDUM).not.toMatch(/\b122\b|D minor/i);
+    expect(LITERAL_PRODUCER_ADDENDUM).toContain("// @layer");
+  });
+
+  it("recognizes // @layer names in literalGuard when tweaking or rewriting stack layers", () => {
+    const prev = `setcpm(80/4)
+stack(
+  // @layer punchy kick
+  s("bd*4").gain(0.85),
+  // @layer velvet keys
+  note("<[c3,e3,g3] [f3,a3,c4]>").s("rhodes").gain(0.45)
+)`;
+    const tweakedKeys = `setcpm(80/4)
+stack(
+  // @layer punchy kick
+  s("bd*4").gain(0.85),
+  // @layer velvet keys
+  note("<[c3,e3,g3] [f3,a3,c4]>").s("rhodes").room(0.6).gain(0.45)
+)`;
+    expect(literalGuard(prev, tweakedKeys, "more reverb on the velvet keys").ok).toBe(true);
+
+    const tweakedBoth = `setcpm(80/4)
+stack(
+  // @layer punchy kick
+  s("bd*8").gain(0.95),
+  // @layer velvet keys
+  note("<[c3,e3,g3] [f3,a3,c4]>").s("rhodes").room(0.6).gain(0.45)
+)`;
+    const res = literalGuard(prev, tweakedBoth, "more reverb on the velvet keys");
+    expect(res.ok).toBe(false);
+    expect(res.changedLayers).toContain("punchy kick");
+  });
+
+  it("preserves existing // @layer headers and mixer tags while labeling newly added patterns", () => {
+    const prev = `setcpm(80/4)
+stack(
+  // @layer velvet keys [vol:0.80]
+  note("<[c3,e3,g3] [f3,a3,c4]>").s("rhodes").gain(0.45),
+  // @layer deep sub [muted]
+  note("c2 ~ g1 ~").s("sine").gain(0.7)
+)`;
+    // Simulate a literal edit that dropped existing @layer comments and added hi-hats
+    const rawNext = `setcpm(80/4)
+stack(
+  note("<[c3,e3,g3] [f3,a3,c4]>").s("rhodes").gain(0.45),
+  note("c2 ~ g1 ~").s("sine").gain(0.7),
+  s("hh*8").gain(0.35)
+)`;
+
+    const labeled = ensureLiteralLayerLabels(rawNext, prev, "literal");
+    expect(labeled).toContain("// @layer velvet keys [vol:0.80]");
+    expect(labeled).toContain("// @layer deep sub [muted]");
+    expect(labeled).toContain("// @layer hats");
+    expect(labeled).toContain("setcpm(80/4)");
+  });
+
+  it("cleanly labels newly created patterns on a blank 80 BPM / C major canvas", () => {
+    const raw = `setcpm(80/4)\ns("bd*4").gain(0.85)`;
+    const labeled = ensureLiteralLayerLabels(raw, "", "literal");
+    expect(labeled).toContain("setcpm(80/4)");
+    expect(labeled).toContain("// @layer kick");
+    expect(labeled).not.toContain("122");
+  });
+
+  it("leaves code untouched in creative mode", () => {
+    const raw = `setcpm(80/4)\ns("bd*4")`;
+    expect(ensureLiteralLayerLabels(raw, "", "creative")).toBe(raw);
   });
 });

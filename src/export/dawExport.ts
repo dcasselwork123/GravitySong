@@ -1,3 +1,4 @@
+import { parseLayers } from "../composer/layers";
 import type { SavedSection } from "../state/sections";
 import type { SessionState, SongSection } from "../types/session";
 
@@ -181,14 +182,27 @@ function getTotalSongBars(sections: SongSection[]): number {
   return Math.max(4, sections.reduce((acc, s) => acc + s.bars, 0));
 }
 
-function extractTracksFromStrudel(code: string, totalBars: number): ParsedTrack[] {
-  const tracks: ParsedTrack[] = [];
+const LAYER_COMMENT_RE = /\/\/\s*@layer\b/i;
 
-  // 1. Drums track (all s("...") calls with drum tokens)
+function extractSimpleConstMap(code: string): Map<string, string> {
+  const map = new Map<string, string>();
+  const declRe = /(?:^|\n)\s*const\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*([^\n;]+)/g;
+  let match: RegExpExecArray | null;
+  while ((match = declRe.exec(code)) !== null) {
+    const name = match[1]?.trim();
+    const expr = match[2]?.trim();
+    if (name && expr) {
+      map.set(name, expr);
+    }
+  }
+  return map;
+}
+
+function collectDrumEvents(expr: string, totalBars: number): MidiNoteEvent[] {
   const drumEvents: MidiNoteEvent[] = [];
   const sampleRe = /\bs\(\s*["'`]([^"'`]+)["'`]\s*\)/gu;
   let m: RegExpExecArray | null;
-  while ((m = sampleRe.exec(code)) !== null) {
+  while ((m = sampleRe.exec(expr)) !== null) {
     const pattern = m[1] ?? "";
     const testHits: MidiNoteEvent[] = [];
     expandMiniIntoBar(pattern, 0, 0, TICKS_PER_BAR, 9, 102, drumTokenToMidi, testHits);
@@ -206,12 +220,80 @@ function extractTracksFromStrudel(code: string, totalBars: number): ParsedTrack[
       );
     }
   }
+  return drumEvents;
+}
+
+function extractTracksFromLabeledLayers(code: string, totalBars: number): ParsedTrack[] {
+  const layers = parseLayers(code);
+  if (layers.length === 0) return [];
+
+  const constMap = extractSimpleConstMap(code);
+  const tracks: ParsedTrack[] = [];
+  let melodicIdx = 0;
+
+  for (const layer of layers) {
+    const trimmed = layer.code.trim();
+    const expr =
+      /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(trimmed) && constMap.has(trimmed)
+        ? constMap.get(trimmed)!
+        : layer.code;
+
+    const drumEvents = collectDrumEvents(expr, totalBars);
+
+    const melodicChannel = Math.min(15, melodicIdx >= 9 ? melodicIdx + 1 : melodicIdx);
+    const melodicEvents: MidiNoteEvent[] = [];
+    const noteRe = /\bnote\(\s*["'`]([^"'`]+)["'`]\s*\)/gu;
+    let m: RegExpExecArray | null;
+    while ((m = noteRe.exec(expr)) !== null) {
+      const pattern = m[1] ?? "";
+      for (let bar = 0; bar < totalBars; bar++) {
+        expandMiniIntoBar(
+          pattern,
+          bar,
+          bar * TICKS_PER_BAR,
+          TICKS_PER_BAR,
+          melodicChannel,
+          92,
+          noteNameToMidi,
+          melodicEvents
+        );
+      }
+    }
+
+    if (drumEvents.length > 0 && melodicEvents.length > 0) {
+      tracks.push({ name: `${layer.name} (Drums)`, channel: 9, events: drumEvents });
+      tracks.push({ name: layer.name, channel: melodicChannel, events: melodicEvents });
+      melodicIdx++;
+    } else if (drumEvents.length > 0) {
+      tracks.push({ name: layer.name, channel: 9, events: drumEvents });
+    } else if (melodicEvents.length > 0) {
+      tracks.push({ name: layer.name, channel: melodicChannel, events: melodicEvents });
+      melodicIdx++;
+    }
+  }
+
+  return tracks;
+}
+
+function extractTracksFromStrudel(code: string, totalBars: number): ParsedTrack[] {
+  if (LAYER_COMMENT_RE.test(code)) {
+    const labeledTracks = extractTracksFromLabeledLayers(code, totalBars);
+    if (labeledTracks.length > 0) {
+      return labeledTracks;
+    }
+  }
+
+  const tracks: ParsedTrack[] = [];
+
+  // 1. Drums track (all s("...") calls with drum tokens)
+  const drumEvents = collectDrumEvents(code, totalBars);
   if (drumEvents.length > 0) {
     tracks.push({ name: "Drums (GM Ch.10)", channel: 9, events: drumEvents });
   }
 
   // 2. Melodic / Bass / Chord tracks (all note("...") calls)
   const noteRe = /\bnote\(\s*["'`]([^"'`]+)["'`]\s*\)/gu;
+  let m: RegExpExecArray | null;
   let melodicIdx = 0;
   while ((m = noteRe.exec(code)) !== null) {
     const pattern = m[1] ?? "";
