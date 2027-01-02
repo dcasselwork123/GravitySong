@@ -6,6 +6,13 @@ import {
   selectProducerSystemPrompt,
 } from "../composer/literalMode";
 import { loadAiMode } from "../state/aiMode";
+import {
+  LAYER_NAMING_PROMPT_RULE,
+  extractLayerNamesFromCode,
+  formatActiveLayersLine,
+} from "./schema";
+
+export { extractLayerNamesFromCode };
 
 export interface AntigravityHealthStatus {
   available: boolean;
@@ -43,26 +50,33 @@ export interface AntigravityActionsResponse {
 
 export async function promptAntigravityActions(
   prompt: string,
-  _state: SessionState,
+  state: SessionState,
   rig: StudioRig
 ): Promise<AntigravityActionsResponse> {
+  const activeLayers = extractLayerNamesFromCode(state.strudelCode);
+  const activeLayersLine = formatActiveLayersLine(state.strudelCode);
   const compactRig = {
     style: rig.style,
     key: rig.key,
     bpm: rig.bpm,
     chords: rig.chords,
     tracks: Object.keys(rig.tracks),
+    ...(activeLayers.length > 0 ? { activeLayers } : {}),
     archetype: rig.archetype,
   };
 
   const aiMode = loadAiMode();
+  const basePrompt = literalPromptHint(prompt, aiMode);
+  const promptWithContext = activeLayersLine
+    ? `${activeLayersLine}\n${basePrompt}`
+    : basePrompt;
   const res = await fetch("/api/antigravity/prompt", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
-      prompt: literalPromptHint(prompt, aiMode),
+      prompt: promptWithContext,
       state: compactRig,
-      systemPrompt: selectActionSystemPrompt(aiMode),
+      systemPrompt: `${selectActionSystemPrompt(aiMode)}\n\n${LAYER_NAMING_PROMPT_RULE}`,
       mode: "action",
     }),
     signal: AbortSignal.timeout(35_000),
@@ -98,6 +112,8 @@ export async function promptAntigravityCli(
   prompt: string,
   state: SessionState
 ): Promise<{ response: GeminiLiveCodeResponse; latencyMs: number }> {
+  const activeLayers = extractLayerNamesFromCode(state.strudelCode);
+  const activeLayersLine = formatActiveLayersLine(state.strudelCode);
   const compactState = {
     songTitle: state.songTitle,
     genre: state.genre,
@@ -105,17 +121,22 @@ export async function promptAntigravityCli(
     bpm: state.bpm,
     sections: state.sections,
     sampleUrls: state.sampleUrls,
+    ...(activeLayers.length > 0 ? { activeLayers } : {}),
     strudelCode: state.strudelCode,
     visuals: state.visuals,
     revision: state.revision,
   };
 
   const aiMode = loadAiMode();
+  const basePrompt = literalPromptHint(prompt, aiMode);
+  const promptWithContext = activeLayersLine
+    ? `${activeLayersLine}\n${basePrompt}`
+    : basePrompt;
   const res = await fetch("/api/antigravity/prompt", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
-      prompt: literalPromptHint(prompt, aiMode),
+      prompt: promptWithContext,
       state: compactState,
       systemPrompt: selectProducerSystemPrompt(aiMode),
       mode: "full",
