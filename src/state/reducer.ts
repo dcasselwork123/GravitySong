@@ -3,6 +3,7 @@ import {
   type CompactSessionPayload,
   type GeminiLiveCodeResponse,
   type HexPalette,
+  type SavedSectionsFrameSnapshot,
   type SceneArchetype,
   type SessionState,
   type SceneSnapshot,
@@ -10,6 +11,9 @@ import {
   type SongSection,
   type VisualConfig,
 } from "../types/session";
+
+export const DEFAULT_BPM = 80;
+export const DEFAULT_KEY = "C major";
 
 const HEX_COLOR_RE = /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
 
@@ -105,8 +109,8 @@ export function createBlankSessionState(): SessionState {
     sessionId: `session-${Date.now().toString(36)}`,
     songTitle: "Untitled Jam",
     genre: "blank canvas",
-    key: "D minor",
-    bpm: 122,
+    key: DEFAULT_KEY,
+    bpm: DEFAULT_BPM,
     sections: [],
     lyrics: [],
     sampleUrls: [],
@@ -152,34 +156,41 @@ export function applyLiveCodeResponse(
   remember = true
 ): SessionState {
   const isNoop = response.intent.action === "system.noop";
-  const cleanedAudio = sanitizeLiveCode(response.strudelCode);
+  const isClear = response.intent.action === "compose.clear";
+  const cleanedAudio = isClear ? "" : sanitizeLiveCode(response.strudelCode);
   const hasNewVisualCode =
-    !isNoop && typeof response.visualCode === "string" && response.visualCode.trim().length > 0;
+    !isNoop && !isClear && typeof response.visualCode === "string" && response.visualCode.trim().length > 0;
   const cleanedVisual = hasNewVisualCode
     ? sanitizeLiveCode(response.visualCode ?? "")
-    : response.intent.action === "compose.clear"
+    : isClear
     ? ""
     : state.visualCode;
 
-  const nextBpm = Math.round(clampFinite(response.bpm ?? response.intent.bpm, state.bpm, 60, 200));
-  const nextGenre = (response.genre ?? response.intent.genre)?.trim() || state.genre;
-  const nextKey = (response.key ?? response.intent.key)?.trim() || state.key;
+  const nextBpm = Math.round(
+    clampFinite(response.bpm ?? response.intent.bpm, isClear ? DEFAULT_BPM : state.bpm, 60, 200)
+  );
+  const nextGenre =
+    (response.genre ?? response.intent.genre)?.trim() ||
+    (isClear ? "blank canvas" : state.genre);
+  const nextKey =
+    (response.key ?? response.intent.key)?.trim() ||
+    (isClear ? DEFAULT_KEY : state.key);
   const nextTitle =
     response.songTitle?.trim() ||
-    (response.intent.action === "compose.clear" ? "Untitled Jam" : state.songTitle);
-  const nextSections =
-    response.intent.action === "compose.clear"
-      ? []
-      : response.sections !== undefined
-      ? normalizeSections(response.sections)
-      : state.sections;
-  const nextLyrics =
-    response.intent.action === "compose.clear"
-      ? []
-      : Array.isArray(response.lyrics)
-      ? response.lyrics.filter((l): l is string => typeof l === "string" && l.trim().length > 0)
-      : state.lyrics ?? [];
-  const nextSampleUrls = Array.isArray(response.sampleUrls)
+    (isClear ? "Untitled Jam" : state.songTitle);
+  const nextSections = isClear
+    ? []
+    : response.sections !== undefined
+    ? normalizeSections(response.sections)
+    : state.sections;
+  const nextLyrics = isClear
+    ? []
+    : Array.isArray(response.lyrics)
+    ? response.lyrics.filter((l): l is string => typeof l === "string" && l.trim().length > 0)
+    : state.lyrics ?? [];
+  const nextSampleUrls = isClear
+    ? []
+    : Array.isArray(response.sampleUrls)
     ? response.sampleUrls.filter((u): u is string => typeof u === "string" && u.trim().length > 0)
     : state.sampleUrls;
 
@@ -189,13 +200,14 @@ export function applyLiveCodeResponse(
   }
 
   const audioChanged =
-    !isNoop && (cleanedAudio !== state.strudelCode || nextBpm !== state.bpm);
+    !isNoop &&
+    (cleanedAudio !== state.strudelCode || nextBpm !== state.bpm || nextKey !== state.key);
   const visualChanged =
-    (hasNewVisualCode && cleanedVisual !== state.visualCode) ||
-    response.intent.action === "compose.clear";
+    (hasNewVisualCode && cleanedVisual !== state.visualCode) || isClear;
 
   return {
     ...(remember && !isNoop ? checkpoint(state) : state),
+    restoredSectionsStore: null,
     songTitle: nextTitle,
     genre: nextGenre,
     key: nextKey,
@@ -230,12 +242,63 @@ export function snapshot(state: SessionState): SceneSnapshot {
   return { ...compactSessionPayload(state), lyrics: state.lyrics, sampleUrls: state.sampleUrls };
 }
 
-function frame(state: SessionState): SessionFrame {
-  return { live: snapshot(state), scenes: state.scenes };
+function cloneSectionsSnapshot(
+  store?: SavedSectionsFrameSnapshot
+): SavedSectionsFrameSnapshot | undefined {
+  if (!store) return undefined;
+  return {
+    sections: store.sections.slice(),
+    activeSectionId: store.activeSectionId,
+    queuedSectionId: store.queuedSectionId,
+    playAll: store.playAll,
+    playAllBars: store.playAllBars,
+  };
 }
 
-function checkpoint(state: SessionState): SessionState {
-  return { ...state, undoStack: [...state.undoStack.slice(-19), frame(state)], redoStack: [], queuedScene: null };
+function frame(state: SessionState, sectionsStore?: SavedSectionsFrameSnapshot): SessionFrame {
+  const cloned = cloneSectionsSnapshot(sectionsStore);
+  return cloned
+    ? { live: snapshot(state), scenes: state.scenes, sectionsStore: cloned }
+    : { live: snapshot(state), scenes: state.scenes };
+}
+
+function checkpoint(
+  state: SessionState,
+  sectionsStore?: SavedSectionsFrameSnapshot
+): SessionState {
+  return {
+    ...state,
+    undoStack: [...state.undoStack.slice(-19), frame(state, sectionsStore)],
+    redoStack: [],
+    queuedScene: null,
+    restoredSectionsStore: null,
+  };
+}
+
+export function resetToNewSong(
+  state: SessionState,
+  currentSectionsStore?: SavedSectionsFrameSnapshot
+): SessionState {
+  const blank = createBlankSessionState();
+  return {
+    ...checkpoint(state, currentSectionsStore),
+    scenes: blank.scenes,
+    queuedScene: null,
+    songTitle: blank.songTitle,
+    genre: blank.genre,
+    key: DEFAULT_KEY,
+    bpm: DEFAULT_BPM,
+    sections: [],
+    lyrics: [],
+    sampleUrls: [],
+    strudelCode: "",
+    visualCode: "",
+    visuals: blank.visuals,
+    revision: state.revision + 1,
+    visualRevision: state.visualRevision + 1,
+    lastSummary: "Started a new song (C major · 80 BPM)",
+    restoredSectionsStore: null,
+  };
 }
 
 export function saveScene(state: SessionState, label: string): SessionState {
@@ -254,10 +317,25 @@ export function queueScene(state: SessionState, label: string): SessionState {
   return slot?.snapshot ? { ...state, queuedScene: slot } : state;
 }
 
-function restore(state: SessionState, live: SceneSnapshot, lastSummary: string): SessionState {
+function restore(
+  state: SessionState,
+  live: SceneSnapshot,
+  lastSummary: string,
+  restoredSectionsStore: SavedSectionsFrameSnapshot | null = null
+): SessionState {
   return {
-    ...state, ...live, lastSummary, queuedScene: null,
-    revision: state.revision + Number(state.strudelCode !== live.strudelCode || state.bpm !== live.bpm),
+    ...state,
+    ...live,
+    lastSummary,
+    queuedScene: null,
+    restoredSectionsStore,
+    revision:
+      state.revision +
+      Number(
+        state.strudelCode !== live.strudelCode ||
+          state.bpm !== live.bpm ||
+          state.key !== live.key
+      ),
     visualRevision: state.visualRevision + Number(state.visualCode !== live.visualCode),
   };
 }
@@ -267,13 +345,23 @@ export function commitScene(state: SessionState): SessionState {
   return slot?.snapshot ? restore(checkpoint(state), slot.snapshot, slot.name) : state;
 }
 
-export function travelHistory(state: SessionState, direction: "undo" | "redo"): SessionState {
+export function travelHistory(
+  state: SessionState,
+  direction: "undo" | "redo",
+  currentSectionsStore?: SavedSectionsFrameSnapshot
+): SessionState {
   const undo = direction === "undo";
   const target = (undo ? state.undoStack : state.redoStack).at(-1);
   if (!target) return state;
-  return restore({
-    ...state, scenes: target.scenes,
-    undoStack: undo ? state.undoStack.slice(0, -1) : [...state.undoStack, frame(state)],
-    redoStack: undo ? [...state.redoStack, frame(state)] : state.redoStack.slice(0, -1),
-  }, target.live, direction);
+  return restore(
+    {
+      ...state,
+      scenes: target.scenes,
+      undoStack: undo ? state.undoStack.slice(0, -1) : [...state.undoStack, frame(state, currentSectionsStore)],
+      redoStack: undo ? [...state.redoStack, frame(state, currentSectionsStore)] : state.redoStack.slice(0, -1),
+    },
+    target.live,
+    direction,
+    cloneSectionsSnapshot(target.sectionsStore) ?? null
+  );
 }

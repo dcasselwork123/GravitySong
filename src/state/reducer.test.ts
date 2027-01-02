@@ -1,17 +1,33 @@
 import { describe, expect, it } from "vitest";
 import {
+  DEFAULT_BPM,
+  DEFAULT_KEY,
   applyLiveCodeResponse,
   compactSessionPayload,
   createBlankSessionState,
+  queueScene,
+  resetToNewSong,
   sanitizeStrudelCode,
+  saveScene,
+  travelHistory,
 } from "./reducer";
+import type { SavedSectionsFrameSnapshot } from "../types/session";
 import { estimateUsageUsd, normalizeAudioMimeType } from "../gemini/schema";
 
 describe("Infinite-genre SessionState reducer", () => {
-  it("starts as a clean blank canvas with zero canned song or custom world", () => {
+  it("starts as a clean blank canvas in C major at 80 BPM with zero canned song or custom world", () => {
     const state = createBlankSessionState();
+    expect(DEFAULT_BPM).toBe(80);
+    expect(DEFAULT_KEY).toBe("C major");
+    expect(state.bpm).toBe(80);
+    expect(state.key).toBe("C major");
+    expect(state.genre).toBe("blank canvas");
+    expect(state.songTitle).toBe("Untitled Jam");
     expect(state.strudelCode).toBe("");
     expect(state.visualCode).toBe("");
+    expect(state.sections).toEqual([]);
+    expect(state.lyrics).toEqual([]);
+    expect(state.sampleUrls).toEqual([]);
     expect(state.revision).toBe(0);
     expect(state.visualRevision).toBe(0);
   });
@@ -77,7 +93,7 @@ describe("Infinite-genre SessionState reducer", () => {
       },
     });
 
-    expect(next.bpm).toBe(122);
+    expect(next.bpm).toBe(DEFAULT_BPM);
     expect(next.visuals.archetype).toBe("disco_ball");
     expect(next.visuals.palette).toEqual(initial.visuals.palette);
     expect(next.visuals.bloom).toBe(1.5);
@@ -135,5 +151,194 @@ describe("sanitizeLiveCode — sample alias rewriting", () => {
   it("does NOT rewrite guitar/piano/rhodes/rhodey outside s()/sound() string args", () => {
     const code = `const guitar = "rhodes"; const piano = "rhodey";`;
     expect(sanitizeStrudelCode(code)).toBe(code);
+  });
+});
+
+describe("compose.clear, resetToNewSong, and full-song undo/redo", () => {
+  it("compose.clear resets bpm to 80, key to C major, and clears code, visuals, sections, lyrics, and sampleUrls", () => {
+    const populated = applyLiveCodeResponse(createBlankSessionState(), {
+      transcript: "make a 132 bpm F minor house track",
+      intent: { action: "compose.set_genre", genre: "house", bpm: 132, key: "F minor" },
+      songTitle: "Midnight Pulse",
+      genre: "house",
+      key: "F minor",
+      bpm: 132,
+      sections: [{ name: "INTRO", bars: 4 }, { name: "DROP", bars: 8 }],
+      lyrics: ["dance into the night"],
+      sampleUrls: ["/samples/vocals/strudel.json"],
+      strudelCode: 'setcpm(132/4)\nstack(\n  // @layer drums\n  s("bd*4")\n)',
+      visualCode: "return (t) => {};",
+    });
+
+    const cleared = applyLiveCodeResponse(populated, {
+      transcript: "clear everything",
+      intent: { action: "compose.clear", detail: "Cleared canvas" },
+      strudelCode: "",
+    });
+
+    expect(cleared.bpm).toBe(DEFAULT_BPM);
+    expect(cleared.key).toBe(DEFAULT_KEY);
+    expect(cleared.genre).toBe("blank canvas");
+    expect(cleared.songTitle).toBe("Untitled Jam");
+    expect(cleared.sections).toEqual([]);
+    expect(cleared.lyrics).toEqual([]);
+    expect(cleared.sampleUrls).toEqual([]);
+    expect(cleared.strudelCode).toBe("");
+    expect(cleared.visualCode).toBe("");
+    expect(cleared.revision).toBe(populated.revision + 1);
+    expect(cleared.visualRevision).toBe(populated.visualRevision + 1);
+  });
+
+  it("compose.clear bumps revision even when only key changed from a non-default key", () => {
+    const withKeyOnly = applyLiveCodeResponse(createBlankSessionState(), {
+      transcript: "switch to D minor",
+      intent: { action: "compose.set_key", key: "D minor" },
+      key: "D minor",
+      strudelCode: "",
+    });
+    expect(withKeyOnly.key).toBe("D minor");
+    expect(withKeyOnly.revision).toBe(1);
+
+    const cleared = applyLiveCodeResponse(withKeyOnly, {
+      transcript: "clear",
+      intent: { action: "compose.clear" },
+      strudelCode: "",
+    });
+    expect(cleared.key).toBe(DEFAULT_KEY);
+    expect(cleared.bpm).toBe(DEFAULT_BPM);
+    expect(cleared.revision).toBe(withKeyOnly.revision + 1);
+  });
+
+  it("resetToNewSong resets everything and checkpoints full previous state + sectionsStore onto undoStack", () => {
+    let song = applyLiveCodeResponse(createBlankSessionState(), {
+      transcript: "funky groove",
+      intent: { action: "compose.set_genre", genre: "funk", bpm: 116, key: "E minor" },
+      songTitle: "Chrome Funk",
+      genre: "funk",
+      key: "E minor",
+      bpm: 116,
+      sections: [{ name: "VERSE", bars: 8 }],
+      lyrics: ["keep on moving"],
+      sampleUrls: ["/samples/vocals/strudel.json"],
+      strudelCode: 'setcpm(116/4)\nstack(\n  // @layer drums\n  s("bd*4"),\n  // @layer bass\n  note("e2 ~ g2 a2").s("sawtooth")\n)',
+      visualCode: "return (t) => {};",
+    });
+    song = saveScene(song, "verse");
+    song = queueScene(song, "verse");
+
+    const savedSections: SavedSectionsFrameSnapshot = {
+      sections: [
+        { id: "sec_1", name: "Verse", updatedAt: 1000, snapshot: { strudelCode: song.strudelCode, bpm: 116 } },
+        { id: "sec_2", name: "Chorus", updatedAt: 2000, snapshot: { strudelCode: 's("bd*4")', bpm: 116 } },
+      ],
+      activeSectionId: "sec_1",
+      queuedSectionId: null,
+      playAll: true,
+      playAllBars: 8,
+    };
+
+    const fresh = resetToNewSong(song, savedSections);
+
+    expect(fresh.bpm).toBe(80);
+    expect(fresh.key).toBe("C major");
+    expect(fresh.genre).toBe("blank canvas");
+    expect(fresh.songTitle).toBe("Untitled Jam");
+    expect(fresh.strudelCode).toBe("");
+    expect(fresh.visualCode).toBe("");
+    expect(fresh.sections).toEqual([]);
+    expect(fresh.lyrics).toEqual([]);
+    expect(fresh.sampleUrls).toEqual([]);
+    expect(fresh.queuedScene).toBeNull();
+    expect(fresh.scenes.every((slot) => slot.snapshot === undefined)).toBe(true);
+    expect(fresh.redoStack).toEqual([]);
+    expect(fresh.revision).toBe(song.revision + 1);
+    expect(fresh.visualRevision).toBe(song.visualRevision + 1);
+    expect(fresh.lastSummary).toBe("Started a new song (C major · 80 BPM)");
+    expect(fresh.restoredSectionsStore).toBeNull();
+
+    const topFrame = fresh.undoStack.at(-1);
+    expect(topFrame).toBeDefined();
+    expect(topFrame?.live.strudelCode).toBe(song.strudelCode);
+    expect(topFrame?.live.bpm).toBe(116);
+    expect(topFrame?.live.key).toBe("E minor");
+    expect(topFrame?.scenes).toEqual(song.scenes);
+    expect(topFrame?.sectionsStore).toEqual(savedSections);
+  });
+
+  it("travelHistory undo restores full previous song + sectionsStore in one step, and redo returns to fresh song", () => {
+    const layeredCode =
+      'setcpm(126/4)\nstack(\n  // @layer drums\n  s("bd*4"),\n  // @layer bass [vol:0.80]\n  note("a1 c2 e2 g2").s("sawtooth")\n)';
+    let song = applyLiveCodeResponse(createBlankSessionState(), {
+      transcript: "disco banger",
+      intent: { action: "compose.set_genre", genre: "nu-disco", bpm: 126, key: "A minor" },
+      songTitle: "Starlight Boogie",
+      genre: "nu-disco",
+      key: "A minor",
+      bpm: 126,
+      sections: [{ name: "INTRO", bars: 4 }, { name: "CHORUS", bars: 8 }],
+      lyrics: ["under the mirrorball"],
+      sampleUrls: ["/samples/vocals/strudel.json"],
+      strudelCode: layeredCode,
+      visualCode: "return (t) => {};",
+    });
+    song = saveScene(song, "intro");
+
+    const populatedSections: SavedSectionsFrameSnapshot = {
+      sections: [{ id: "sec_intro", name: "Intro", updatedAt: 100, snapshot: { strudelCode: layeredCode, bpm: 126 } }],
+      activeSectionId: "sec_intro",
+      queuedSectionId: null,
+      playAll: false,
+      playAllBars: 8,
+    };
+    const emptySections: SavedSectionsFrameSnapshot = {
+      sections: [],
+      activeSectionId: null,
+      queuedSectionId: null,
+      playAll: false,
+      playAllBars: 8,
+    };
+
+    const fresh = resetToNewSong(song, populatedSections);
+
+    // Undo restores the entire previous song + saved sections in one step
+    const undone = travelHistory(fresh, "undo", emptySections);
+    expect(undone.strudelCode).toBe(layeredCode);
+    expect(undone.bpm).toBe(126);
+    expect(undone.key).toBe("A minor");
+    expect(undone.genre).toBe("nu-disco");
+    expect(undone.songTitle).toBe("Starlight Boogie");
+    expect(undone.sections).toEqual(song.sections);
+    expect(undone.lyrics).toEqual(["under the mirrorball"]);
+    expect(undone.sampleUrls).toEqual(["/samples/vocals/strudel.json"]);
+    expect(undone.visualCode).toBe("return (t) => {};");
+    expect(undone.scenes.find((s) => s.name === "intro")?.snapshot?.strudelCode).toBe(layeredCode);
+    expect(undone.restoredSectionsStore).toEqual(populatedSections);
+    expect(undone.redoStack.at(-1)?.sectionsStore).toEqual(emptySections);
+
+    // Redo returns to the fresh C major / 80 BPM song and its empty sections store
+    const redone = travelHistory(undone, "redo", populatedSections);
+    expect(redone.strudelCode).toBe("");
+    expect(redone.bpm).toBe(80);
+    expect(redone.key).toBe("C major");
+    expect(redone.genre).toBe("blank canvas");
+    expect(redone.songTitle).toBe("Untitled Jam");
+    expect(redone.sections).toEqual([]);
+    expect(redone.scenes.every((s) => s.snapshot === undefined)).toBe(true);
+    expect(redone.restoredSectionsStore).toEqual(emptySections);
+    expect(redone.undoStack.at(-1)?.sectionsStore).toEqual(populatedSections);
+  });
+
+  it("travelHistory remains backward compatible when called without currentSectionsStore", () => {
+    const first = applyLiveCodeResponse(createBlankSessionState(), {
+      transcript: "kick",
+      intent: { action: "compose.update", bpm: 110 },
+      bpm: 110,
+      strudelCode: 's("bd*4")',
+    });
+    const undone = travelHistory(first, "undo");
+    expect(undone.strudelCode).toBe("");
+    expect(undone.bpm).toBe(DEFAULT_BPM);
+    expect(undone.key).toBe(DEFAULT_KEY);
+    expect(undone.restoredSectionsStore).toBeNull();
   });
 });
