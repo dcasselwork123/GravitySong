@@ -747,6 +747,216 @@ body {
   object-fit: contain;
 }
 
+.btn-new {
+  background: linear-gradient(135deg, rgba(0, 229, 255, 0.2), rgba(106, 61, 255, 0.26));
+  border-color: rgba(0, 229, 255, 0.65);
+  color: #e0f7ff;
+}
+
+.transport-secondary-row {
+  gap: 8px;
+}
+
+.transport-secondary-row .btn {
+  min-height: 48px;
+  padding: 10px 12px;
+}
+
+/* Layers Panel Specifics */
+.layers-card {
+  gap: 10px;
+}
+
+.layers-card.is-minimized {
+  gap: 0;
+}
+
+.remote-layers-toggle {
+  min-width: 44px;
+  min-height: 44px;
+  padding: 6px 12px;
+  font-size: 13px;
+}
+
+.remote-layers-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.remote-layers-body.is-hidden {
+  display: none;
+}
+
+.remote-layers-empty {
+  font-size: 14px;
+  color: var(--text-muted);
+  text-align: center;
+  padding: 10px 6px;
+}
+
+.remote-layers-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.remote-layer-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: rgba(255, 255, 255, 0.04);
+  transition: opacity 0.15s ease, border-color 0.15s ease, background 0.15s ease, box-shadow 0.15s ease;
+}
+
+.remote-layer-strip.is-solo {
+  border-color: var(--amber);
+  background: rgba(251, 191, 36, 0.11);
+  box-shadow: 0 0 14px rgba(251, 191, 36, 0.16);
+}
+
+.remote-layer-strip.is-muted {
+  opacity: 0.56;
+  border-color: rgba(251, 113, 133, 0.48);
+  background: rgba(251, 113, 133, 0.06);
+}
+
+.remote-layer-strip.is-dimmed {
+  opacity: 0.42;
+}
+
+.remote-layer-strip.is-deleting {
+  opacity: 0.35;
+  pointer-events: none;
+}
+
+.remote-layer-row-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.remote-layer-name-wrap {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+}
+
+.remote-layer-name {
+  appearance: none;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 44px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 15px;
+  font-weight: 700;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.remote-layer-name:active {
+  background: rgba(255, 59, 154, 0.18);
+  border-color: rgba(255, 59, 154, 0.5);
+}
+
+.remote-layer-rename-form {
+  display: none;
+  flex: 1 1 auto;
+  min-width: 0;
+  align-items: center;
+  gap: 6px;
+}
+
+.remote-layer-rename-form.is-open {
+  display: flex;
+}
+
+.remote-layer-rename-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 44px;
+  padding: 8px 10px;
+  font-size: 15px;
+}
+
+.remote-layer-rename-save,
+.remote-layer-rename-cancel {
+  min-width: 44px;
+  min-height: 44px;
+  padding: 6px 10px;
+  font-size: 13px;
+}
+
+.remote-layer-actions {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.remote-layer-btn {
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0;
+  font-size: 15px;
+  font-weight: 800;
+  font-family: var(--font-mono);
+}
+
+.remote-layer-mute.active {
+  background: rgba(251, 113, 133, 0.34);
+  border-color: var(--rose);
+  color: #ffe4e6;
+  box-shadow: 0 0 12px rgba(251, 113, 133, 0.3);
+}
+
+.remote-layer-solo.active {
+  background: rgba(251, 191, 36, 0.32);
+  border-color: var(--amber);
+  color: #fef3c7;
+  box-shadow: 0 0 12px rgba(251, 191, 36, 0.3);
+}
+
+.remote-layer-delete {
+  font-size: 18px;
+}
+
+.remote-layer-row-vol {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.remote-layer-slider {
+  flex: 1 1 auto;
+  min-height: 44px;
+  height: 44px;
+}
+
+.remote-layer-vol-pct {
+  min-width: 48px;
+  text-align: right;
+  font-family: var(--font-mono);
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
 /* Sections Panel Specifics */
 .sections-grid {
   display: grid;

@@ -7,6 +7,7 @@ import type {
   WebRtcListenController,
   WebRtcListenStatus,
 } from "../webrtcListen";
+import { mountLayersSection } from "./layersSection";
 import { mountSectionsSection } from "./sectionsSection";
 
 export interface MountedPlayTab {
@@ -44,7 +45,7 @@ export function mountPlayTab(
   playHeroBtn.textContent = "▶ Play";
 
   const secondaryRow = document.createElement("div");
-  secondaryRow.className = "grid-3";
+  secondaryRow.className = "grid-2 transport-secondary-row";
 
   const stopBtn = document.createElement("button");
   stopBtn.type = "button";
@@ -61,8 +62,17 @@ export function mountPlayTab(
   redoBtn.className = "btn";
   redoBtn.textContent = "↪ Redo";
 
-  secondaryRow.append(stopBtn, undoBtn, redoBtn);
+  const newSongBtn = document.createElement("button");
+  newSongBtn.type = "button";
+  newSongBtn.className = "btn btn-new";
+  newSongBtn.textContent = "✦ New";
+
+  secondaryRow.append(stopBtn, undoBtn, redoBtn, newSongBtn);
   transportCard.append(transportLabel, playHeroBtn, secondaryRow);
+
+  // ── 1b. Layer Control Strips (Embedded) ───────────────────────
+  const layersHost = document.createElement("div");
+  const layersSection = mountLayersSection(layersHost, ctx);
 
   // ── 2. Tempo Card ─────────────────────────────────────────────
   const tempoCard = document.createElement("div");
@@ -268,6 +278,7 @@ export function mountPlayTab(
   // Mount all cards in order
   container.append(
     transportCard,
+    layersHost,
     tempoCard,
     mixerCard,
     sectionsHost,
@@ -281,6 +292,7 @@ export function mountPlayTab(
   let bpmDragging = false;
   let volDragging = false;
   let lastFavKey = "";
+  let prevHadSongContent = false;
 
   function renderListenStatus(status: WebRtcListenStatus): void {
     listenBtn.classList.toggle("active", status.active);
@@ -370,6 +382,24 @@ export function mountPlayTab(
         ctx.showToast("Redid edit", "info");
       }
     });
+  };
+
+  const onNewSongClick = (): void => {
+    ctx.haptic(14);
+    layersSection.resetForFreshSong();
+    void ctx.transport
+      .sendCommand("new-song")
+      .then((ack) => {
+        if (ack.status === "error") {
+          ctx.showToast(ack.message || "Could not start new song", "error");
+        } else {
+          ctx.showToast("Started fresh song", "ok");
+        }
+      })
+      .catch((err: unknown) => {
+        const msg = err instanceof Error ? err.message : "Could not start new song";
+        ctx.showToast(msg, "error");
+      });
   };
 
   const onTapTempoClick = (): void => {
@@ -519,6 +549,7 @@ export function mountPlayTab(
   stopBtn.addEventListener("click", onStopClick);
   undoBtn.addEventListener("click", onUndoClick);
   redoBtn.addEventListener("click", onRedoClick);
+  newSongBtn.addEventListener("click", onNewSongClick);
   tapTempoBtn.addEventListener("click", onTapTempoClick);
   bpmSlider.addEventListener("pointerdown", onBpmSliderDown);
   bpmSlider.addEventListener("pointerup", onBpmSliderUp);
@@ -581,6 +612,21 @@ export function mountPlayTab(
     pcMuteBtn.textContent = pcMuted ? "🔇 PC Muted" : "🔈 PC Mute";
     pcMutedBanner.classList.toggle("visible", pcMuted);
 
+    // Layers
+    const incomingLayers = Array.isArray(state.layers) ? state.layers : [];
+    const isFreshBlank =
+      state.genre === "blank canvas" && incomingLayers.length === 0;
+    if (isFreshBlank && prevHadSongContent) {
+      layersSection.resetForFreshSong();
+    }
+    prevHadSongContent =
+      !isFreshBlank &&
+      (incomingLayers.length > 0 ||
+        (Boolean(state.genre) &&
+          state.genre !== "Ready" &&
+          state.genre !== "blank canvas"));
+    layersSection.update(incomingLayers);
+
     // Sections
     sectionsPanel.update(state);
 
@@ -598,12 +644,14 @@ export function mountPlayTab(
       if (bpmDebounceTimer !== null) window.clearTimeout(bpmDebounceTimer);
       if (volDebounceTimer !== null) window.clearTimeout(volDebounceTimer);
       unsubListen();
+      layersSection.destroy();
       sectionsPanel.destroy();
 
       playHeroBtn.removeEventListener("click", onPlayClick);
       stopBtn.removeEventListener("click", onStopClick);
       undoBtn.removeEventListener("click", onUndoClick);
       redoBtn.removeEventListener("click", onRedoClick);
+      newSongBtn.removeEventListener("click", onNewSongClick);
       tapTempoBtn.removeEventListener("click", onTapTempoClick);
       bpmSlider.removeEventListener("pointerdown", onBpmSliderDown);
       bpmSlider.removeEventListener("pointerup", onBpmSliderUp);

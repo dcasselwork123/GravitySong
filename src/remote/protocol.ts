@@ -1,8 +1,11 @@
+import type { RemoteLayerSummary } from "../composer/layers";
 import type { AiMode } from "../state/aiMode";
 import type { RemoteSectionSummary } from "../state/sections";
 import type { TvOverlayMode } from "../stream/tvBroadcaster";
 import type { HexPalette, SceneArchetype, StreamEvent } from "../types/session";
 import type { QualityTier, VisualQualityMode } from "../visuals/quality";
+
+export type { RemoteLayerSummary };
 
 export type RemoteCommandName =
   | "toggle-play"
@@ -10,6 +13,12 @@ export type RemoteCommandName =
   | "arm-audio"
   | "undo"
   | "redo"
+  | "new-song"
+  | "set-layer-volume"
+  | "toggle-layer-mute"
+  | "toggle-layer-solo"
+  | "rename-layer"
+  | "delete-layer"
   | "bpm-delta"
   | "set-bpm"
   | "volume"
@@ -150,6 +159,7 @@ export interface StudioStatePayload {
   fps?: number;
   activeDrumKit?: string;
   favorites?: RemoteFavoriteItem[];
+  layers?: RemoteLayerSummary[];
   savedSections?: RemoteSectionSummary[];
   activeSectionId?: string | null;
   queuedSectionId?: string | null;
@@ -248,6 +258,7 @@ export function createDefaultStudioState(): StudioStatePayload {
     visualQualityMode: "auto",
     activeVisualTier: "medium",
     favorites: [],
+    layers: [],
     savedSections: [],
     activeSectionId: null,
     queuedSectionId: null,
