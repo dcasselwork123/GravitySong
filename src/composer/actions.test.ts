@@ -11,6 +11,7 @@ import {
   type StudioRig,
 } from "./actions";
 import { createBlankSessionState } from "../state/reducer";
+import { parseLayers } from "./layers";
 
 const state = createBlankSessionState();
 
@@ -34,10 +35,64 @@ describe("compileRigToStrudel", () => {
     expect(compileRigToStrudel(rig)).toBe("");
   });
 
-  it("returns customCode verbatim when set", () => {
+  it("returns customCode verbatim when set, preserving existing @layer labels", () => {
     const rig = defaultRig();
     rig.customCode = "setcpm(130/4)\ns('bd*4')";
     expect(compileRigToStrudel(rig)).toBe("setcpm(130/4)\ns('bd*4')");
+
+    const labeled = `setcpm(110/4)\nstack(\n  // @layer drums [vol:0.75]\n  s("bd*4"),\n  // @layer bass [muted]\n  note("c2").s("sawtooth")\n)`;
+    rig.customCode = labeled;
+    expect(compileRigToStrudel(rig)).toBe(labeled);
+  });
+
+  it("defaults to blank canvas in C major at 80 BPM", () => {
+    expect(defaultRig()).toEqual({
+      style: "blank canvas",
+      key: "C major",
+      bpm: 80,
+      chords: ["C", "Am", "F", "G"],
+      archetype: "disco_ball",
+      tracks: {},
+    });
+  });
+
+  it("emits // @layer labels that round-trip cleanly with parseLayers", () => {
+    const rig: StudioRig = {
+      ...defaultRig(),
+      bpm: 112,
+      tracks: {
+        drums: `s("bd*4").gain(0.9)`,
+        bass: `note("c2 g1").s("electric_bass")`,
+        chords: `note("<[c3,e3,g3]>").s("rhodes")`,
+        vocal: `s("vocal:0").loopAt(2).hpf(180).room(0.35).gain(0.85)`,
+        melody: `note("c4 e4 g4").s("tenor_sax")`,
+        beatbox: `stack(s("bd*4"), s("~ sd ~ sd"))`,
+        "sung-1": `s("sung:0").loopAt(2).gain(0.95).room(0.2)`,
+      },
+    };
+    const code = compileRigToStrudel(rig);
+    expect(code).toContain("// @layer drums");
+    expect(code).toContain("// @layer bass");
+    expect(code).toContain("// @layer chords");
+    expect(code).toContain("// @layer vocal take 1\n  // disco-rec:vocal begin");
+    expect(code).toContain("// @layer instrument take 1\n  // disco-rec:melody begin");
+    expect(code).toContain("// @layer drum take 1\n  // disco-rec:beatbox begin");
+    expect(code).toContain("// @layer vocals\n  // disco-rec:sung-1 begin");
+
+    const parsed = parseLayers(code);
+    expect(parsed.map((l) => l.name)).toEqual([
+      "drums",
+      "bass",
+      "chords",
+      "vocal take 1",
+      "instrument take 1",
+      "drum take 1",
+      "vocals",
+    ]);
+    expect(parsed[3]).toMatchObject({ isRecorded: true, recordedKind: "vocal" });
+    expect(parsed[4]).toMatchObject({ isRecorded: true, recordedKind: "melody" });
+    expect(parsed[5]).toMatchObject({ isRecorded: true, recordedKind: "beatbox" });
+    expect(parsed[6]).toMatchObject({ isRecorded: true, recordedKind: "vocal" });
   });
 });
 
@@ -188,10 +243,10 @@ describe("applyComposerActions", () => {
   });
 
   it("applies set_tempo action with delta", () => {
-    const rig = defaultRig(); // bpm = 122
+    const rig = defaultRig(); // bpm = 80
     const actions: ComposerAction[] = [{ action: "set_tempo", delta: 10 }];
     const { newRig } = applyComposerActions(actions, state, rig);
-    expect(newRig.bpm).toBe(132);
+    expect(newRig.bpm).toBe(90);
   });
 
   it("applies set_visuals action", () => {

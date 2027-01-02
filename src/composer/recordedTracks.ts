@@ -48,6 +48,20 @@ export function isRecordedTrackName(name: string): name is RecordedTrackName {
   return (RECORDED_TRACK_NAMES as readonly string[]).includes(name) || isSungTrackName(name);
 }
 
+/**
+ * Returns the human-friendly `// @layer <name>` label for a recorded track key.
+ */
+export function recordedTrackLayerName(name: RecordedTrackName): string {
+  if (name === "vocal") return "vocal take 1";
+  if (name === "melody") return "instrument take 1";
+  if (name === "beatbox") return "drum take 1";
+  if (isSungTrackName(name)) {
+    const num = Number(name.slice(5));
+    return Number.isFinite(num) && num > 1 ? `vocals ${num}` : "vocals";
+  }
+  return name;
+}
+
 export function resolveRecordedInstrument(value: string): InstrumentDefinition | null {
   const key = value.trim().toLowerCase();
   if (!key) return null;
@@ -202,16 +216,19 @@ export function upsertMarkedRecordedTrack(
   }
 
   const trimmed = code.trim();
+  const layerHeader = `// @layer ${recordedTrackLayerName(name)}`;
   if (!trimmed) {
-    return `setcpm(${bpm}/4)\n// disco-rec:${name} begin\n${pattern}\n// disco-rec:${name} end`;
+    return `setcpm(${bpm}/4)\n${layerHeader}\n// disco-rec:${name} begin\n${pattern}\n// disco-rec:${name} end`;
   }
 
-  const block = `// disco-rec:${name} begin\nall(p => stack(p, ${pattern}))\n// disco-rec:${name} end`;
+  const block = `${layerHeader}\n// disco-rec:${name} begin\nall(p => stack(p, ${pattern}))\n// disco-rec:${name} end`;
   const setcpmMatch = trimmed.match(/^set(?:cpm|cps)\s*\([^)]*\)\s*/i);
   if (setcpmMatch) {
     const header = setcpmMatch[0].trimEnd();
     const rest = trimmed.slice(setcpmMatch[0].length).trimStart();
-    return rest ? `${header}\n${block}\n${rest}` : `${header}\n// disco-rec:${name} begin\n${pattern}\n// disco-rec:${name} end`;
+    return rest
+      ? `${header}\n${block}\n${rest}`
+      : `${header}\n${layerHeader}\n// disco-rec:${name} begin\n${pattern}\n// disco-rec:${name} end`;
   }
   return `${block}\n${trimmed}`;
 }
@@ -223,7 +240,7 @@ export function removeMarkedRecordedTrack(code: string, name: RecordedTrackName)
   if (!code) return "";
   const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const removeRe = new RegExp(
-    `[ \\t]*\\/\\/\\s*disco-rec:${escaped}\\s+begin\\r?\\n[\\s\\S]*?\\r?\\n[ \\t]*\\/\\/\\s*disco-rec:${escaped}\\s+end\\r?\\n?`,
+    `(?:[ \\t]*\\/\\/\\s*@layer[^\\r\\n]*\\r?\\n)?[ \\t]*\\/\\/\\s*disco-rec:${escaped}\\s+begin\\r?\\n[\\s\\S]*?\\r?\\n[ \\t]*\\/\\/\\s*disco-rec:${escaped}\\s+end\\r?\\n?`,
     "g"
   );
   let next = code.replace(removeRe, "");

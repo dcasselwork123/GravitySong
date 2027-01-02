@@ -19,7 +19,8 @@ import {
   swapKitSounds,
   type InstrumentRole,
 } from "./instrumentCommands";
-import { isRecordedTrackName, tryRecordedTrackEdit } from "./recordedTracks";
+import { DEFAULT_BPM, DEFAULT_KEY } from "./layers";
+import { isRecordedTrackName, recordedTrackLayerName, tryRecordedTrackEdit } from "./recordedTracks";
 import { parseSingVoice } from "./singScore";
 
 // ─── StudioRig ────────────────────────────────────────────────────────────────
@@ -41,10 +42,10 @@ export interface StudioRig {
 
 export function defaultRig(): StudioRig {
   return {
-    style: "nu-disco",
-    key: "D minor",
-    bpm: 122,
-    chords: ["Dm7", "G9", "Cmaj7", "Am7"],
+    style: "blank canvas",
+    key: DEFAULT_KEY,
+    bpm: DEFAULT_BPM,
+    chords: ["C", "Am", "F", "G"],
     archetype: "disco_ball",
     tracks: {},
   };
@@ -211,10 +212,12 @@ export function compileRigToStrudel(rig: StudioRig): string {
     const comma = idx < entries.length - 1 ? "," : "";
     const trimmed = pattern!.trim();
     if (isRecordedTrackName(name)) {
+      lines.push(`  // @layer ${recordedTrackLayerName(name)}`);
       lines.push(`  // disco-rec:${name} begin`);
       lines.push(`  ${trimmed}${comma}`);
       lines.push(`  // disco-rec:${name} end`);
     } else {
+      lines.push(`  // @layer ${name}`);
       lines.push(`  ${trimmed}${comma}`);
     }
   });

@@ -1275,3 +1275,23 @@ export function validateSingRequest(body: unknown): ValidateSingResult {
     },
   };
 }
+
+/**
+ * Formats a `// @layer` header for a synthesized SoulX-Singer vocal layer.
+ */
+export function formatSungLayerHeader(trackNumber = 1): string {
+  const safeNum = Number.isFinite(trackNumber) && trackNumber > 1 ? Math.floor(trackNumber) : 1;
+  return safeNum > 1 ? `// @layer vocals ${safeNum}` : "// @layer vocals";
+}
+
+/**
+ * Builds a complete `// @layer` + `// disco-rec:sung-N` Strudel block for a synthesized vocal take.
+ */
+export function buildSungLayerBlock(sampleIndex: number, bars: number, trackNumber = 1): string {
+  const safeIdx = Math.max(0, Math.floor(Number.isFinite(sampleIndex) ? sampleIndex : 0));
+  const safeBars = clampBars(bars);
+  const safeTrack = Math.max(1, Math.floor(Number.isFinite(trackNumber) ? trackNumber : 1));
+  const header = formatSungLayerHeader(safeTrack);
+  const pattern = `s("sung:${safeIdx}").loopAt(${safeBars}).gain(0.95).room(0.2)`;
+  return `${header}\n// disco-rec:sung-${safeTrack} begin\n${pattern}\n// disco-rec:sung-${safeTrack} end`;
+}

@@ -1,7 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { parseSingAction } from "./actions";
+import { parseLayers } from "./layers";
 import {
   buildSingScore,
+  buildSungLayerBlock,
+  formatSungLayerHeader,
   parseKeyScale,
   parseSingVoice,
   splitLyricsIntoSyllables,
@@ -443,5 +446,25 @@ describe("validateSingRequest", () => {
         syllables: [],
       }).ok
     ).toBe(false);
+  });
+});
+
+describe("sung vocal layer headers", () => {
+  it("formats // @layer vocals headers and round-trips with parseLayers", () => {
+    expect(formatSungLayerHeader(1)).toBe("// @layer vocals");
+    expect(formatSungLayerHeader(2)).toBe("// @layer vocals 2");
+
+    const block = buildSungLayerBlock(0, 2, 1);
+    expect(block).toContain("// @layer vocals\n// disco-rec:sung-1 begin");
+    expect(block).toContain('s("sung:0").loopAt(2).gain(0.95).room(0.2)');
+
+    const layers = parseLayers(`setcpm(80/4)\n${block}`);
+    expect(layers).toHaveLength(1);
+    expect(layers[0]).toMatchObject({
+      id: "vocals",
+      name: "vocals",
+      isRecorded: true,
+      recordedKind: "vocal",
+    });
   });
 });

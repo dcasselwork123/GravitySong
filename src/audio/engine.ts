@@ -1,4 +1,5 @@
 import * as strudel from "@strudel/web";
+import { compileLayersForPlayback } from "../composer/layers";
 import { encodeStereoWav } from "../export/dawExport";
 import { aliasMissingBanks, registerInstrumentMaps, type InstrumentLoaderDeps } from "./instrumentLoader";
 
@@ -307,7 +308,8 @@ export function createLiveAudioEngine(): LiveAudioEngine {
       };
       try {
         // Do not let a scene's tempo command change the outgoing bar.
-        await strudel.evaluate(code.replace(/\bset(?:cpm|cps)\s*\([^)]*\)/gi, "") || "silence", false);
+        const playableCode = compileLayersForPlayback(code);
+        await strudel.evaluate(playableCode.replace(/\bset(?:cpm|cps)\s*\([^)]*\)/gi, "") || "silence", false);
       } finally {
         intercept = undefined;
         s.setCps(previousCps);
@@ -553,13 +555,14 @@ export function createLiveAudioEngine(): LiveAudioEngine {
       if (!playing) origin = 0;
       else if (resetBarClock) origin = Math.floor(position());
       scheduler?.setCps(currentBpm / 240);
+      const playableCode = compileLayersForPlayback(trimmed);
       let strudelError: string | undefined;
       const prevErr = console.error;
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       console.error = (...a: any[]) => { if (!strudelError) strudelError = a.map(String).join(" "); prevErr(...a); };
       let evalOk: unknown;
       try {
-        evalOk = await strudel.evaluate(trimmed);
+        evalOk = await strudel.evaluate(playableCode);
       } finally {
         console.error = prevErr;
       }
@@ -568,7 +571,7 @@ export function createLiveAudioEngine(): LiveAudioEngine {
         strudel.hush();
         return { ok: false, rolledBack: false, error: "Superseded" };
       }
-      lastGoodCode = trimmed;
+      lastGoodCode = playableCode;
       playing = true;
       return { ok: true, rolledBack: false };
     } catch (err) {

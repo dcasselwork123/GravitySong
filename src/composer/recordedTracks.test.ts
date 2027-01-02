@@ -13,6 +13,7 @@ import {
   upsertMarkedRecordedTrack,
 } from "./recordedTracks";
 import { compileRigToStrudel, defaultRig, tryLocalFastCommand, type StudioRig } from "./actions";
+import { parseLayers } from "./layers";
 import { createBlankSessionState } from "../state/reducer";
 import { analyzeBeatboxBuffer, analyzeHumBuffer } from "../audio/performCapture";
 
@@ -100,12 +101,20 @@ describe("marked-block insertion, extraction, and removal", () => {
     rig = addRecordedTrackToRig(rig, "vocal", vocalPat);
 
     const compiled = compileRigToStrudel(rig);
+    expect(compiled).toContain("// @layer vocal take 1");
     expect(compiled).toContain("// disco-rec:vocal begin");
     expect(compiled).toContain("// disco-rec:vocal end");
     expect(compiled).toContain(vocalPat);
 
     const detected = extractMarkedRecordedTracks(compiled);
     expect(detected.vocal).toBe(vocalPat);
+
+    const layers = parseLayers(compiled);
+    expect(layers.find((l) => l.name === "vocal take 1")).toMatchObject({
+      isRecorded: true,
+      recordedKind: "vocal",
+      code: vocalPat,
+    });
   });
 
   it("inserts, updates, and removes marked blocks in customCode mode without breaking existing code", () => {
@@ -114,18 +123,20 @@ describe("marked-block insertion, extraction, and removal", () => {
     const vocal2 = buildVocalTrackPattern(1, 4, 124).pattern;
 
     const inserted = upsertMarkedRecordedTrack(custom, "vocal", vocal1, 124);
-    expect(inserted).toContain("// disco-rec:vocal begin");
+    expect(inserted).toContain("// @layer vocal take 1\n// disco-rec:vocal begin");
     expect(inserted).toContain(`all(p => stack(p, ${vocal1}))`);
     expect(inserted).toContain("arrange(");
     expect(extractMarkedRecordedTracks(inserted).vocal).toBe(vocal1);
 
     const updated = upsertMarkedRecordedTrack(inserted, "vocal", vocal2, 124);
     expect(updated).not.toContain("vocal:0");
+    expect(updated).toContain("// @layer vocal take 1\n// disco-rec:vocal begin");
     expect(updated).toContain(`all(p => stack(p, ${vocal2}))`);
     expect(extractMarkedRecordedTracks(updated).vocal).toBe(vocal2);
 
     const removed = removeMarkedRecordedTrack(updated, "vocal");
     expect(removed).not.toContain("disco-rec:vocal");
+    expect(removed).not.toContain("@layer vocal take 1");
     expect(removed).toContain("arrange(");
     expect(extractMarkedRecordedTracks(removed)).toEqual({});
   });
@@ -256,9 +267,11 @@ describe("follow-up local edits on recorded tracks (rig mode & customCode mode)"
     rig = addRecordedTrackToRig(rig, "sung-1", sungPat);
 
     const compiled = compileRigToStrudel(rig);
+    expect(compiled).toContain("// @layer vocals");
     expect(compiled).toContain("// disco-rec:sung-1 begin");
     expect(compiled).toContain("// disco-rec:sung-1 end");
     expect(extractMarkedRecordedTracks(compiled)["sung-1"]).toBe(sungPat);
+    expect(parseLayers(compiled).some((l) => l.name === "vocals" && l.isRecorded)).toBe(true);
 
     const quieter = tryLocalFastCommand("make the vocal quieter", state, rig);
     expect(quieter).not.toBeNull();
