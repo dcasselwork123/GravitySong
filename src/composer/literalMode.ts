@@ -1,4 +1,5 @@
 import { COMPACT_ACTION_SYSTEM_PROMPT } from "./actions";
+import { ensureLayerLabels, parseLayers, serializeLayers, type SongLayer } from "./layers";
 import { HELIUM_PRODUCER_SYSTEM_PROMPT } from "../gemini/schema";
 import { loadAiMode, type AiMode } from "../state/aiMode";
 import type { GeminiLiveCodeResponse } from "../types/session";
@@ -15,7 +16,8 @@ export const LITERAL_ACTION_ADDENDUM = `LITERAL MODE — STRICT MINIMAL EDITS ON
 
 export const LITERAL_PRODUCER_ADDENDUM = `LITERAL MODE — OVERRIDES PRODUCER EXPANSION RULES ABOVE:
 - Change ONLY what the user explicitly asked for. Treat this as a minimal surgical diff to the existing strudelCode.
-- Keep ALL existing layers, const declarations, patterns, tempo (bpm), key, sections, and visuals UNTOUCHED unless the user specifically asks to modify or remove them.
+- Keep ALL existing layers, // @layer <name> headers, const declarations, patterns, tempo (bpm), key, sections, and visuals UNTOUCHED unless the user specifically asks to modify or remove them.
+- Label any newly added layer inside stack(...) with a concise "// @layer <name>" comment (e.g. "// @layer hats", "// @layer bass").
 - NEVER add unrequested extra layers (no bonus kick2, ghost snares, open hats, perc, pads, arps, or counter-melodies), NEVER introduce arrange(...) or new sections, NEVER add unrequested FX, and OMIT "visualCode" and "visuals" unless the user explicitly asks for a visual change.
 - Always include the "intent" object { "action", "detail" } in the JSON response.
 - Singing: the studio supports local English singing synthesis via the sing action — never refuse a singing request.
@@ -263,7 +265,8 @@ function layerNamedInText(layerName: string, userText: string): boolean {
     .split(/[\s_]+/)
     .filter((p) => p.length >= 3);
   for (const part of parts) {
-    if (new RegExp(`\\b${part}s?\\b`, "i").test(lowerText)) {
+    const escaped = part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    if (new RegExp(`\\b${escaped}s?\\b`, "i").test(lowerText)) {
       return true;
     }
   }
@@ -330,7 +333,32 @@ export function literalGuard(
     return { ok: true };
   }
 
-  // Fallback for code without const declarations: check stack(...) layer lines
+  // Fallback for code without const declarations: check stack(...) layers (preserving // @layer names)
+  const prevParsedLayers = parseLayers(prevCode);
+  if (prevParsedLayers.length > 0 && /\bstack\s*\(/.test(stripJsComments(prevCode))) {
+    const normNew = normalizeExpr(stripJsComments(newCode));
+    const changedLayers: string[] = [];
+    for (const layer of prevParsedLayers) {
+      const normLayer = normalizeExpr(stripJsComments(layer.code));
+      if (normLayer && !normNew.includes(normLayer)) {
+        const named =
+          layerNamedInText(layer.name, userText) ||
+          layerNamedInText(normLayer.slice(0, 24), userText);
+        if (!(hasTweakWord && named)) {
+          changedLayers.push(layer.name);
+        }
+      }
+    }
+    if (changedLayers.length > 0) {
+      return {
+        ok: false,
+        reason: `rewrote stack layer(s): ${changedLayers.join(", ")}`,
+        changedLayers,
+      };
+    }
+    return { ok: true };
+  }
+
   const prevLayers = extractStackLayers(prevCode);
   if (prevLayers.length > 0) {
     const normNew = normalizeExpr(stripJsComments(newCode));
@@ -437,4 +465,76 @@ export function stripUnrequestedLiteralVisuals(
   if (response.visualCode === undefined && response.visuals === undefined) return response;
   const { visualCode: _vc, visuals: _v, ...rest } = response;
   return rest;
+}
+
+/**
+ * In Literal mode, preserves existing `// @layer <name>` headers (and mixer tags)
+ * from `prevCode` for unchanged layers while cleanly labeling any newly added
+ * patterns using `ensureLayerLabels`.
+ * In Creative mode, returns `nextCode` untouched.
+ */
+export function ensureLiteralLayerLabels(
+  nextCode: string,
+  prevCode = "",
+  mode: AiMode = "literal"
+): string {
+  if (mode !== "literal") return nextCode;
+  if (!nextCode || !nextCode.trim()) return nextCode;
+
+  const hints: Record<number, string> = {};
+  const matchedPrevByIdx = new Map<number, SongLayer>();
+
+  if (prevCode && prevCode.trim()) {
+    const prevLayers = parseLayers(prevCode);
+    const nextLayers = parseLayers(nextCode);
+
+    const prevByNormCode = new Map<string, SongLayer[]>();
+    for (const layer of prevLayers) {
+      const key = normalizeExpr(stripJsComments(layer.code));
+      if (!key) continue;
+      const bucket = prevByNormCode.get(key) ?? [];
+      bucket.push(layer);
+      prevByNormCode.set(key, bucket);
+    }
+
+    nextLayers.forEach((layer, idx) => {
+      const key = normalizeExpr(stripJsComments(layer.code));
+      const bucket = prevByNormCode.get(key);
+      if (bucket && bucket.length > 0) {
+        const matched = bucket.shift()!;
+        hints[idx] = matched.name;
+        matchedPrevByIdx.set(idx, matched);
+      }
+    });
+  }
+
+  const labeled = ensureLayerLabels(nextCode, hints);
+  if (!labeled) return nextCode;
+
+  if (matchedPrevByIdx.size === 0) {
+    return labeled;
+  }
+
+  const labeledLayers = parseLayers(labeled);
+  let needsMixerRestore = false;
+  const restored = labeledLayers.map((layer, idx) => {
+    const prev = matchedPrevByIdx.get(idx);
+    if (!prev) return layer;
+    const hasDefaultMixer =
+      Math.abs(layer.volume - 1) <= 0.005 && !layer.muted && !layer.solo;
+    const prevHasCustomMixer =
+      Math.abs(prev.volume - 1) > 0.005 || prev.muted || prev.solo;
+    if (hasDefaultMixer && prevHasCustomMixer) {
+      needsMixerRestore = true;
+      return {
+        ...layer,
+        volume: prev.volume,
+        muted: prev.muted,
+        solo: prev.solo,
+      };
+    }
+    return layer;
+  });
+
+  return needsMixerRestore ? serializeLayers(restored, undefined, labeled) : labeled;
 }
