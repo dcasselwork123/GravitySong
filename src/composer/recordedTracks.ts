@@ -222,7 +222,7 @@ export function upsertMarkedRecordedTrack(
   }
 
   const block = `${layerHeader}\n// disco-rec:${name} begin\nall(p => stack(p, ${pattern}))\n// disco-rec:${name} end`;
-  const setcpmMatch = trimmed.match(/^set(?:cpm|cps)\s*\([^)]*\)\s*/i);
+  const setcpmMatch = trimmed.match(/^set(?:cpm|cps)\s*\([^)]*\)\s*;?\s*/i);
   if (setcpmMatch) {
     const header = setcpmMatch[0].trimEnd();
     const rest = trimmed.slice(setcpmMatch[0].length).trimStart();
