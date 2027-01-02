@@ -9,6 +9,11 @@ import {
   type QualityTier,
   type VisualQualityMode,
 } from "../visuals/quality";
+import {
+  createLayersPanel,
+  type LayerStripItem,
+  type LayersPanelController,
+} from "./layersPanel";
 
 export type HudViewMode = "stream" | "code" | "split";
 
@@ -32,6 +37,12 @@ export interface HudCallbacks {
   onSetTvOverlayMode: (mode: TvOverlayMode) => void;
   onUndo: () => void;
   onRedo: () => void;
+  onNewSong?: () => void;
+  onLayerVolume?: (id: string, volume: number) => void;
+  onLayerMute?: (id: string) => void;
+  onLayerSolo?: (id: string) => void;
+  onLayerRename?: (id: string, newName: string) => void;
+  onLayerDelete?: (id: string) => void;
   onSaveFavorite: () => void;
   onLoadFavorite: (id: string) => void;
   onToggleRecordWav: () => void;
@@ -77,6 +88,8 @@ export interface HudController {
   renderSession(state: SessionState): void;
   renderFavorites(favorites: SavedFavorite[]): void;
   renderSections(store: SectionsStoreState): void;
+  setLayers(layers: readonly LayerStripItem[]): void;
+  resetLayersPanelForFreshSong(): void;
   setHistoryState(canUndo: boolean, canRedo: boolean): void;
   setTvOverlayMode(mode: TvOverlayMode): void;
   setTvBroadcastState(live: boolean): void;
@@ -191,6 +204,7 @@ export function createHudController(): HudController {
   let playAllBtnEl: HTMLButtonElement | null = null;
   let beatDotEls: HTMLElement[] = [];
   let phoneMuteBannerEl: HTMLElement | null = null;
+  let layersPanel: LayersPanelController | null = null;
   let rootRef: HTMLElement | null = null;
   let onLoadFavoriteCb: ((id: string) => void) | null = null;
   let onSelectSectionCb: ((id: string) => void) | null = null;
@@ -211,6 +225,9 @@ export function createHudController(): HudController {
 
   return {
     mount(root, initialSettings, callbacks) {
+      layersPanel?.destroy();
+      layersPanel = null;
+
       const provSub = initialSettings.provider !== "gemini";
       const pickerInstruments = getRecordPickerInstruments();
       const popularPillsHtml = pickerInstruments.popular
@@ -261,6 +278,7 @@ export function createHudController(): HudController {
             <button class="btn btn-quality" id="btn-visual-quality" title="Cycle 3D Graphics Quality (Auto -> High -> Medium -> Low)">GFX: Auto (High)</button>
             <button class="btn" id="btn-undo" title="Undo Groove (Previous Scene)" disabled>Undo</button>
             <button class="btn" id="btn-redo" title="Redo Groove" disabled>Redo</button>
+            <button class="btn btn-new-song" id="btn-new-song" title="Start a new blank song (C major · 80 BPM) — Undo recovers previous song">New</button>
             <button class="btn" id="btn-fav" title="Bookmark Current Groove & 3D World">★ Save</button>
             <button class="btn" id="btn-rec-wav" title="Record & Export Master 16-bit Stereo WAV" style="border-color:#fb7185;">Export Song</button>
             <button class="btn" id="btn-exp-midi" title="Export Multi-Track MIDI (.mid) for Ableton, FL Studio, Logic Pro">MIDI</button>
@@ -498,7 +516,20 @@ export function createHudController(): HudController {
 
       undoBtnEl?.addEventListener("click", () => callbacks.onUndo());
       redoBtnEl?.addEventListener("click", () => callbacks.onRedo());
+      root.querySelector("#btn-new-song")?.addEventListener("click", () => callbacks.onNewSong?.());
       root.querySelector("#btn-fav")?.addEventListener("click", () => callbacks.onSaveFavorite());
+
+      layersPanel = createLayersPanel(
+        {
+          onSetVolume: (id, volume) => callbacks.onLayerVolume?.(id, volume),
+          onToggleMute: (id) => callbacks.onLayerMute?.(id),
+          onToggleSolo: (id) => callbacks.onLayerSolo?.(id),
+          onRename: (id, newName) => callbacks.onLayerRename?.(id, newName),
+          onDelete: (id) => callbacks.onLayerDelete?.(id),
+        },
+        root.ownerDocument ?? undefined
+      );
+      root.appendChild(layersPanel.element);
       recBtnEl?.addEventListener("click", () => callbacks.onToggleRecordWav());
       takeBtnEl?.addEventListener("click", () => callbacks.onToggleRecordTake());
       root.querySelector("#btn-exp-midi")?.addEventListener("click", () => callbacks.onExportMidi());
@@ -773,6 +804,14 @@ export function createHudController(): HudController {
           if (id) onDeleteSectionCb?.(id);
         });
       });
+    },
+
+    setLayers(layers) {
+      layersPanel?.update(layers);
+    },
+
+    resetLayersPanelForFreshSong() {
+      layersPanel?.resetForFreshSong();
     },
 
     setHistoryState(canUndo, canRedo) {
