@@ -780,7 +780,7 @@ body,
 #hud-root .layers-panel {
   position: fixed;
   right: 16px;
-  top: 64px;
+  top: 98px;
   z-index: 18;
   width: 310px;
   min-width: 280px;
