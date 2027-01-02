@@ -36,9 +36,18 @@ export interface SceneSlot {
   snapshot?: SceneSnapshot;
 }
 
+export interface SavedSectionsFrameSnapshot {
+  sections: unknown[];
+  activeSectionId: string | null;
+  queuedSectionId: string | null;
+  playAll: boolean;
+  playAllBars: number;
+}
+
 export interface SessionFrame {
   live: SceneSnapshot;
   scenes: SceneSlot[];
+  sectionsStore?: SavedSectionsFrameSnapshot;
 }
 
 export interface SessionState {
@@ -46,6 +55,7 @@ export interface SessionState {
   queuedScene: SceneSlot | null;
   undoStack: SessionFrame[];
   redoStack: SessionFrame[];
+  restoredSectionsStore?: SavedSectionsFrameSnapshot | null;
   sessionId: string;
   songTitle: string; // e.g. "Midnight Chrome Disco"
   genre: string; // Completely open-ended: "disco", "liquid dnb", "afrobeats", "bossa nova", etc.
