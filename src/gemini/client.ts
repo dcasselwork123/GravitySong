@@ -5,6 +5,7 @@ import {
   HELIUM_RESPONSE_SCHEMA,
   USAGE_GUARDRAILS,
   estimateUsageUsd,
+  formatActiveLayersLine,
   normalizeAudioMimeType,
 } from "./schema";
 import { compactSessionPayload } from "../state/reducer";
@@ -41,10 +42,15 @@ const LOCAL_GENRE_PATCHES: Record<
     },
     strudelCode: `setcpm(122/4)
 stack(
+  // @layer kick
   s("bd*4").gain(0.9),
+  // @layer snare
   s("~ [sd,cp] ~ [sd,cp]").gain(0.75).room(0.2),
+  // @layer hats
   s("[~ hh]*4").gain(0.55).swing(4),
+  // @layer bass
   note("d2 ~ d3 d2 f2 ~ g2 a2").s("sawtooth").lpf(720).lpq(4).decay(0.18).sustain(0.35).gain(0.62),
+  // @layer chords
   note("<[d3,f3,a3,c4] [d3,f3,a3,c4] [g3,b3,d4,f4] [c3,e3,g3,b3]>").s("triangle").struct("~ x ~ x").lpf(2200).room(0.45).delay(0.2).gain(0.45)
 )`,
     visuals: {
@@ -68,9 +74,13 @@ stack(
     },
     strudelCode: `setcpm(172/4)
 stack(
+  // @layer drums
   s("bd ~ ~ ~ ~ ~ bd ~, ~ ~ sd ~ ~ ~ ~ [sd ~]").gain(0.88),
+  // @layer hats
   s("hh*8").gain(0.42).pan(sine.range(0.3,0.7)),
+  // @layer bass
   note("<f1 eb1 db1 c1>").s("sawtooth").lpf(280).lpq(3).gain(0.72),
+  // @layer pads
   note("<[f3,ab3,c4,eb4,g4] [eb3,g3,bb3,d4] [db3,f3,ab3,c4] [c3,eb3,g3,bb3]>").s("triangle").lpf(1600).room(0.65).delay(0.3).gain(0.42)
 )`,
     visuals: {
@@ -94,10 +104,15 @@ stack(
     },
     strudelCode: `setcpm(132/4)
 stack(
+  // @layer kick
   s("bd ~ ~ bd ~ ~ bd ~").gain(0.95),
+  // @layer clap
   s("~ ~ cp ~ ~ ~ cp ~").gain(0.8).room(0.25),
+  // @layer hats
   s("hh*8").gain(0.45),
+  // @layer bass
   note("cs2 ~ cs2 ~ e2 ~ ds2 ~").s("sawtooth").lpf(340).gain(0.75),
+  // @layer lead
   note("cs5 e5 ds5 b4 cs5 ~ gs4 b4").s("square").lpf(2400).decay(0.14).sustain(0.1).room(0.35).gain(0.4)
 )`,
     visuals: {
@@ -121,10 +136,15 @@ stack(
     },
     strudelCode: `setcpm(124/4)
 stack(
+  // @layer kick
   s("bd*4").gain(0.9),
+  // @layer clap
   s("~ cp ~ cp").gain(0.7).room(0.35),
+  // @layer hats
   s("[~ oh]*4").gain(0.45),
+  // @layer bass
   note("a1 ~ a2 ~ g1 ~ e2 g2").s("sawtooth").lpf(420).decay(0.22).sustain(0.3).gain(0.68),
+  // @layer chords
   note("<[a3,c4,e4,g4,b4] [f3,a3,c4,e4] [d3,f3,a3,c4] [e3,g3,b3,d4]>").s("triangle").struct("x ~ ~ x ~ ~ x ~").lpf(1500).room(0.55).delay(0.35).gain(0.44)
 )`,
     visuals: {
@@ -148,9 +168,13 @@ stack(
     },
     strudelCode: `setcpm(108/4)
 stack(
+  // @layer kick
   s("bd ~ ~ ~ bd ~ ~ ~").gain(0.88),
+  // @layer snare
   s("~ ~ sd ~ ~ ~ sd ~").room(0.55).gain(0.78),
+  // @layer bass
   note("<e2 c2 g1 d2>*8").s("sawtooth").lpf(900).lpq(3).decay(0.15).sustain(0.3).gain(0.62),
+  // @layer arp
   note("e4 g4 b4 d5 b4 g4 e4 b3").s("triangle").lpf(2800).delay(0.4).room(0.5).gain(0.42)
 )`,
     visuals: {
@@ -174,7 +198,9 @@ stack(
     },
     strudelCode: `setcpm(82/4)
 stack(
+  // @layer pads
   note("<[c3,e3,g3,b3,d4] [a2,c3,e3,g3,b3] [f2,a2,c3,e3,g3] [g2,b2,d3,f3,a3]>").s("triangle").lpf(1200).room(0.85).delay(0.45).gain(0.48),
+  // @layer arp
   note("g4 ~ b4 d5 ~ e5 ~ b4").s("sine").room(0.8).delay(0.5).gain(0.34)
 )`,
     visuals: {
@@ -198,10 +224,15 @@ stack(
     },
     strudelCode: `setcpm(106/4)
 stack(
+  // @layer kick
   s("bd ~ ~ bd ~ ~ bd ~").gain(0.88),
+  // @layer perc
   s("~ ~ rim ~ ~ rim ~ ~").gain(0.75).swing(4),
+  // @layer hats
   s("hh*8").gain(0.35).swing(4),
+  // @layer bass
   note("g2 ~ ~ g2 ~ d2 ~ f2").s("sine").decay(0.25).sustain(0.3).gain(0.75),
+  // @layer chords
   note("<[g3,bb3,d4,f4] [eb3,g3,bb3,d4] [c3,eb3,g3,bb3] [d3,f3,a3,c4]>").s("triangle").struct("x ~ ~ x ~ x ~ ~").lpf(1900).room(0.4).gain(0.44)
 )`,
     visuals: {
@@ -232,11 +263,26 @@ export function parseLocalDemoCommand(
 ): GeminiLiveCodeResponse {
   const lower = prompt.toLowerCase().trim();
 
-  if (lower.includes("clear") || lower.includes("stop") || lower.includes("blank")) {
+  if (
+    lower.includes("clear") ||
+    lower.includes("stop") ||
+    lower.includes("blank") ||
+    lower.includes("new song") ||
+    lower.includes("start over")
+  ) {
     return {
       transcript: prompt,
-      intent: { action: "compose.clear", detail: "Cleared back to blank canvas" },
+      songTitle: "Untitled Jam",
       genre: "blank canvas",
+      key: "C major",
+      bpm: 80,
+      intent: {
+        action: "compose.clear",
+        genre: "blank canvas",
+        key: "C major",
+        bpm: 80,
+        detail: "Cleared back to blank canvas",
+      },
       strudelCode: "",
     };
   }
@@ -371,6 +417,14 @@ export function parseLocalDemoCommand(
   };
 }
 
+export function buildGeminiSessionContext(state: SessionState): string {
+  const stateJson = JSON.stringify(compactSessionPayload(state));
+  const activeLayersLine = formatActiveLayersLine(state.strudelCode);
+  return activeLayersLine
+    ? `CURRENT_SESSION_JSON:\n${stateJson}\n${activeLayersLine}`
+    : `CURRENT_SESSION_JSON:\n${stateJson}`;
+}
+
 export function createLiveCoderClient(initial: {
   apiKey?: string;
   model?: string;
@@ -417,7 +471,7 @@ export function createLiveCoderClient(initial: {
     const startMs = performance.now();
 
     const ai = new GoogleGenAI({ apiKey });
-    const stateJson = JSON.stringify(compactSessionPayload(state));
+    const sessionContext = buildGeminiSessionContext(state);
 
     const response = await ai.models.generateContent({
       model,
@@ -425,7 +479,7 @@ export function createLiveCoderClient(initial: {
         {
           role: "user",
           parts: [
-            { text: `CURRENT_SESSION_JSON:\n${stateJson}` },
+            { text: sessionContext },
             ...userParts,
           ],
         },

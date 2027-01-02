@@ -6,6 +6,13 @@ import {
   selectProducerSystemPrompt,
 } from "../composer/literalMode";
 import { loadAiMode } from "../state/aiMode";
+import {
+  LAYER_NAMING_PROMPT_RULE,
+  extractLayerNamesFromCode,
+  formatActiveLayersLine,
+} from "./schema";
+
+export { extractLayerNamesFromCode };
 
 export interface ClaudeHealthStatus {
   available: boolean;
@@ -32,6 +39,8 @@ export async function promptClaudeCli(
   prompt: string,
   state: SessionState
 ): Promise<{ response: GeminiLiveCodeResponse; latencyMs: number }> {
+  const activeLayers = extractLayerNamesFromCode(state.strudelCode);
+  const activeLayersLine = formatActiveLayersLine(state.strudelCode);
   const compactState = {
     songTitle: state.songTitle,
     genre: state.genre,
@@ -39,17 +48,22 @@ export async function promptClaudeCli(
     bpm: state.bpm,
     sections: state.sections,
     sampleUrls: state.sampleUrls,
+    ...(activeLayers.length > 0 ? { activeLayers } : {}),
     strudelCode: state.strudelCode,
     visuals: state.visuals,
     revision: state.revision,
   };
 
   const aiMode = loadAiMode();
+  const basePrompt = literalPromptHint(prompt, aiMode);
+  const promptWithContext = activeLayersLine
+    ? `${activeLayersLine}\n${basePrompt}`
+    : basePrompt;
   const res = await fetch("/api/claude/prompt", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
-      prompt: literalPromptHint(prompt, aiMode),
+      prompt: promptWithContext,
       state: compactState,
       systemPrompt: selectProducerSystemPrompt(aiMode),
       mode: "full",
@@ -85,26 +99,33 @@ export interface ActionsApiResponse {
 
 export async function promptClaudeActions(
   prompt: string,
-  _state: SessionState,
+  state: SessionState,
   rig: StudioRig
 ): Promise<ActionsApiResponse> {
+  const activeLayers = extractLayerNamesFromCode(state.strudelCode);
+  const activeLayersLine = formatActiveLayersLine(state.strudelCode);
   const compactRig = {
     style: rig.style,
     key: rig.key,
     bpm: rig.bpm,
     chords: rig.chords,
     tracks: Object.keys(rig.tracks),
+    ...(activeLayers.length > 0 ? { activeLayers } : {}),
     archetype: rig.archetype,
   };
 
   const aiMode = loadAiMode();
+  const basePrompt = literalPromptHint(prompt, aiMode);
+  const promptWithContext = activeLayersLine
+    ? `${activeLayersLine}\n${basePrompt}`
+    : basePrompt;
   const res = await fetch("/api/claude/prompt", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
-      prompt: literalPromptHint(prompt, aiMode),
+      prompt: promptWithContext,
       state: compactRig,
-      systemPrompt: selectActionSystemPrompt(aiMode),
+      systemPrompt: `${selectActionSystemPrompt(aiMode)}\n\n${LAYER_NAMING_PROMPT_RULE}`,
       mode: "action",
     }),
     signal: AbortSignal.timeout(30_000),

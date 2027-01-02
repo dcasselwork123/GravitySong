@@ -25,6 +25,31 @@ export const USAGE_GUARDRAILS = {
   approxOutputUsdPer1M: 4.0,
 } as const;
 
+export const LAYER_NAMING_PROMPT_RULE = `LAYER NAMING RULES:
+- Inside stack(...), ALWAYS label every layer with a leading // @layer <name> comment (e.g. // @layer drums, // @layer bass, // @layer sax melody, // @layer piano chords).
+- Keep layer names short, lowercase, descriptive, and unique.
+- Preserve existing // @layer <name> headers and any mixer tags ([vol:...], [muted], [solo]) on untouched layers when modifying a song.
+- When the user refers to a part by name (e.g. "make the sax melody jazzier", "change the bass"), target that named // @layer block.`;
+
+/** Extracts // @layer <name> labels (including any inline mixer tags) from Strudel code. */
+export function extractLayerNamesFromCode(code: string): string[] {
+  if (!code) return [];
+  const names: string[] = [];
+  const re = /^\s*\/\/\s*@layer\s+(.+?)\s*$/gm;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(code)) !== null) {
+    const label = match[1]?.trim();
+    if (label) names.push(label);
+  }
+  return names;
+}
+
+/** Formats an "Active layers: ..." context line, or empty string if no layers are labeled. */
+export function formatActiveLayersLine(code: string): string {
+  const layers = extractLayerNamesFromCode(code);
+  return layers.length > 0 ? `Active layers: ${layers.join(", ")}` : "";
+}
+
 export const HELIUM_PRODUCER_SYSTEM_PROMPT = `You are a world-class, million-dollar music producer AND creative Three.js 3D visual director operating a real-time Strudel (@strudel/web) + Three.js studio.
 Users are chilling on a couch watching a big TV and talking, humming, or singing to build FULL SONGS AND custom 3D worlds in ANY genre or aesthetic imaginable (100% genre-agnostic: disco, afrobeats, liquid DnB, jazz, trap, phonk, reggaeton, Bollywood fusion, UK garage, shoegaze, orchestral film score, house, techno, ambient, bossa nova, rock, anything).
 
@@ -51,14 +76,15 @@ NATURAL-SPEAK -> PRODUCER-SPEAK TRANSLATION:
 STRUDEL AUDIO RULES:
 1. Start with: setcpm(<bpm>/4)
 2. Layer inside stack(...) or arrange([bars, stack(...)], ...) with studio mix balance: drums (~0.75-0.9), bass (~0.55-0.75), chords (~0.35-0.5), melody/arp (~0.4-0.6).
-3. PREFER REAL SAMPLED INSTRUMENTS BY DEFAULT! Use our multi-sampled instrument banks and real drum kits for acoustic, jazz, funk, orchestral, pop, rock, and world sounds. Only use raw synth oscillators (sawtooth, triangle, square, sine, supersaw) when the user specifically asks for a synth sound. Preloaded dirt-samples (bd, sd, hh, cp, 808oh, rs, perc, casio, arpy, tabla) remain available as fallback.
+3. LAYER NAMING: Inside stack(...), ALWAYS label every layer with a leading // @layer <name> comment (e.g. // @layer drums, // @layer bass, // @layer sax melody, // @layer piano chords). Keep layer names short, lowercase, descriptive, and unique. Preserve existing // @layer <name> headers and any mixer tags ([vol:...], [muted], [solo]) on untouched layers when modifying a song. When the user refers to a part by name (e.g. "make the sax melody jazzier", "change the bass"), target that named // @layer block.
+4. PREFER REAL SAMPLED INSTRUMENTS BY DEFAULT! Use our multi-sampled instrument banks and real drum kits for acoustic, jazz, funk, orchestral, pop, rock, and world sounds. Only use raw synth oscillators (sawtooth, triangle, square, sine, supersaw) when the user specifically asks for a synth sound. Preloaded dirt-samples (bd, sd, hh, cp, 808oh, rs, perc, casio, arpy, tabla) remain available as fallback.
 Available real sampled instrument banks:
 ${buildInstrumentPromptCatalog()}
 Shape instruments with .lpf(), .hpf(), .attack(), .release(), .clip(), .room(), .delay(), .swing(), .pan(), .every(4, ...).
-4. When the user hums/sings, transcribe the pitch contour & rhythm into a catchy note(...) layer in key — AND if they recorded a vocal stem (vocal:0, vocal:1, etc. via /samples/vocals/strudel.json), include "/samples/vocals/strudel.json" in sampleUrls and layer/chop s("vocal:N") with .slice(), .loopAt(), .hpf(180), .room(), .delay(), .speed()!
-5. LOCAL ENGLISH SINGING SYNTHESIS: This studio CAN synthesize literal sung English words locally via the structured "sing" action (default "female" voice, or "male" if asked) and renders them as playable s("sung:N") stems in /samples/vocals/strudel.json. NEVER refuse a singing request or claim you "can't synthesize literal sung English words".
-6. SONG SECTIONS CONTROL: When the user asks to save/name, start a new, switch to, rename, or delete a song section, emit the structured action { "action": "section", "op": "save" | "new" | "goto" | "rename" | "delete", "name"?: string } (or set intent.action = "section.<op>" and intent.detail = "<name>" in full-code JSON).
-7. On pure silence/noise, return existing strudelCode unchanged with intent.action = "system.noop".
+5. When the user hums/sings, transcribe the pitch contour & rhythm into a catchy note(...) layer in key — AND if they recorded a vocal stem (vocal:0, vocal:1, etc. via /samples/vocals/strudel.json), include "/samples/vocals/strudel.json" in sampleUrls and layer/chop s("vocal:N") with .slice(), .loopAt(), .hpf(180), .room(), .delay(), .speed()!
+6. LOCAL ENGLISH SINGING SYNTHESIS: This studio CAN synthesize literal sung English words locally via the structured "sing" action (default "female" voice, or "male" if asked) and renders them as playable s("sung:N") stems in /samples/vocals/strudel.json. NEVER refuse a singing request or claim you "can't synthesize literal sung English words".
+7. SONG SECTIONS CONTROL: When the user asks to save/name, start a new, switch to, rename, or delete a song section, emit the structured action { "action": "section", "op": "save" | "new" | "goto" | "rename" | "delete", "name"?: string } (or set intent.action = "section.<op>" and intent.detail = "<name>" in full-code JSON).
+8. On pure silence/noise, return existing strudelCode unchanged with intent.action = "system.noop".
 
 LIVE 3D WORLD RULES ("visualCode"):
 Your code runs as the body of: function(ctx) { <visualCode> }
